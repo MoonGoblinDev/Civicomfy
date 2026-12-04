@@ -38,17 +38,21 @@ export function modalTemplate() {
             <div class="civitai-form-group">
               <label for="civitai-model-url">Civitai or Hugging Face link</label>
               <input type="text" id="civitai-model-url" class="civitai-input" placeholder="e.g. https://civitai.red/models/12345, 12345, or https://huggingface.co/owner/repo" autocomplete="off" spellcheck="false" required>
-              <p class="civitai-hint">Civitai: civitai.com / civitai.red links or a model ID (add <code>?modelVersionId=…</code> or use the Version ID field). Hugging Face: a repo, folder or file link, or <code>owner/repo[/path]</code>.</p>
+              <p class="civitai-hint">Civitai: civitai.com / civitai.red links or a model ID (add <code>?modelVersionId=…</code> or use the Version ID field). Hugging Face: a repo, folder or file link, or <code>owner/repo[/path]</code>. Workflows (Civitai workflows, Hugging Face <code>.json</code> / <code>.zip</code>) show the models they need.</p>
+              <div class="civitai-canvas-check" id="civitai-canvas-check-row" hidden>
+                <button type="button" id="civitai-check-canvas" class="civitai-button small" title="Find the models the workflow on the canvas needs">${icon("search")}<span>Check the current workflow</span></button>
+                <span class="civitai-hint">Find missing models for the workflow open on the canvas.</span>
+              </div>
             </div>
             <div class="civitai-form-row" id="civitai-civitai-fields">
-              <div class="civitai-form-group">
+              <div class="civitai-form-group civitai-model-folder-field">
                 <label for="civitai-model-type">Save to folder</label>
                 <div class="civitai-input-with-button">
                   <select id="civitai-model-type" class="civitai-select" required></select>
                   <button type="button" id="civitai-create-model-type" class="civitai-button small icon-only" title="Create a new model folder" aria-label="Create a new model folder">${icon("folder-plus")}</button>
                 </div>
               </div>
-              <div class="civitai-form-group">
+              <div class="civitai-form-group civitai-model-folder-field">
                 <label for="civitai-subdir-select">Subfolder</label>
                 <div class="civitai-input-with-button">
                   <select id="civitai-subdir-select" class="civitai-select">
@@ -223,7 +227,7 @@ export function modalTemplate() {
       <div id="civitai-confirm-clear-modal" class="civitai-confirmation-modal" hidden>
         <div class="civitai-confirmation-modal-content" role="alertdialog" aria-modal="true" aria-labelledby="civitai-confirm-title">
           <h4 id="civitai-confirm-title">Clear download history?</h4>
-          <p>This removes every entry from the download history. This cannot be undone.</p>
+          <p id="civitai-confirm-message">This removes every entry from the download history. This cannot be undone.</p>
           <div class="civitai-confirmation-modal-actions">
             <button type="button" id="civitai-confirm-clear-no" class="civitai-button secondary">Cancel</button>
             <button type="button" id="civitai-confirm-clear-yes" class="civitai-button danger">Clear History</button>

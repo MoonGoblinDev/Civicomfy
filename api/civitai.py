@@ -180,8 +180,9 @@ FALLBACK_ALL_BASE_MODELS = FALLBACK_ACTIVE_BASE_MODELS + [
     "Pixal3D", "Trellis.2",
 ]
 
-# Types not offered in the search filter (no ComfyUI model folder / not models).
-SEARCH_HIDDEN_MODEL_TYPES = {"AestheticGradient", "Workflows", "ComfyWorkflows"}
+# Types not offered in the search filter (no ComfyUI model folder / not models). Workflows and ComfyWorkflows
+# are searchable: their files are ComfyUI workflows (see server/routes/Workflows.py).
+SEARCH_HIDDEN_MODEL_TYPES = {"AestheticGradient"}
 
 # Legacy internal keys (old frontend / old config.CIVITAI_API_TYPE_MAP) -> Civitai ModelType.
 LEGACY_MODEL_TYPE_KEYS = {
@@ -212,6 +213,10 @@ LEGACY_MODEL_TYPE_KEYS = {
     "clipvision": "CLIPVision",
     "poses": "Poses",
     "wildcards": "Wildcards",
+    "workflow": "Workflows",
+    "workflows": "Workflows",
+    "comfyworkflow": "ComfyWorkflows",
+    "comfyworkflows": "ComfyWorkflows",
 }
 
 ENUMS_TTL_SECONDS = 24 * 3600

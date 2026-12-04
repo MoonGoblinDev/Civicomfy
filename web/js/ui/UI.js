@@ -2,7 +2,7 @@ import { Feedback } from "./feedback.js";
 import { setupEventListeners } from "./handlers/eventListeners.js";
 import { handleDownloadSubmit, fetchAndDisplayDownloadPreview, debounceFetchDownloadPreview } from "./handlers/downloadHandler.js";
 import { handleSearchSubmit, setSearchSource, openHfBrowserFromSearch, closeHfBrowser } from "./handlers/searchHandler.js";
-import { setDownloadMode, refreshSubmitButton } from "./handlers/downloadHandler.js";
+import { setDownloadMode, refreshSubmitButton, clearDownloadWidgets } from "./handlers/downloadHandler.js";
 import { renderHfSearchResults, renderHfPagination } from "./hfSearchRenderer.js";
 import {
     handleSettingsSave,
@@ -29,7 +29,8 @@ import { icon, spinner } from "./icons.js";
 import { CivitaiDownloaderAPI } from "../api/civitai.js";
 import { readSettings } from "../utils/settings.js";
 import { setSelectOptions, hasOption } from "../utils/dom.js";
-import { hasComfyConfirm, comfyConfirm } from "../utils/comfy.js";
+import { hasComfyConfirm, comfyConfirm, currentCanvasWorkflow } from "../utils/comfy.js";
+import { WorkflowPanel } from "./workflowPanel.js";
 
 // Used when the backend is older than contract §4 (no model_types in /civitai/base_models).
 const FALLBACK_SEARCH_TYPES = [
@@ -48,7 +49,7 @@ const FALLBACK_TYPE_TO_FOLDER = {
 const TYPE_LABELS = {
     LORA: "LoRA", LoCon: "LyCORIS / LoCon", DoRA: "DoRA", TextualInversion: "Embedding (Textual Inversion)",
     Controlnet: "ControlNet", MotionModule: "Motion Module", TextEncoder: "Text Encoder", UNet: "UNet / Diffusion model",
-    CLIPVision: "CLIP Vision", VisionLanguage: "Vision-Language", LLM: "LLM", ComfyWorkflows: "Comfy Workflows",
+    CLIPVision: "CLIP Vision", VisionLanguage: "Vision-Language", LLM: "LLM", ComfyWorkflows: "Comfy Workflows", Workflows: "Workflows",
     AestheticGradient: "Aesthetic Gradient",
 };
 
@@ -80,6 +81,8 @@ export class CivitaiDownloaderUI {
         this.searchSource = "civitai";
         this.searchBrowser = null;
         this.hfSearchItems = [];
+        this.workflowPanel = null;    // WorkflowPanel in the Download tab (Civitai / HF workflow, or the canvas)
+        this.workflowSupport = null;  // null = unknown, false = the backend has no /civicomfy/workflow/* routes
 
         this.buildModalHTML();
         this.cacheDOMElements();
@@ -125,6 +128,9 @@ export class CivitaiDownloaderUI {
         this.civitaiFieldsRow = q("#civitai-civitai-fields");
         this.customFilenameGroup = q("#civitai-custom-filename-group");
         this.submitRow = q("#civitai-submit-row");
+        this.modelFolderFields = Array.from(this.modal.querySelectorAll(".civitai-model-folder-field"));
+        this.canvasCheckRow = q("#civitai-canvas-check-row");
+        this.checkCanvasButton = q("#civitai-check-canvas");
 
         // Search tab
         this.searchForm = q("#civitai-search-form");
@@ -152,6 +158,8 @@ export class CivitaiDownloaderUI {
         this.confirmClearModal = q("#civitai-confirm-clear-modal");
         this.confirmClearYesButton = q("#civitai-confirm-clear-yes");
         this.confirmClearNoButton = q("#civitai-confirm-clear-no");
+        this.confirmTitleEl = q("#civitai-confirm-title");
+        this.confirmMessageEl = q("#civitai-confirm-message");
 
         // Settings tab
         this.settingsForm = q("#civitai-settings-form");
@@ -188,7 +196,7 @@ export class CivitaiDownloaderUI {
     }
 
     async initializeUI() {
-        await Promise.all([this.populateModelTypes(), this.populateBaseModels(), this.loadGlobalRootSetting()]);
+        await Promise.all([this.populateModelTypes(), this.populateBaseModels(), this.loadGlobalRootSetting(), this.probeWorkflowSupport()]);
         this.applySettings();
         this.setSearchSource(this.settings.searchSource, { persist: false });
         await this.setDownloadFolder(this.preferredDefaultFolder(), { force: true });
@@ -319,6 +327,89 @@ export class CivitaiDownloaderUI {
         this.fetchAndDisplayDownloadPreview();
     }
 
+    // --- Workflows (contracts W2-W6) ---
+
+    /** Does the backend have the workflow routes? An empty inspect body answers 400 when it does, 404 when not. */
+    async probeWorkflowSupport() {
+        try {
+            await CivitaiDownloaderAPI.workflowInspect({ probe: true }); // 200 when supported, 404 when not
+            this.setWorkflowSupport(true);
+        } catch (error) {
+            this.setWorkflowSupport(!error?.routeMissing);
+        }
+    }
+
+    setWorkflowSupport(supported) {
+        this.workflowSupport = supported;
+        if (this.canvasCheckRow) this.canvasCheckRow.hidden = supported === false;
+    }
+
+    /** Analyse the workflow on the canvas (W1 "graph" source) in the Download tab. */
+    async analyzeCurrentWorkflow() {
+        this.switchTab("download");
+        if (this.workflowSupport === null) await this.probeWorkflowSupport();
+        if (this.workflowSupport === false) {
+            this.showToast("This Civicomfy server can't analyse workflows. Update Civicomfy and restart ComfyUI.", "error", 6000);
+            return;
+        }
+        let current;
+        try {
+            current = currentCanvasWorkflow();
+        } catch (error) {
+            console.error("[Civicomfy] Could not serialize the current workflow:", error);
+            current = null;
+        }
+        if (!current) {
+            this.showToast("No workflow on the canvas to check.", "error");
+            return;
+        }
+        // Leave the Civitai / HF preview: the canvas analysis replaces it.
+        this.modelUrlInput.value = "";
+        this.modelVersionIdInput.value = "";
+        this.previewRequestKey = `canvas|${Date.now()}`;
+        clearTimeout(this.modelPreviewDebounceTimeout);
+        clearDownloadWidgets(this);
+        this.setDownloadBlocked(null);
+        this.setDownloadMode("canvas");
+        const panel = new WorkflowPanel(this, this.downloadPreviewArea, {
+            source: { source: "graph", workflow: current.workflow, name: current.name },
+            mode: "canvas",
+            title: `Current workflow: ${current.name}`,
+            getOptions: () => this.downloadFormOptions(),
+            onUnsupported: () => {
+                this.setWorkflowSupport(false);
+                this.setDownloadMode("empty");
+                this.downloadPreviewArea.replaceChildren();
+                this.showToast("This Civicomfy server can't analyse workflows. Update Civicomfy and restart ComfyUI.", "error", 6000);
+            },
+        });
+        this.workflowPanel = panel;
+        await panel.load();
+    }
+
+    /** Connections / force re-download from the Download form. */
+    downloadFormOptions() {
+        const n = parseInt(this.downloadConnectionsInput.value, 10);
+        return {
+            numConnections: Number.isInteger(n) ? Math.min(16, Math.max(1, n)) : this.settings.numConnections,
+            forceRedownload: this.forceRedownloadCheckbox.checked,
+        };
+    }
+
+    /** "Search Civitai" / "Search Hugging Face" for a model the workflow needs. */
+    searchForHint(hint, source = "civitai") {
+        this.switchTab("search");
+        this.setSearchSource(source === "huggingface" ? "huggingface" : "civitai");
+        this.searchQueryInput.value = String(hint || "").slice(0, 200);
+        if (source !== "huggingface") {
+            if (this.searchTypeSelect) this.searchTypeSelect.value = "any";
+            if (this.searchBaseModelSelect) this.searchBaseModelSelect.value = "any";
+        }
+        this.searchPagination.currentPage = 1;
+        this.handleSearchSubmit();
+        try { this.searchQueryInput.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+    }
+
     setDownloadBlocked(reason) {
         this.downloadBlockedReason = reason || null;
         this.downloadSubmitButton.disabled = !!reason || (!!this.companionPanel && this.companionPanel.summary().count === 0);
@@ -391,12 +482,6 @@ export class CivitaiDownloaderUI {
         this.stopStatusUpdates();
         const prev = this.previouslyFocused;
         this.previouslyFocused = null;
-        this.downloadMode = "empty";
-        this.downloadWidget = null;   // HfFileCard / HfFileBrowser in the Download tab
-        this.companionPanel = null;   // CivitaiCompanionsPanel when /civicomfy/companions answered
-        this.searchSource = "civitai";
-        this.searchBrowser = null;
-        this.hfSearchItems = [];
         if (prev && prev !== document.body && typeof prev.focus === "function" && document.contains(prev)) {
             try { prev.focus(); } catch (_) { /* ignore */ }
         }
@@ -444,7 +529,7 @@ export class CivitaiDownloaderUI {
     }
 
     // --- Confirm dialog: ComfyUI's when available, else our own ---
-    async confirm({ title, message, type = "default" }) {
+    async confirm({ title, message, type = "default", confirmLabel = "" }) {
         if (hasComfyConfirm()) {
             this.externalDialogOpen = true;
             try {
@@ -457,6 +542,12 @@ export class CivitaiDownloaderUI {
         }
         return await new Promise((resolve) => {
             this.fallbackConfirmResolve = resolve;
+            this.fallbackConfirmReturnFocus = document.activeElement;
+            if (this.confirmTitleEl) this.confirmTitleEl.textContent = String(title || "Are you sure?");
+            if (this.confirmMessageEl) this.confirmMessageEl.textContent = String(message || "");
+            this.confirmClearYesButton.textContent = String(confirmLabel || (type === "delete" ? "Clear History" : "OK"));
+            this.confirmClearYesButton.classList.toggle("danger", type === "delete");
+            this.confirmClearYesButton.classList.toggle("primary", type !== "delete");
             this.confirmClearModal.hidden = false;
             this.confirmClearNoButton.focus();
         });
@@ -468,7 +559,10 @@ export class CivitaiDownloaderUI {
         this.fallbackConfirmResolve = null;
         this.confirmClearModal.hidden = true;
         resolve(result === true);
-        this.clearHistoryButton?.focus();
+        const back = this.fallbackConfirmReturnFocus;
+        this.fallbackConfirmReturnFocus = null;
+        const target = back && this.modal.contains(back) && back.offsetParent !== null ? back : this.clearHistoryButton;
+        try { target?.focus(); } catch (_) { /* ignore */ }
     }
 
     // --- Utility Methods ---

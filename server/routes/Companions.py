@@ -45,6 +45,16 @@ from ...utils.helpers import (
     suggest_folder_for_path,
 )
 from ._download_common import ItemError, civitai_file_sha256, optional_int
+
+try:  # workflow files (.json / .zip) of a version go to ComfyUI's workflows, not a model folder
+    from ...utils.workflows import WORKFLOW_MODEL_TYPES, is_workflow_file
+except Exception:  # pragma: no cover
+    WORKFLOW_MODEL_TYPES = frozenset({"Workflows", "ComfyWorkflows"})
+
+    def is_workflow_file(file_obj, model_type):
+        name = str((file_obj or {}).get("name") or "").lower()
+        return name.endswith((".json", ".zip")) and (
+            model_type in WORKFLOW_MODEL_TYPES or str(file_obj.get("type") or "").lower() in ("workflow", "archive"))
 from .DownloadFiles import resolve_hf_token, validate_hf_ref
 
 try:
@@ -496,6 +506,7 @@ def build_civitai_companions(api: CivitaiAPI, model_url_or_id: Any, version_id: 
     base_model = version.get("baseModel") if isinstance(version.get("baseModel"), str) else None
     version_name = str(version.get("name") or "")
     model_type = str(model_info.get("type") or "")
+    is_workflow_model = model_type in WORKFLOW_MODEL_TYPES
     warnings: List[str] = []
     folders = get_model_folders()
 
@@ -563,16 +574,19 @@ def build_civitai_companions(api: CivitaiAPI, model_url_or_id: Any, version_id: 
         flow = ftype.strip().lower()
         meta = f.get("metadata") or {}
         is_main = flow in _MAIN_TYPES or flow in _DIFFUSION_TYPES
-        if flow in _MAIN_TYPES:
+        is_workflow = is_workflow_file(f, model_type)
+        if is_workflow:
+            folder = "workflows"  # saved through POST /civicomfy/workflow/save, never download_files
+        elif flow in _MAIN_TYPES:
             folder = "diffusion_models" if _is_gguf(f) and is_checkpoint_type else main_folder
         elif flow in _DIFFUSION_TYPES:
             folder = "diffusion_models"
         else:
             folder = suggest_folder_for_path(str(f.get("name") or ""), ftype, base_model, known_folders=folders)
-        if folder and folder not in folders:
+        if folder and folder not in folders and not is_workflow:
             folder = None
         name = str(f.get("name") or "")
-        installed_path = find_installed(folder, name) if folder and name else None
+        installed_path = find_installed(folder, name) if folder and name and not is_workflow else None
         is_primary = primary is not None and f is primary
         version_files.append({
             "file_id": f.get("id"),
@@ -588,12 +602,15 @@ def build_civitai_companions(api: CivitaiAPI, model_url_or_id: Any, version_id: 
             "required": bool(meta.get("isRequired")) or is_primary,
             "installed": bool(installed_path),
             "installed_path": installed_path,
-            "allowed": bool(f.get("downloadUrl")) and _file_ext_allowed(f),
-            "_main": is_main,
+            "allowed": bool(f.get("downloadUrl")) and _file_ext_allowed(f) and not is_workflow,
+            "is_workflow": is_workflow,
+            "_main": is_main and not is_workflow,
         })
 
     # --- companions ---
-    components = _family_companions(family, family_base, via_base, version_name, primary_name)
+    # A workflow's real needs come from /civicomfy/workflow/inspect, not from its base model.
+    components = [] if is_workflow_model else \
+        _family_companions(family, family_base, via_base, version_name, primary_name)
     companions = _companion_entries(components, embedded_roles=embedded, version_files=version_files,
                                     exclude_names=set())
     for vf in version_files:
@@ -628,7 +645,8 @@ def build_civitai_companions(api: CivitaiAPI, model_url_or_id: Any, version_id: 
         "model_name": model_info.get("name"),
         "version_files": version_files,
         "companions": companions,
-        "pair": _find_pair(family_base, version_name, loaded["version_id"], loaded["versions"]),
+        "pair": None if is_workflow_model else
+        _find_pair(family_base, version_name, loaded["version_id"], loaded["versions"]),
         "main_kind": main_kind,
         "warnings": warnings,
     }

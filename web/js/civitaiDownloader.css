@@ -1295,6 +1295,130 @@ body.civitai-modal-open {
 .civitai-result.error .civitai-icon,
 .civitai-result.error .civitai-result-status { color: var(--cv-danger); }
 
+/* Workflows (W6) */
+.civitai-type-badge.workflow {
+    background-color: rgba(90, 60, 160, 0.92);
+}
+.civitai-chip.workflow {
+    background-color: color-mix(in srgb, #8b5cf6 28%, transparent);
+}
+.civitai-get-workflow-label {
+    font-weight: 700;
+    white-space: nowrap;
+}
+.civitai-canvas-check {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+}
+.civitai-canvas-check[hidden] {
+    display: none;
+}
+.civitai-canvas-check .civitai-hint {
+    margin: 0;
+}
+.civitai-workflow-panel {
+    margin-top: 14px;
+}
+.civitai-workflow-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 8px;
+    word-break: break-word;
+}
+.civitai-wf-icon {
+    display: inline-flex;
+    margin-top: 3px;
+    color: var(--cv-muted);
+}
+.civitai-wf-models-summary:empty {
+    display: none;
+}
+.civitai-wf-models-summary {
+    margin: 0 0 6px;
+}
+.civitai-wf-model[hidden] {
+    display: none;
+}
+.civitai-wf-path {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.civitai-wf-links {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.civitai-wf-links a {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--cv-accent);
+    word-break: break-all;
+}
+.civitai-wf-search-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-end;
+}
+.civitai-wf-nodes {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.civitai-wf-nodes li {
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--cv-danger) 45%, transparent);
+    background-color: color-mix(in srgb, var(--cv-danger) 10%, transparent);
+    word-break: break-all;
+}
+.civitai-wf-options {
+    margin-top: 14px;
+    align-items: flex-end;
+}
+.civitai-wf-options .civitai-hint {
+    margin-bottom: 0;
+}
+.civitai-wf-overwrite-group {
+    padding-bottom: 6px;
+}
+.civitai-wf-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+}
+.civitai-wf-save-results:not(:empty),
+.civitai-wf-download-results:not(:empty) {
+    margin-top: 10px;
+}
+.civitai-workflow-offer {
+    margin-top: 12px;
+    padding: 8px 10px;
+    border: 1px dashed var(--cv-border);
+    border-radius: 8px;
+}
+.civitai-workflow-offer > p {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 8px;
+    word-break: break-word;
+}
+.civitai-error-text:empty {
+    display: none;
+}
+
 @media (max-width: 640px) {
     .civitai-search-item,
     .civitai-download-item {

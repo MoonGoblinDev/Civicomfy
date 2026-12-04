@@ -15,6 +15,11 @@ and get every file a model needs to run (text encoders, VAEs, CLIP Vision, upsca
 - **Right folder, verified file**: diffusion models, checkpoints, text encoders, VAEs and the rest land in ComfyUI's
   folders (all-in-one checkpoints are told apart from bare diffusion models by reading the file header), and every
   download is checked against its SHA256 hash.
+- **Workflows**: get ComfyUI workflows from Civitai or Hugging Face (`.json`, or `.zip` packs) straight into
+  ComfyUI's Workflows sidebar, open them on the canvas, and download every model they load in one go.
+  Missing custom nodes are listed with the pack they come from.
+- **Find missing models for any workflow**: run *Find missing models for this workflow* on whatever is open on the
+  canvas to see what's installed, what can be downloaded, and from where.
 - **Fast, resumable downloads**: multi-connection downloads with retry, queue and history.
 
 ## Installation
@@ -48,6 +53,21 @@ ComfyUI Manager
 5. **Download selected** queues every file into its folder. Downloads are checked against their SHA256 hash and appear in
    ComfyUI's model lists when done. GGUF files need the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) custom node;
    Civicomfy warns when it isn't installed.
+
+### Workflows
+
+- Search Civitai with the **Workflows** type, or paste a Civitai workflow link or a Hugging Face `.json` / `.zip` link.
+- The preview lists the workflows in the file and **Models this workflow needs**:
+  - **Installed**: already in your model folders.
+  - **Downloadable**: from the companion catalog, or from the link inside the workflow (Hugging Face or Civitai).
+  - **Unknown**: with buttons to search Civitai or Hugging Face for it.
+
+  It also shows **Missing custom nodes**. Install those with ComfyUI-Manager; Civicomfy doesn't install code.
+- **Save workflow & download N models** saves the workflow to `user/<user>/workflows/<subfolder>/`, so it shows up in
+  the Workflows sidebar, and queues the selected models.
+- **Open on canvas** opens it in a new tab.
+- For the workflow already on the canvas, use **Menu → Extensions → Find missing models for this workflow**, or
+  **Check the current workflow** in the Civicomfy window.
 
 ## Configuration
 

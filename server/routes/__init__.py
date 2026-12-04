@@ -20,7 +20,7 @@ from . import SearchModels
 _log = logging.getLogger("civicomfy")
 
 # Newer features: a broken or missing module must not take the whole extension down.
-for _name in ("DownloadFiles", "Companions", "HuggingFace"):
+for _name in ("DownloadFiles", "Companions", "HuggingFace", "Workflows"):
     try:
         importlib.import_module(f".{_name}", __name__)
     except Exception:

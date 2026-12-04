@@ -64,19 +64,21 @@ export class CivitaiCompanionsPanel {
     const filesHtml = this.files.map((f, idx) => {
       const id = nextUid("civitai-vfile");
       const installed = f.installed === true;
-      const allowed = f.allowed !== false;
+      const isWorkflow = f.is_workflow === true;
+      const allowed = f.allowed !== false && !isWorkflow;
       const isPrimary = idx === primary;
       const checked = allowed && !installed && (isPrimary || f.required === true);
       const sizeBytes = positiveSize(f.size_kb) ? f.size_kb * 1024 : null;
       const fmt = [f.fp ? String(f.fp).toUpperCase() : "", f.format || ""].filter(Boolean).join(" • ");
       return `
         <div class="civitai-pick-row${installed ? " is-installed" : ""}${allowed ? "" : " is-disabled"}" data-index="${idx}">
-          <input type="checkbox" class="civitai-checkbox civitai-vfile-check" id="${id}" data-index="${idx}"${checked ? " checked" : ""}${allowed ? "" : ` disabled title="This file type can't be saved into a model folder"`}>
+          <input type="checkbox" class="civitai-checkbox civitai-vfile-check" id="${id}" data-index="${idx}"${checked ? " checked" : ""}${allowed ? "" : ` disabled title="${isWorkflow ? "Workflow file: use the workflow section below" : "This file type can't be saved into a model folder"}"`}>
           <div class="civitai-pick-main">
             <label for="${id}" class="civitai-pick-label">
               <strong title="${attr(f.name || "")}">${esc(f.name || "unnamed file")}</strong>
               ${isPrimary ? `<span class="civitai-chip primary">Main file</span>` : ""}
               ${f.type ? `<span class="civitai-chip">${esc(f.type)}</span>` : ""}
+              ${isWorkflow ? `<span class="civitai-chip workflow">Workflow</span>` : ""}
               ${f.required === true && !isPrimary ? `<span class="civitai-chip required">Required</span>` : ""}
               ${installed ? `<span class="civitai-chip ok" title="${attr(f.installed_path || "")}">${icon("check")}Installed</span>` : ""}
             </label>

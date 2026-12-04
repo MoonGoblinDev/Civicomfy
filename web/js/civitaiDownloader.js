@@ -5,6 +5,7 @@ import { CivitaiDownloaderUI } from "./ui/UI.js";
 
 const EXTENSION_NAME = "Civicomfy";
 const COMMAND_ID = "Civicomfy.Open";
+const FIND_MISSING_COMMAND_ID = "Civicomfy.FindMissingModels";
 const CSS_URL = `../civitaiDownloader.css`;
 // Icon class defined in civitaiDownloader.css (an SVG mask), used by the command and the action bar button.
 const ICON_CLASS = "civicomfy-icon";
@@ -37,6 +38,16 @@ async function openCivicomfy() {
         ui.openModal();
     } catch (error) {
         console.error(`[${EXTENSION_NAME}] Cannot open the UI:`, error);
+    }
+}
+
+async function findMissingModels() {
+    try {
+        const ui = await getUI();
+        ui.openModal();
+        await ui.analyzeCurrentWorkflow();
+    } catch (error) {
+        console.error(`[${EXTENSION_NAME}] Cannot check the current workflow:`, error);
     }
 }
 
@@ -86,9 +97,16 @@ app.registerExtension({
             icon: ICON_CLASS,
             function: openCivicomfy,
         },
+        {
+            id: FIND_MISSING_COMMAND_ID,
+            label: "Civicomfy: Find missing models for this workflow",
+            menubarLabel: "Civicomfy: Find missing models for this workflow",
+            icon: ICON_CLASS,
+            function: findMissingModels,
+        },
     ],
     menuCommands: [
-        { path: ["Extensions"], commands: [COMMAND_ID] },
+        { path: ["Extensions"], commands: [COMMAND_ID, FIND_MISSING_COMMAND_ID] },
     ],
     // Ignored by frontends that don't support action bar buttons.
     actionBarButtons: [

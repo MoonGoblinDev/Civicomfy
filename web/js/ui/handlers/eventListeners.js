@@ -84,6 +84,7 @@ export function setupEventListeners(ui) {
   ui.modelUrlInput.addEventListener("input", () => ui.debounceFetchDownloadPreview());
   ui.modelUrlInput.addEventListener("paste", () => ui.debounceFetchDownloadPreview(0));
   ui.modelVersionIdInput.addEventListener("change", () => ui.fetchAndDisplayDownloadPreview());
+  ui.checkCanvasButton?.addEventListener("click", () => ui.analyzeCurrentWorkflow());
 
   ui.createModelTypeButton.addEventListener("click", async () => {
     const name = await askForText(ui, "New model folder", "Folder name (created under models/):");

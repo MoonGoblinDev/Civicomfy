@@ -1,5 +1,32 @@
 # Civicomfy — update & audit checklist (2026-12-04)
 
+## Round 3: workflow support (2026-12-04)
+
+Added:
+- **`POST /civicomfy/workflow/inspect`** reads workflows from Civitai versions, Hugging Face files, or the graph on
+  the canvas (UI and API format, subgraphs, group nodes).
+  - `.zip` packs are unpacked safely: `.json` members only, size and count caps, no path tricks.
+  - It finds every model the workflow loads, using node `properties.models`, the loader widgets (folder taken from
+    ComfyUI's real node definitions, with a static table as fallback) and any other model-file widget value.
+  - It reports what's installed, sources for what's missing (catalog first, then links in the workflow), the
+    families' companions, and missing custom nodes with their packs.
+- **`POST /civicomfy/workflow/save`** saves into the requesting user's workflows folder through ComfyUI's user
+  manager (multi-user aware). **`POST /civicomfy/workflow/content`** returns a workflow for "Open on canvas".
+- **UI:**
+  - Workflows in search;
+  - a workflow panel with "Save workflow & download N models" and "Open on canvas" (opens the saved file's tab and
+    refreshes the Workflows sidebar);
+  - "Find missing models for this workflow" for the canvas.
+- A Civitai link inside a workflow is only downloadable when the exact file is known. Otherwise it becomes a "pick
+  the file on Civitai" link, so a wrong file is never fetched.
+
+Verified:
+- All 732 ComfyUI templates: every `properties.models` entry found in its stated folder, no loader value left unplaced.
+- In ComfyUI 0.47 / frontend 1.59:
+  - a Civitai workflow pack (5 workflows, 19 models, 47 missing node types with packs) saved into the sidebar and
+    opened as the saved file's tab;
+  - the Wan 2.2 I2V template on the canvas: all 6 models found with folders and sources, including the subgraph.
+
 ## Round 2: Hugging Face + companion models (2026-12-04)
 
 Added:

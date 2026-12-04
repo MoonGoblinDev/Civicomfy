@@ -5,8 +5,13 @@ import { spinner } from "../icons.js";
 import { HfFileBrowser } from "../hfBrowser.js";
 import { HfFileCard } from "../hfFileCard.js";
 import { CivitaiCompanionsPanel } from "../civitaiCompanions.js";
+import { WorkflowPanel, isWorkflowType, isWorkflowPath } from "../workflowPanel.js";
+import { escapeHtml as esc, escapeAttr as attr, hfRepoUrl } from "../../utils/sanitize.js";
+import { icon } from "../icons.js";
 
-// Download tab modes: "empty" | "civitai" | "hf-file" | "hf-repo".
+// Download tab modes: "empty" | "civitai" | "hf-file" | "hf-repo" | "workflow" (Civitai workflow version)
+// | "hf-workflow" (HF .json / .zip) | "canvas" (the workflow on the canvas).
+const WORKFLOW_MODES = new Set(["workflow", "hf-workflow", "canvas"]);
 
 export function debounceFetchDownloadPreview(ui, delay = 500) {
     clearTimeout(ui.modelPreviewDebounceTimeout);
@@ -33,20 +38,31 @@ function connectionsFromForm(ui) {
     return Number.isInteger(n) ? Math.min(16, Math.max(1, n)) : ui.settings.numConnections;
 }
 
-function clearWidgets(ui) {
+export function clearDownloadWidgets(ui) {
     ui.downloadWidget?.destroy?.();
     ui.downloadWidget = null;
     ui.companionPanel?.destroy?.();
     ui.companionPanel = null;
+    ui.workflowPanel?.destroy?.();
+    ui.workflowPanel = null;
+}
+
+const clearWidgets = clearDownloadWidgets;
+
+function workflowPanelOptions(ui, extra) {
+    return { getOptions: () => ui.downloadFormOptions(), ...extra };
 }
 
 /** Show / hide the form fields that only make sense for one source, and refresh the submit button. */
 export function setDownloadMode(ui, mode) {
     ui.downloadMode = mode;
     const hf = mode === "hf-file" || mode === "hf-repo";
-    if (ui.civitaiFieldsRow) ui.civitaiFieldsRow.hidden = hf;
-    if (ui.customFilenameGroup) ui.customFilenameGroup.hidden = mode === "hf-repo";
-    if (ui.submitRow) ui.submitRow.hidden = hf;
+    const workflow = WORKFLOW_MODES.has(mode);
+    // A Civitai workflow keeps the Version ID field; the model folder fields belong to the workflow panel's models.
+    if (ui.civitaiFieldsRow) ui.civitaiFieldsRow.hidden = hf || mode === "hf-workflow" || mode === "canvas";
+    for (const el of ui.modelFolderFields || []) el.hidden = workflow;
+    if (ui.customFilenameGroup) ui.customFilenameGroup.hidden = mode === "hf-repo" || workflow;
+    if (ui.submitRow) ui.submitRow.hidden = hf || workflow;
     refreshSubmitButton(ui);
 }
 
@@ -80,6 +96,31 @@ export async function fetchAndDisplayDownloadPreview(ui) {
     }
 
     if (hf) {
+        if (hf.kind === "file" && isWorkflowPath(hf.path) && ui.workflowSupport !== false) {
+            setDownloadMode(ui, "hf-workflow");
+            const link = hfRepoUrl(hf.repo, { revision: hf.revision, path: hf.path, kind: "file" });
+            ui.downloadPreviewArea.innerHTML = `
+                <div class="civitai-hf-card">
+                    <div class="civitai-hf-header">
+                        <span class="civitai-hf-avatar">${icon("hf")}</span>
+                        <div class="civitai-hf-header-info">
+                            <h4 title="${attr(hf.path)}">${esc(hf.path.split("/").pop())}</h4>
+                            <p class="civitai-muted">${esc(hf.repo)} @ ${esc(hf.revision)}</p>
+                        </div>
+                        ${link ? `<a href="${attr(link)}" target="_blank" rel="noopener noreferrer" class="civitai-button small" title="Open on Hugging Face"><span>Open on Hugging Face</span>${icon("external-link")}</a>` : ""}
+                    </div>
+                    <div data-role="workflow"></div>
+                </div>`;
+            const panel = new WorkflowPanel(ui, ui.downloadPreviewArea.querySelector('[data-role="workflow"]'), workflowPanelOptions(ui, {
+                source: { source: "hf", repo: hf.repo, revision: hf.revision, path: hf.path },
+                onUnsupported: () => {
+                    if (ui.previewRequestKey === requestKey) fetchAndDisplayDownloadPreview(ui); // old single-file flow
+                },
+            }));
+            ui.workflowPanel = panel;
+            await panel.load();
+            return;
+        }
         if (hf.kind === "file") {
             setDownloadMode(ui, "hf-file");
             const card = new HfFileCard(ui, ui.downloadPreviewArea, {
@@ -130,6 +171,10 @@ export async function fetchAndDisplayDownloadPreview(ui) {
         }
         const state = ui.renderDownloadPreview(details);
         ui.setDownloadBlocked(state?.blocked ? state.reason : null);
+        if (isWorkflowType(details.model_type) && ui.workflowSupport !== false) {
+            mountCivitaiWorkflow(ui, details, null, requestKey);
+            return;
+        }
         // Pick the save folder from the Civitai type, once per model (keeps manual choices).
         const modelKey = String(details.model_id ?? text);
         if (details.model_type && ui.lastAutoFolderModel !== modelKey) {
@@ -146,6 +191,13 @@ export async function fetchAndDisplayDownloadPreview(ui) {
     if (ui.previewRequestKey !== requestKey) return;
     const slot = ui.downloadPreviewArea.querySelector('[data-role="companions"]');
     if (!slot) return;
+    // A version whose files are all workflows (e.g. typed "Other" on Civitai) is shown as a workflow too.
+    const versionFiles = Array.isArray(data?.version_files) ? data.version_files.filter((f) => f && typeof f === "object") : [];
+    const workflowFiles = versionFiles.filter((f) => f.is_workflow === true);
+    if (ui.workflowSupport !== false && workflowFiles.length && workflowFiles.length === versionFiles.length) {
+        mountCivitaiWorkflow(ui, details, null, requestKey);
+        return;
+    }
     if (error || !data || !Array.isArray(data.version_files)) {
         if (error && error.status !== 404) {
             const p = document.createElement("p");
@@ -163,13 +215,59 @@ export async function fetchAndDisplayDownloadPreview(ui) {
     }
     ui.companionPanel = panel;
     ui.downloadPreviewArea.querySelector(".civitai-file-select-group")?.remove();
+    if (ui.workflowSupport !== false && workflowFiles.length) addIncludedWorkflowOffer(ui, slot, details, workflowFiles, requestKey);
     // The primary file's folder (e.g. diffusion_models from the header check) drives "Save to folder".
     const primaryFolder = panel.primaryFolder();
     if (primaryFolder && ui.downloadModelTypeSelect.value !== primaryFolder) await ui.setDownloadFolder(primaryFolder);
     refreshSubmitButton(ui);
 }
 
+/** Show the Workflow panel for a Civitai workflow version in the preview's companions slot. */
+function mountCivitaiWorkflow(ui, details, fileId, requestKey) {
+    const slot = ui.downloadPreviewArea.querySelector('[data-role="companions"]');
+    const versionId = parseVersionId(details?.version_id);
+    if (!slot || !versionId) return;
+    ui.companionPanel?.destroy?.();
+    ui.companionPanel = null;
+    ui.downloadPreviewArea.querySelector(".civitai-file-select-group")?.remove();
+    setDownloadMode(ui, "workflow");
+    const panel = new WorkflowPanel(ui, slot, workflowPanelOptions(ui, {
+        source: { source: "civitai", model_version_id: versionId, file_id: fileId },
+        onUnsupported: () => {
+            if (ui.previewRequestKey === requestKey) fetchAndDisplayDownloadPreview(ui); // the old model flow
+        },
+    }));
+    ui.workflowPanel = panel;
+    panel.load();
+}
+
+/** A model version that also ships a workflow file: offer the Workflow panel for it below the files. */
+function addIncludedWorkflowOffer(ui, slot, details, workflowFiles, requestKey) {
+    const versionId = parseVersionId(details?.version_id);
+    if (!versionId) return;
+    const box = document.createElement("div");
+    box.className = "civitai-workflow-offer";
+    box.innerHTML = `
+        <p>${icon("layers")}<span>This version also includes ${workflowFiles.length === 1 ? "a workflow" : `${workflowFiles.length} workflows`}: <strong>${esc(workflowFiles.map((f) => f.name || "workflow").join(", "))}</strong></span></p>
+        <button type="button" class="civitai-button small civitai-workflow-offer-button">${icon("search")}<span>Show the workflow and the models it needs</span></button>
+        <div data-role="included-workflow"></div>`;
+    slot.appendChild(box);
+    const button = box.querySelector(".civitai-workflow-offer-button");
+    button.addEventListener("click", () => {
+        if (ui.previewRequestKey !== requestKey) return;
+        button.remove();
+        const fileId = workflowFiles.length === 1 ? parseVersionId(workflowFiles[0].file_id) : null;
+        const panel = new WorkflowPanel(ui, box.querySelector('[data-role="included-workflow"]'), workflowPanelOptions(ui, {
+            source: { source: "civitai", model_version_id: versionId, file_id: fileId },
+        }));
+        ui.workflowPanel?.destroy?.();
+        ui.workflowPanel = panel;
+        panel.load();
+    });
+}
+
 export async function handleDownloadSubmit(ui) {
+    if (WORKFLOW_MODES.has(ui.downloadMode)) return; // the Workflow panel has its own buttons
     if (ui.downloadMode === "hf-file" || ui.downloadMode === "hf-repo") {
         await ui.downloadWidget?.download?.();
         return;

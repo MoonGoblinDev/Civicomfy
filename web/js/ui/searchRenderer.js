@@ -4,6 +4,7 @@
 import { escapeHtml as esc, escapeAttr as attr, safeUrl, civitaiModelUrl } from "../utils/sanitize.js";
 import { hitNsfwLevel, shouldBlur, nsfwOverlayHtml } from "../utils/nsfw.js";
 import { icon } from "./icons.js";
+import { isWorkflowType } from "./workflowPanel.js";
 
 export const PLACEHOLDER_IMAGE_URL = `/extensions/Civicomfy/images/placeholder.jpeg`;
 const MAX_VISIBLE_VERSIONS = 3;
@@ -43,12 +44,13 @@ function versionButtonHtml(modelId, modelType, version) {
   const versionName = version?.name || "Unknown version";
   const baseModel = version?.baseModel || "N/A";
   const disabled = versionId ? "" : "disabled";
-  const title = versionId ? `Fill the Download tab with ${versionName}` : "Version ID missing";
+  const workflow = isWorkflowType(modelType);
+  const title = !versionId ? "Version ID missing" : workflow ? `Get workflow: ${versionName} (shows the models it needs)` : `Fill the Download tab with ${versionName}`;
   return `
-    <button type="button" class="civitai-button primary small civitai-search-download-button"
+    <button type="button" class="civitai-button primary small civitai-search-download-button${workflow ? " civitai-get-workflow" : ""}"
             data-model-id="${modelId}" data-version-id="${versionId ?? ""}" data-model-type="${attr(modelType)}"
             title="${attr(title)}" ${disabled}>
-      <span class="base-model-badge">${esc(baseModel)}</span><span class="civitai-version-name">${esc(versionName)}</span>${icon("download")}
+      ${workflow ? `<span class="civitai-get-workflow-label">Get workflow</span>` : ""}<span class="base-model-badge">${esc(baseModel)}</span><span class="civitai-version-name">${esc(versionName)}</span>${icon(workflow ? "layers" : "download")}
     </button>`;
 }
 
@@ -68,6 +70,7 @@ function renderHit(ui, hit, settings) {
   const creator = hit.user?.username || "Unknown creator";
   const modelName = hit.name || "Untitled model";
   const modelType = typeof hit.type === "string" && hit.type ? hit.type : "Other";
+  const isWorkflow = isWorkflowType(modelType);
   const stats = hit.metrics || {};
   const tags = tagNames(hit.tags);
 
@@ -119,7 +122,7 @@ function renderHit(ui, hit, settings) {
     <div class="civitai-thumbnail-container${blur ? " blurred" : ""}" data-nsfw-level="${nsfwLevel}" data-blurrable="${blurrable ? "1" : "0"}" data-reveal-key="${attr(revealKey)}">
       ${thumbnailHtml(hit, modelName)}
       ${blur ? nsfwOverlayHtml(nsfwLevel) : ""}
-      <div class="civitai-type-badge">${esc(modelType)}</div>
+      <div class="civitai-type-badge${isWorkflow ? " workflow" : ""}">${esc(isWorkflow ? "Workflow" : modelType)}</div>
     </div>
     <div class="civitai-search-info">
       <h4 title="${attr(modelName)}">${esc(modelName)}</h4>

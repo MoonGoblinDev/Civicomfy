@@ -35,6 +35,8 @@ export class CivitaiDownloaderAPI {
       } catch (_) {
         errorData = null;
       }
+      // aiohttp answers an unknown route with a plain-text 404; our routes always answer JSON.
+      const routeMissing = status === 404 && (!errorData || typeof errorData !== "object");
       if (!errorData || typeof errorData !== "object") {
         errorData = { error: `HTTP error ${status}`, details: String(rawText || response.statusText || "").substring(0, 500) };
       }
@@ -45,6 +47,7 @@ export class CivitaiDownloaderAPI {
       const bodyRetry = Number(errorData.retry_after);
       err.retryAfter = Number.isFinite(bodyRetry) && bodyRetry > 0 ? bodyRetry : (Number.isFinite(headerRetry) && headerRetry > 0 ? headerRetry : null);
       err.data = errorData;
+      err.routeMissing = routeMissing;
       throw err;
     }
 
@@ -148,6 +151,27 @@ export class CivitaiDownloaderAPI {
   /** params: {items:[...], api_key?, hf_token?, civitai_host?, num_connections?, force_redownload?} -> {results:[...]} */
   static downloadFiles(params) {
     return this._request("/civicomfy/download_files", postJson(params));
+  }
+
+  // --- Workflows (contracts W2-W4) ---
+
+  /**
+   * source: one W1 source ({source: "civitai", model_version_id, file_id} | {source: "hf", repo, revision, path}
+   * | {source: "graph", workflow, name}) plus api_key / hf_token / civitai_host.
+   * -> {workflows: [...], models: [...], missing_nodes: [...], companions: [...], warnings: [...]}
+   */
+  static workflowInspect(params) {
+    return this._request("/civicomfy/workflow/inspect", postJson(params));
+  }
+
+  /** params: W1 source (civitai / hf) + {workflow_ids, subdir, overwrite, api_key, hf_token, civitai_host} -> {saved: [...]} */
+  static workflowSave(params) {
+    return this._request("/civicomfy/workflow/save", postJson(params));
+  }
+
+  /** -> {name, workflow} for a workflow id from workflowInspect (404 once the server cache expired). */
+  static workflowContent(id) {
+    return this._request("/civicomfy/workflow/content", postJson({ id }));
   }
 
   static openPath(downloadId) {
