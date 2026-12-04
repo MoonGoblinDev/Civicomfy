@@ -1,4 +1,6 @@
 import { CivitaiDownloaderAPI } from "../../api/civitai.js";
+import { describeError, errorToastText, renderErrorBlock } from "../../utils/errors.js";
+import { spinner } from "../icons.js";
 
 export function debounceFetchDownloadPreview(ui, delay = 500) {
     clearTimeout(ui.modelPreviewDebounceTimeout);
@@ -7,98 +9,117 @@ export function debounceFetchDownloadPreview(ui, delay = 500) {
     }, delay);
 }
 
+function parseVersionId(value) {
+    const n = parseInt(String(value ?? "").trim(), 10);
+    return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 export async function fetchAndDisplayDownloadPreview(ui) {
     const modelUrlOrId = ui.modelUrlInput.value.trim();
-    const versionId = ui.modelVersionIdInput.value.trim();
+    const versionId = parseVersionId(ui.modelVersionIdInput.value);
+    const requestKey = `${modelUrlOrId}|${versionId ?? ""}`;
+    ui.previewRequestKey = requestKey;
+    ui.setDownloadBlocked(null);
 
     if (!modelUrlOrId) {
-        ui.downloadPreviewArea.innerHTML = '';
+        ui.downloadPreviewArea.replaceChildren();
         return;
     }
 
-    ui.downloadPreviewArea.innerHTML = '<p><i class="fas fa-spinner fa-spin"></i> Loading model details...</p>';
-    ui.ensureFontAwesome();
+    ui.downloadPreviewArea.innerHTML = `<p class="civitai-loading">${spinner()}<span>Loading model details…</span></p>`;
 
+    const settings = ui.settings;
     const params = {
         model_url_or_id: modelUrlOrId,
-        model_version_id: versionId ? parseInt(versionId, 10) : null,
-        api_key: ui.settings.apiKey
+        model_version_id: versionId,
+        api_key: settings.apiKey,
+        civitai_host: settings.civitaiHost,
     };
 
     try {
         const result = await CivitaiDownloaderAPI.getModelDetails(params);
-        if (result && result.success) {
-            ui.renderDownloadPreview(result);
-            // Auto-select model type save location based on Civitai model type
-            if (result.model_type) {
-                await ui.autoSelectModelTypeFromCivitai(result.model_type);
+        if (ui.previewRequestKey !== requestKey) return; // a newer request superseded this one
+        if (result && result.success !== false) {
+            const state = ui.renderDownloadPreview(result);
+            ui.setDownloadBlocked(state?.blocked ? state.reason : null);
+            // Pick the save folder from the Civitai type, once per model (keeps manual choices).
+            const modelKey = String(result.model_id ?? modelUrlOrId);
+            if (result.model_type && ui.lastAutoFolderModel !== modelKey) {
+                ui.lastAutoFolderModel = modelKey;
+                await ui.setDownloadFolder(ui.folderForCivitaiType(result.model_type));
             }
         } else {
-            const message = `Failed to get details: ${result.details || result.error || 'Unknown backend error'}`;
-            ui.downloadPreviewArea.innerHTML = `<p style="color: var(--error-text, #ff6b6b);">${message}</p>`;
+            renderErrorBlock(ui.downloadPreviewArea, { message: result?.error || "Unknown backend error", details: result?.details }, "Failed to get details");
         }
     } catch (error) {
-        const message = `Error fetching details: ${error.details || error.message || 'Unknown error'}`;
-        console.error("Download Preview Fetch Error:", error);
-        ui.downloadPreviewArea.innerHTML = `<p style="color: var(--error-text, #ff6b6b);">${message}</p>`;
+        if (ui.previewRequestKey !== requestKey) return;
+        renderErrorBlock(ui.downloadPreviewArea, error, "Could not load model details");
     }
 }
 
-export async function handleDownloadSubmit(ui) {
-    ui.downloadSubmitButton.disabled = true;
-    ui.downloadSubmitButton.textContent = 'Starting...';
+function resetSubmitButton(ui) {
+    ui.downloadSubmitButton.disabled = !!ui.downloadBlockedReason;
+    ui.setSubmitLabel("Start Download");
+}
 
+export async function handleDownloadSubmit(ui) {
+    if (ui.downloadBlockedReason) {
+        ui.showToast(ui.downloadBlockedReason, "error", 5000);
+        return;
+    }
     const modelUrlOrId = ui.modelUrlInput.value.trim();
     if (!modelUrlOrId) {
-        ui.showToast("Model URL or ID cannot be empty.", "error");
-        ui.downloadSubmitButton.disabled = false;
-        ui.downloadSubmitButton.textContent = 'Start Download';
+        ui.showToast("Enter a model URL or ID first.", "error");
+        ui.modelUrlInput.focus();
         return;
     }
 
-    // Subfolder comes from dropdown; filename is base name only
-    const selectedSubdir = ui.subdirSelect ? ui.subdirSelect.value.trim() : '';
-    const userFilename = ui.customFilenameInput.value.trim();
+    ui.downloadSubmitButton.disabled = true;
+    ui.setSubmitLabel("Starting…", true);
 
+    const settings = ui.settings;
+    const connections = parseInt(ui.downloadConnectionsInput.value, 10);
     const params = {
         model_url_or_id: modelUrlOrId,
         model_type: ui.downloadModelTypeSelect.value,
-        model_version_id: ui.modelVersionIdInput.value ? parseInt(ui.modelVersionIdInput.value, 10) : null,
-        custom_filename: userFilename,
-        subdir: selectedSubdir,
-        num_connections: parseInt(ui.downloadConnectionsInput.value, 10),
+        model_version_id: parseVersionId(ui.modelVersionIdInput.value),
+        custom_filename: ui.customFilenameInput.value.trim(),
+        subdir: ui.subdirSelect ? ui.subdirSelect.value.trim() : "",
+        num_connections: Number.isInteger(connections) ? Math.min(16, Math.max(1, connections)) : settings.numConnections,
         force_redownload: ui.forceRedownloadCheckbox.checked,
-        api_key: ui.settings.apiKey
+        api_key: settings.apiKey,
+        civitai_host: settings.civitaiHost,
     };
 
-    const fileSelectEl = ui.modal.querySelector('#civitai-file-select');
+    const fileSelectEl = ui.modal.querySelector("#civitai-file-select");
     if (fileSelectEl && fileSelectEl.value) {
         const fid = parseInt(fileSelectEl.value, 10);
-        if (!Number.isNaN(fid)) params.file_id = fid;
+        if (Number.isInteger(fid)) params.file_id = fid;
     }
 
     try {
         const result = await CivitaiDownloaderAPI.downloadModel(params);
-
-        if (result.status === 'queued') {
-            ui.showToast(`Download queued: ${result.details?.filename || 'Model'}`, 'success');
-            if (ui.settings.autoOpenStatusTab) {
-                ui.switchTab('status');
-            } else {
-                ui.updateStatus();
-            }
-        } else if (result.status === 'exists' || result.status === 'exists_size_mismatch') {
-            ui.showToast(`${result.message}`, 'info', 4000);
+        const status = result?.status;
+        if (status === "queued") {
+            ui.showToast(`Download queued: ${result.details?.filename || "model"}`, "success");
+            if (settings.autoOpenStatusTab) ui.switchTab("status");
+            else ui.updateStatus();
+        } else if (status === "exists") {
+            ui.showToast(result.message || "The file already exists. Tick \"Force re-download\" to replace it.", "info", 5000);
+        } else if (status === "exists_size_mismatch") {
+            ui.showToast(result.message || "A file with this name exists but its size differs. Tick \"Force re-download\" to replace it.", "warning", 7000);
         } else {
-            console.warn("Unexpected success response from /civitai/download:", result);
-            ui.showToast(`Unexpected status: ${result.status} - ${result.message || ''}`, 'info');
+            ui.showToast(`Unexpected response: ${status ?? "none"} ${result?.message || ""}`.trim(), "info");
         }
     } catch (error) {
-        const message = `Download failed: ${error.details || error.message || 'Unknown error'}`;
-        console.error("Download Submit Error:", error);
-        ui.showToast(message, 'error', 6000);
+        let text;
+        if (error?.status === 409) {
+            text = describeError(error, "Already downloading").text;
+        } else {
+            text = errorToastText(error, "Download failed");
+        }
+        ui.showToast(text, "error", 8000);
     } finally {
-        ui.downloadSubmitButton.disabled = false;
-        ui.downloadSubmitButton.textContent = 'Start Download';
+        resetSubmitButton(ui);
     }
 }

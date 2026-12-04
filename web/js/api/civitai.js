@@ -1,164 +1,127 @@
 // API client for Civicomfy UI
-// Wraps ComfyUI's fetchApi with consistent error handling
+// Wraps ComfyUI's fetchApi with consistent error handling.
 
 import { api } from "../../../../scripts/api.js";
 
+const JSON_HEADERS = { "Content-Type": "application/json" };
+
+function postJson(body) {
+  return { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body ?? {}) };
+}
+
 export class CivitaiDownloaderAPI {
+  /**
+   * Errors thrown carry: message (backend `error`), details (backend `details`), status,
+   * retryAfter (seconds, for 429) and data (the parsed error body).
+   */
   static async _request(endpoint, options = {}) {
+    const url = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+    let response;
     try {
-      const url = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-      const response = await api.fetchApi(url, options);
-
-      if (!response.ok) {
-        let errorData;
-        const status = response.status;
-        const statusText = response.statusText;
-        try {
-          errorData = await response.json();
-          if (typeof errorData !== "object" || errorData === null) {
-            errorData = { detail: String(errorData) };
-          }
-        } catch (_) {
-          const detailText = await response.text().catch(() => `Status ${status} - Could not read error text`);
-          errorData = {
-            error: `HTTP error ${status}`,
-            details: String(detailText).substring(0, 500),
-          };
-        }
-        const err = new Error(errorData.error || errorData.reason || `HTTP Error: ${status} ${statusText}`);
-        err.details = errorData.details || errorData.detail || errorData.error || "No details provided.";
-        err.status = status;
-        throw err;
-      }
-
-      if (response.status === 204 || response.headers.get("Content-Length") === "0") {
-        return null;
-      }
-      return await response.json();
-    } catch (error) {
-      if (!error.details) error.details = error.message;
-      throw error;
+      response = await api.fetchApi(url, options);
+    } catch (networkError) {
+      const err = new Error("Could not reach the ComfyUI server.");
+      err.details = networkError?.message || String(networkError);
+      throw err;
     }
+
+    if (!response.ok) {
+      const status = response.status;
+      let errorData = null;
+      let rawText = "";
+      try {
+        rawText = await response.text();
+        errorData = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {
+        errorData = null;
+      }
+      if (!errorData || typeof errorData !== "object") {
+        errorData = { error: `HTTP error ${status}`, details: String(rawText || response.statusText || "").substring(0, 500) };
+      }
+      const err = new Error(errorData.error || errorData.message || errorData.reason || `HTTP error ${status}`);
+      err.details = errorData.details ?? errorData.detail ?? null;
+      err.status = status;
+      const headerRetry = Number(response.headers?.get?.("Retry-After"));
+      const bodyRetry = Number(errorData.retry_after);
+      err.retryAfter = Number.isFinite(bodyRetry) && bodyRetry > 0 ? bodyRetry : (Number.isFinite(headerRetry) && headerRetry > 0 ? headerRetry : null);
+      err.data = errorData;
+      throw err;
+    }
+
+    if (response.status === 204 || response.headers.get("Content-Length") === "0") {
+      return null;
+    }
+    return await response.json();
   }
 
-  static async downloadModel(params) {
-    return await this._request("/civitai/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-    });
+  /** params: {model_url_or_id, model_type, model_version_id, file_id?, custom_filename, subdir, num_connections, force_redownload, api_key, civitai_host} */
+  static downloadModel(params) {
+    return this._request("/civitai/download", postJson(params));
   }
 
-  static async getModelDetails(params) {
-    return await this._request("/civitai/get_model_details", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-    });
+  /** params: {model_url_or_id, model_version_id, file_id?, api_key, civitai_host} */
+  static getModelDetails(params) {
+    return this._request("/civitai/get_model_details", postJson(params));
   }
 
-  static async getStatus() {
-    return await this._request("/civitai/status");
+  static getStatus() {
+    return this._request("/civitai/status");
   }
 
-  static async cancelDownload(downloadId) {
-    return await this._request("/civitai/cancel", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ download_id: downloadId }),
-    });
+  static cancelDownload(downloadId) {
+    return this._request("/civitai/cancel", postJson({ download_id: downloadId }));
   }
 
-  static async searchModels(params) {
-    return await this._request("/civitai/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-    });
+  /** params: {query, model_types, base_models, sort, limit, page, nsfw, api_key, civitai_host} */
+  static searchModels(params) {
+    return this._request("/civitai/search", postJson(params));
   }
 
-  static async getBaseModels() {
-    return await this._request("/civitai/base_models");
+  /** -> {base_models: [...], model_types: [...]} */
+  static getBaseModels() {
+    return this._request("/civitai/base_models");
   }
 
-  static async getModelTypes() {
-    return await this._request("/civitai/model_types");
+  /** -> {folders: [...], civitai_type_to_folder: {...}, default_folder} */
+  static getModelTypes() {
+    return this._request("/civitai/model_types");
   }
 
-  static async getModelDirs(modelType) {
-    const q = encodeURIComponent(modelType || 'checkpoints');
-    return await this._request(`/civitai/model_dirs?type=${q}`);
+  static getModelDirs(modelType) {
+    const q = encodeURIComponent(modelType || "checkpoints");
+    return this._request(`/civitai/model_dirs?type=${q}`);
   }
 
-  static async createModelDir(modelType, newDir, root = "") {
-    return await this._request("/civitai/create_dir", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model_type: modelType, new_dir: newDir, root }),
-    });
+  static createModelDir(modelType, newDir, root = "") {
+    return this._request("/civitai/create_dir", postJson({ model_type: modelType, new_dir: newDir, root }));
   }
 
-  static async createModelType(name) {
-    return await this._request("/civitai/create_model_type", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
+  static createModelType(name) {
+    return this._request("/civitai/create_model_type", postJson({ name }));
   }
 
-  static async getModelRoots(modelType) {
-    const q = encodeURIComponent(modelType || 'checkpoints');
-    return await this._request(`/civitai/model_roots?type=${q}`);
+  static getGlobalRoot() {
+    return this._request("/civitai/global_root");
   }
 
-  static async createModelRoot(modelType, absPath) {
-    return await this._request("/civitai/create_root", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model_type: modelType, path: absPath }),
-    });
+  static setGlobalRoot(path) {
+    return this._request("/civitai/global_root", postJson({ path }));
   }
 
-  static async getGlobalRoot() {
-    return await this._request("/civitai/global_root");
+  static clearGlobalRoot() {
+    return this._request("/civitai/global_root/clear", postJson({}));
   }
 
-  static async setGlobalRoot(path) {
-    return await this._request("/civitai/global_root", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path }),
-    });
+  /** Retry a failed/cancelled download; the API key is re-sent because history never stores it. */
+  static retryDownload(downloadId, { api_key = "", civitai_host = "" } = {}) {
+    return this._request("/civitai/retry", postJson({ download_id: downloadId, api_key, civitai_host }));
   }
 
-  static async clearGlobalRoot() {
-    return await this._request("/civitai/global_root/clear", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
+  static openPath(downloadId) {
+    return this._request("/civitai/open_path", postJson({ download_id: downloadId }));
   }
 
-  static async retryDownload(downloadId) {
-    return await this._request("/civitai/retry", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ download_id: downloadId }),
-    });
-  }
-
-  static async openPath(downloadId) {
-    return await this._request("/civitai/open_path", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ download_id: downloadId }),
-    });
-  }
-
-  static async clearHistory() {
-    return await this._request("/civitai/clear_history", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
+  static clearHistory() {
+    return this._request("/civitai/clear_history", postJson({}));
   }
 }

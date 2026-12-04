@@ -1,89 +1,111 @@
 import { app } from "../../../scripts/app.js";
 import { addCssLink } from "./utils/dom.js";
+import { SETTINGS_DEFINITIONS, migrateCookieSettings } from "./utils/settings.js";
 import { CivitaiDownloaderUI } from "./ui/UI.js";
 
-console.log("Loading Civicomfy UI...");
-
-// --- Configuration ---
 const EXTENSION_NAME = "Civicomfy";
+const COMMAND_ID = "Civicomfy.Open";
 const CSS_URL = `../civitaiDownloader.css`;
-const PLACEHOLDER_IMAGE_URL = `/extensions/Civicomfy/images/placeholder.jpeg`;
+// Icon class defined in civitaiDownloader.css (an SVG mask), used by the command and the action bar button.
+const ICON_CLASS = "civicomfy-icon";
 
-// Add Menu Button to ComfyUI
-function addMenuButton() {
-    const buttonGroup = document.querySelector(".comfyui-button-group");
+let uiInstance = null;
+let uiInitPromise = null;
 
-    if (!buttonGroup) {
-        console.warn(`[${EXTENSION_NAME}] ComfyUI button group not found. Retrying...`);
-        setTimeout(addMenuButton, 500);
-        return;
-    }
-
-    if (document.getElementById("civitai-downloader-button")) {
-        console.log(`[${EXTENSION_NAME}] Button already exists.`);
-        return;
-    }
-
-    const civitaiButton = document.createElement("button");
-    civitaiButton.textContent = "Civicomfy";
-    civitaiButton.id = "civitai-downloader-button";
-    civitaiButton.title = "Open Civicomfy";
-
-    civitaiButton.onclick = async () => {
-        if (!window.civitaiDownloaderUI) {
-            console.info(`[${EXTENSION_NAME}] Creating CivitaiDownloaderUI instance...`);
-            window.civitaiDownloaderUI = new CivitaiDownloaderUI();
-            document.body.appendChild(window.civitaiDownloaderUI.modal);
-
+async function getUI() {
+    if (uiInstance) return uiInstance;
+    if (!uiInitPromise) {
+        uiInitPromise = (async () => {
+            const ui = new CivitaiDownloaderUI();
+            document.body.appendChild(ui.modal);
+            uiInstance = ui;
             try {
-                await window.civitaiDownloaderUI.initializeUI();
-                console.info(`[${EXTENSION_NAME}] UI Initialization complete.`);
+                await ui.initializeUI();
             } catch (error) {
                 console.error(`[${EXTENSION_NAME}] Error during UI initialization:`, error);
-                window.civitaiDownloaderUI?.showToast("Error initializing UI components. Check console.", "error", 5000);
+                ui.showToast("Error initializing Civicomfy. Check the browser console.", "error", 5000);
             }
-        }
+            return ui;
+        })();
+    }
+    return uiInitPromise;
+}
 
-        if (window.civitaiDownloaderUI) {
-            window.civitaiDownloaderUI.openModal();
-        } else {
-            console.error(`[${EXTENSION_NAME}] Cannot open modal: UI instance not available.`);
-            alert("Civicomfy failed to initialize. Please check the browser console for errors.");
-        }
-    };
-
-    buttonGroup.appendChild(civitaiButton);
-    console.log(`[${EXTENSION_NAME}] Civicomfy button added to .comfyui-button-group.`);
-
-    const menu = document.querySelector(".comfy-menu");
-    if (!buttonGroup.contains(civitaiButton) && menu && !menu.contains(civitaiButton)) {
-        console.warn(`[${EXTENSION_NAME}] Failed to append button to group, falling back to menu.`);
-        const settingsButton = menu.querySelector("#comfy-settings-button");
-        if (settingsButton) {
-            settingsButton.insertAdjacentElement("beforebegin", civitaiButton);
-        } else {
-            menu.appendChild(civitaiButton);
-        }
+async function openCivicomfy() {
+    try {
+        const ui = await getUI();
+        ui.openModal();
+    } catch (error) {
+        console.error(`[${EXTENSION_NAME}] Cannot open the UI:`, error);
     }
 }
 
-// --- Initialization ---
+// --- Fallback for old frontends without app.extensionManager (or with the legacy menu) ---
+function addLegacyMenuButton(attempt = 0) {
+    if (document.getElementById("civitai-downloader-button")) return;
+    const buttonGroup = document.querySelector(".comfyui-button-group");
+    const legacyMenu = document.querySelector(".comfy-menu");
+    if (!buttonGroup && !legacyMenu) {
+        // Bounded retry: the menu may not be in the DOM yet. Give up after ~5 seconds.
+        if (attempt < 10) setTimeout(() => addLegacyMenuButton(attempt + 1), 500);
+        return;
+    }
+    const button = document.createElement("button");
+    button.id = "civitai-downloader-button";
+    button.type = "button";
+    button.textContent = "Civicomfy";
+    button.title = "Open Civicomfy";
+    button.addEventListener("click", openCivicomfy);
+    if (buttonGroup) {
+        buttonGroup.appendChild(button);
+    } else {
+        const settingsButton = legacyMenu.querySelector("#comfy-settings-button");
+        if (settingsButton) settingsButton.insertAdjacentElement("beforebegin", button);
+        else legacyMenu.appendChild(button);
+    }
+}
+
+function usesLegacyMenu() {
+    if (!app.extensionManager) return true;
+    try {
+        const value = app.extensionManager.setting?.get?.("Comfy.UseNewMenu");
+        return value === "Disabled";
+    } catch (_) {
+        return false;
+    }
+}
+
 app.registerExtension({
     name: "Civicomfy.CivitaiDownloader",
-    async setup(appInstance) {
-        console.log(`[${EXTENSION_NAME}] Setting up Civicomfy Extension...`);
+    settings: SETTINGS_DEFINITIONS,
+    commands: [
+        {
+            id: COMMAND_ID,
+            label: "Civicomfy: Search and download Civitai models",
+            menubarLabel: "Civicomfy",
+            icon: ICON_CLASS,
+            function: openCivicomfy,
+        },
+    ],
+    menuCommands: [
+        { path: ["Extensions"], commands: [COMMAND_ID] },
+    ],
+    // Ignored by frontends that don't support action bar buttons.
+    actionBarButtons: [
+        {
+            icon: ICON_CLASS,
+            label: "Civicomfy",
+            tooltip: "Search and download models from Civitai",
+            onClick: openCivicomfy,
+        },
+    ],
+    async setup() {
         addCssLink(CSS_URL);
-        addMenuButton();
-
-        // Optional: Pre-check placeholder image
-        fetch(PLACEHOLDER_IMAGE_URL)
-            .then(res => {
-                if (!res.ok) {
-                    console.warn(`[${EXTENSION_NAME}] Placeholder image not found at ${PLACEHOLDER_IMAGE_URL}.`);
-                }
-            })
-            .catch(err => console.warn(`[${EXTENSION_NAME}] Error checking for placeholder image:`, err));
-
-        console.log(`[${EXTENSION_NAME}] Extension setup complete. UI will initialize on first click.`);
+        try {
+            await migrateCookieSettings();
+        } catch (error) {
+            console.warn(`[${EXTENSION_NAME}] Could not migrate settings from the old cookie:`, error);
+        }
+        if (usesLegacyMenu()) addLegacyMenuButton();
     },
 });

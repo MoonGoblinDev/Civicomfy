@@ -1,14 +1,21 @@
 [project]
 name = "civicomfy"
 description = "Civicomfy seamlessly integrates Civitai's vast model repository directly into ComfyUI, allowing you to search, download, and organize AI models without leaving your workflow."
-version = "1.1.0"
+version = "1.2.0"
 license = {file = "LICENSE"}
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["requests"]
+classifiers = [
+    "Operating System :: OS Independent",
+]
 
 [project.urls]
 Repository = "https://github.com/MoonGoblinDev/Civicomfy"
+"Bug Tracker" = "https://github.com/MoonGoblinDev/Civicomfy/issues"
 #  Used by Comfy Registry https://comfyregistry.org
 
 [tool.comfy]
 PublisherId = "moongoblin"
 DisplayName = "Civicomfy"
-Icon = ""
+includes = []

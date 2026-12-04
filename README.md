@@ -28,19 +28,30 @@ ComfyUI Manager
 
 ## Usage
 
-1. Start ComfyUI with Civicomfy installed
-2. Access the Civicomfy panel from the Civicomfy menu button at the right top area.
-3. Search for models
-4. Click the download button on any model to save it to your local installation
-5. Models become immediately available in ComfyUI nodes
+1. Start ComfyUI with Civicomfy installed.
+2. Open Civicomfy from the **Civicomfy** button in the top action bar, or from **Menu → Extensions → Civicomfy**.
+3. Search Civitai (filter by type and base model), or paste a model / version link on the Download tab.
+4. Pick a version: Civicomfy fills in the download form and chooses the matching model folder.
+5. Downloads are checked against Civitai's SHA256 hash and appear in ComfyUI's model lists when done.
 
 ## Configuration
 
-- Enter your Civitai API Token in the settings, or set `CIVITAI_API_KEY` in the server environment (useful for cloud deployments like RunPod).
-- Optional: set a **Global Download Root** in Civicomfy settings.
-  - When set, Civicomfy saves to `<global_root>/<model_type>` (for example `/runpod-volume/ComfyUI/checkpoints` or `/runpod-volume/ComfyUI/loras`).
-  - When empty, Civicomfy uses the default ComfyUI paths (`folder_paths` / `extra_model_paths.yaml`).
-  - The global root is persisted on disk in `custom_nodes/Civicomfy/root_settings.json`.
+All settings live in ComfyUI's settings panel under **Civicomfy** (also editable from the Settings tab in the Civicomfy window).
+
+- **Civitai API key**: needed for many downloads (login-only, early access, and some creators' models).
+  Create one at [civitai.com/user/account](https://civitai.com/user/account) with the **Models: Read** (`ModelsRead`) scope or full access.
+  You can also set `CIVITAI_API_KEY` in the server environment (useful for RunPod and other cloud setups).
+  The key is never written to Civicomfy's history file or logs, and it is only sent to Civitai itself.
+- **Civitai site**: `civitai.red` (default, all content) or `civitai.com` (SFW site). Links from civitai.com, civitai.red and civitai.green all work.
+  The server-side default can be set with `CIVITAI_HOST`.
+- **Connections per file**: 1–16 parallel connections for large files (default 4).
+- **Hide explicit models in search** and **blur level**: hide models with X/XXX-rated galleries, and blur thumbnails at or above a Civitai nsfwLevel.
+- **Global download root** (optional, Settings tab): when set, Civicomfy saves to `<global_root>/<model_folder>`
+  (for example `/runpod-volume/ComfyUI/loras`). When empty, it uses ComfyUI's model paths (`folder_paths` / `extra_model_paths.yaml`).
+  It is stored in `custom_nodes/Civicomfy/root_settings.json`. System folders and ComfyUI's `custom_nodes`, `user`, `input` and `output` folders are refused.
+
+Downloads only go into ComfyUI model folders (or your configured roots), and only model file types
+(`.safetensors`, `.ckpt`, `.pt`, `.pth`, `.bin`, `.gguf`, `.onnx`, `.sft`, `.zip`, and a few config formats) are allowed.
 
 ## Screenshots
 <img width="911" alt="Screenshot 2025-04-08 at 11 24 40" src="https://github.com/user-attachments/assets/b9be0c32-729d-490e-be61-2dc072cd9b15" />
@@ -50,6 +61,11 @@ ComfyUI Manager
 
 
 
+
+## Requirements
+
+- ComfyUI with the current frontend (the menu button uses the frontend's extension API; older frontends get a fallback button).
+- Python 3.10+.
 
 ## Contributing
 

@@ -4,448 +4,532 @@ import { handleDownloadSubmit, fetchAndDisplayDownloadPreview, debounceFetchDown
 import { handleSearchSubmit } from "./handlers/searchHandler.js";
 import {
     handleSettingsSave,
-    loadAndApplySettings,
-    loadSettingsFromCookie,
-    saveSettingsToCookie,
     applySettings,
-    getDefaultSettings,
     loadGlobalRootSetting,
     handleSetGlobalRoot,
     handleClearGlobalRoot,
 } from "./handlers/settingsHandler.js";
-import { startStatusUpdates, stopStatusUpdates, updateStatus, handleCancelDownload, handleRetryDownload, handleOpenPath, handleClearHistory } from "./handlers/statusHandler.js";
+import {
+    startStatusUpdates,
+    stopStatusUpdates,
+    updateStatus,
+    handleCancelDownload,
+    handleRetryDownload,
+    handleOpenPath,
+    requestClearHistory,
+    handleClearHistory,
+} from "./handlers/statusHandler.js";
 import { renderSearchResults } from "./searchRenderer.js";
 import { renderDownloadList } from "./statusRenderer.js";
 import { renderDownloadPreview } from "./previewRenderer.js";
 import { modalTemplate } from "./templates.js";
+import { icon, spinner } from "./icons.js";
 import { CivitaiDownloaderAPI } from "../api/civitai.js";
+import { readSettings } from "../utils/settings.js";
+import { setSelectOptions, hasOption } from "../utils/dom.js";
+import { hasComfyConfirm, comfyConfirm } from "../utils/comfy.js";
+
+// Used when the backend is older than contract §4 (no model_types in /civitai/base_models).
+const FALLBACK_SEARCH_TYPES = [
+    "Checkpoint", "LORA", "LoCon", "DoRA", "TextualInversion", "Hypernetwork", "Controlnet", "Upscaler",
+    "MotionModule", "VAE", "TextEncoder", "UNet", "CLIPVision", "Poses", "Wildcards", "Detection",
+];
+
+// Used when /civitai/model_types returns the legacy {key: displayName} shape.
+const FALLBACK_TYPE_TO_FOLDER = {
+    Checkpoint: "checkpoints", LORA: "loras", LoCon: "loras", DoRA: "loras", TextualInversion: "embeddings",
+    Hypernetwork: "hypernetworks", Controlnet: "controlnet", Upscaler: "upscale_models", VAE: "vae",
+    TextEncoder: "text_encoders", CLIP: "text_encoders", UNet: "diffusion_models", CLIPVision: "clip_vision",
+    MotionModule: "motion_models", Poses: "poses", Wildcards: "wildcards", Detection: "ultralytics",
+};
+
+const TYPE_LABELS = {
+    LORA: "LoRA", LoCon: "LyCORIS / LoCon", DoRA: "DoRA", TextualInversion: "Embedding (Textual Inversion)",
+    Controlnet: "ControlNet", MotionModule: "Motion Module", TextEncoder: "Text Encoder", UNet: "UNet / Diffusion model",
+    CLIPVision: "CLIP Vision", VisionLanguage: "Vision-Language", LLM: "LLM", ComfyWorkflows: "Comfy Workflows",
+    AestheticGradient: "Aesthetic Gradient",
+};
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export class CivitaiDownloaderUI {
     constructor() {
         this.modal = null;
         this.tabs = {};
         this.tabContents = {};
-        this.activeTab = 'download';
-        this.modelTypes = {};
+        this.activeTab = "download";
+        this.folders = [];
+        this.civitaiTypeToFolder = {};
+        this.defaultFolder = "checkpoints";
         this.statusInterval = null;
         this.statusData = { queue: [], active: [], history: [] };
+        this.lastStatusSerialized = null;
         this.baseModels = [];
         this.searchPagination = { currentPage: 1, totalPages: 1, limit: 20 };
-        this.settings = this.getDefaultSettings();
-        this.toastTimeout = null;
         this.modelPreviewDebounceTimeout = null;
+        this.revealedThumbs = new Set();
+        this.downloadBlockedReason = null;
+        this.externalDialogOpen = false;
+        this.fallbackConfirmResolve = null;
+        this.previouslyFocused = null;
 
-        this.updateStatus();
         this.buildModalHTML();
         this.cacheDOMElements();
         this.setupEventListeners();
-        this.feedback = new Feedback(this.modal.querySelector('#civitai-toast'));
-        // Ensure icon stylesheet is loaded so buttons render icons immediately
-        this.ensureFontAwesome();
+        this.feedback = new Feedback(this.toastElement);
+    }
+
+    /** Live view of the ComfyUI settings store (changes in ComfyUI Settings apply right away). */
+    get settings() {
+        return readSettings();
     }
 
     // --- Core UI Methods ---
     buildModalHTML() {
-        this.modal = document.createElement('div');
-        this.modal.className = 'civitai-downloader-modal';
-        this.modal.id = 'civitai-downloader-modal';
-        this.modal.innerHTML = modalTemplate(this.settings);
+        this.modal = document.createElement("div");
+        this.modal.className = "civitai-downloader-modal";
+        this.modal.id = "civitai-downloader-modal";
+        this.modal.innerHTML = modalTemplate();
     }
 
     cacheDOMElements() {
-        this.closeButton = this.modal.querySelector('#civitai-close-modal');
-        this.tabContainer = this.modal.querySelector('.civitai-downloader-tabs');
+        const q = (sel) => this.modal.querySelector(sel);
+        this.dialogElement = q(".civitai-downloader-modal-content");
+        this.closeButton = q("#civitai-close-modal");
+        this.tabContainer = q(".civitai-downloader-tabs");
 
-        // Download Tab
-        this.downloadForm = this.modal.querySelector('#civitai-download-form');
-        this.downloadPreviewArea = this.modal.querySelector('#civitai-download-preview-area');
-        this.modelUrlInput = this.modal.querySelector('#civitai-model-url');
-        this.modelVersionIdInput = this.modal.querySelector('#civitai-model-version-id');
-        this.downloadModelTypeSelect = this.modal.querySelector('#civitai-model-type');
-        this.createModelTypeButton = this.modal.querySelector('#civitai-create-model-type');
-        this.customFilenameInput = this.modal.querySelector('#civitai-custom-filename');
-        this.subdirSelect = this.modal.querySelector('#civitai-subdir-select');
-        this.createSubdirButton = this.modal.querySelector('#civitai-create-subdir');
-        this.saveBasePathHint = this.modal.querySelector('#civitai-save-base-path');
-        this.downloadConnectionsInput = this.modal.querySelector('#civitai-connections');
-        this.forceRedownloadCheckbox = this.modal.querySelector('#civitai-force-redownload');
-        this.downloadSubmitButton = this.modal.querySelector('#civitai-download-submit');
+        // Download tab
+        this.downloadForm = q("#civitai-download-form");
+        this.downloadPreviewArea = q("#civitai-download-preview-area");
+        this.modelUrlInput = q("#civitai-model-url");
+        this.modelVersionIdInput = q("#civitai-model-version-id");
+        this.downloadModelTypeSelect = q("#civitai-model-type");
+        this.createModelTypeButton = q("#civitai-create-model-type");
+        this.customFilenameInput = q("#civitai-custom-filename");
+        this.subdirSelect = q("#civitai-subdir-select");
+        this.createSubdirButton = q("#civitai-create-subdir");
+        this.saveBasePathHint = q("#civitai-save-base-path");
+        this.downloadConnectionsInput = q("#civitai-connections");
+        this.forceRedownloadCheckbox = q("#civitai-force-redownload");
+        this.downloadSubmitButton = q("#civitai-download-submit");
+        this.downloadBlockedReasonEl = q("#civitai-download-blocked-reason");
+        this.noApiKeyHint = q("#civitai-no-api-key-hint");
 
-        // Search Tab
-        this.searchForm = this.modal.querySelector('#civitai-search-form');
-        this.searchQueryInput = this.modal.querySelector('#civitai-search-query');
-        this.searchTypeSelect = this.modal.querySelector('#civitai-search-type');
-        this.searchBaseModelSelect = this.modal.querySelector('#civitai-search-base-model');
-        this.searchSortSelect = this.modal.querySelector('#civitai-search-sort');
-        this.searchPeriodSelect = this.modal.querySelector('#civitai-search-period');
-        this.searchSubmitButton = this.modal.querySelector('#civitai-search-submit');
-        this.searchResultsContainer = this.modal.querySelector('#civitai-search-results');
-        this.searchPaginationContainer = this.modal.querySelector('#civitai-search-pagination');
+        // Search tab
+        this.searchForm = q("#civitai-search-form");
+        this.searchQueryInput = q("#civitai-search-query");
+        this.searchTypeSelect = q("#civitai-search-type");
+        this.searchBaseModelSelect = q("#civitai-search-base-model");
+        this.searchSortSelect = q("#civitai-search-sort");
+        this.searchSubmitButton = q("#civitai-search-submit");
+        this.searchResultsContainer = q("#civitai-search-results");
+        this.searchPaginationContainer = q("#civitai-search-pagination");
 
-        // Status Tab
-        this.statusContent = this.modal.querySelector('#civitai-status-content');
-        this.activeListContainer = this.modal.querySelector('#civitai-active-list');
-        this.queuedListContainer = this.modal.querySelector('#civitai-queued-list');
-        this.historyListContainer = this.modal.querySelector('#civitai-history-list');
-        this.statusIndicator = this.modal.querySelector('#civitai-status-indicator');
-        this.activeCountSpan = this.modal.querySelector('#civitai-active-count');
-        this.clearHistoryButton = this.modal.querySelector('#civitai-clear-history-button');
-        this.confirmClearModal = this.modal.querySelector('#civitai-confirm-clear-modal');
-        this.confirmClearYesButton = this.modal.querySelector('#civitai-confirm-clear-yes');
-        this.confirmClearNoButton = this.modal.querySelector('#civitai-confirm-clear-no');
+        // Status tab
+        this.statusContent = q("#civitai-status-content");
+        this.activeListContainer = q("#civitai-active-list");
+        this.queuedListContainer = q("#civitai-queued-list");
+        this.historyListContainer = q("#civitai-history-list");
+        this.statusIndicator = q("#civitai-status-indicator");
+        this.activeCountSpan = q("#civitai-active-count");
+        this.clearHistoryButton = q("#civitai-clear-history-button");
+        this.confirmClearModal = q("#civitai-confirm-clear-modal");
+        this.confirmClearYesButton = q("#civitai-confirm-clear-yes");
+        this.confirmClearNoButton = q("#civitai-confirm-clear-no");
 
-        // Settings Tab
-        this.settingsForm = this.modal.querySelector('#civitai-settings-form');
-        this.settingsApiKeyInput = this.modal.querySelector('#civitai-settings-api-key');
-        this.settingsGlobalRootInput = this.modal.querySelector('#civitai-settings-global-root');
-        this.settingsSetGlobalRootButton = this.modal.querySelector('#civitai-settings-set-global-root');
-        this.settingsClearGlobalRootButton = this.modal.querySelector('#civitai-settings-clear-global-root');
-        this.settingsConnectionsInput = this.modal.querySelector('#civitai-settings-connections');
-        this.settingsDefaultTypeSelect = this.modal.querySelector('#civitai-settings-default-type');
-        this.settingsAutoOpenCheckbox = this.modal.querySelector('#civitai-settings-auto-open-status');
-        this.settingsHideMatureCheckbox = this.modal.querySelector('#civitai-settings-hide-mature');
-        this.settingsNsfwThresholdInput = this.modal.querySelector('#civitai-settings-nsfw-threshold');
-        this.settingsSaveButton = this.modal.querySelector('#civitai-settings-save');
+        // Settings tab
+        this.settingsForm = q("#civitai-settings-form");
+        this.settingsApiKeyInput = q("#civitai-settings-api-key");
+        this.settingsHostSelect = q("#civitai-settings-host");
+        this.settingsGlobalRootInput = q("#civitai-settings-global-root");
+        this.settingsSetGlobalRootButton = q("#civitai-settings-set-global-root");
+        this.settingsClearGlobalRootButton = q("#civitai-settings-clear-global-root");
+        this.settingsConnectionsInput = q("#civitai-settings-connections");
+        this.settingsDefaultTypeSelect = q("#civitai-settings-default-type");
+        this.settingsAutoOpenCheckbox = q("#civitai-settings-auto-open-status");
+        this.settingsHideMatureCheckbox = q("#civitai-settings-hide-mature");
+        this.settingsNsfwThresholdSelect = q("#civitai-settings-nsfw-threshold");
+        this.settingsSearchLimitInput = q("#civitai-settings-search-limit");
+        this.settingsSaveButton = q("#civitai-settings-save");
 
-        // Toast Notification
-        this.toastElement = this.modal.querySelector('#civitai-toast');
+        this.toastElement = q("#civitai-toast");
 
-        // Collect tabs and contents
         this.tabs = {};
-        this.modal.querySelectorAll('.civitai-downloader-tab').forEach(tab => {
+        this.modal.querySelectorAll(".civitai-downloader-tab").forEach((tab) => {
             this.tabs[tab.dataset.tab] = tab;
         });
         this.tabContents = {};
-        this.modal.querySelectorAll('.civitai-downloader-tab-content').forEach(content => {
-            const tabName = content.id.replace('civitai-tab-', '');
+        this.modal.querySelectorAll(".civitai-downloader-tab-content").forEach((content) => {
+            const tabName = content.id.replace("civitai-tab-", "");
             if (tabName) this.tabContents[tabName] = content;
         });
-    }
-
-    async initializeUI() {
-        console.info("[Civicomfy] Initializing UI components...");
-        await this.populateModelTypes();
-        await this.populateBaseModels();
-        this.loadAndApplySettings();
-        await this.loadGlobalRootSetting();
-        if (this.downloadModelTypeSelect) {
-            await this.loadAndPopulateSubdirs(this.downloadModelTypeSelect.value);
+        for (const [name, tab] of Object.entries(this.tabs)) {
+            tab.id = `civitai-tabbtn-${name}`;
+            tab.tabIndex = name === this.activeTab ? 0 : -1;
+            this.tabContents[name]?.setAttribute("aria-labelledby", tab.id);
         }
     }
 
+    async initializeUI() {
+        await Promise.all([this.populateModelTypes(), this.populateBaseModels(), this.loadGlobalRootSetting()]);
+        this.applySettings();
+        await this.setDownloadFolder(this.preferredDefaultFolder(), { force: true });
+    }
+
+    // --- Model folders (contract §3) ---
     async populateModelTypes() {
-        console.log("[Civicomfy] Populating model types...");
         try {
-            const types = await CivitaiDownloaderAPI.getModelTypes();
-            if (!types || typeof types !== 'object' || Object.keys(types).length === 0) {
-                 throw new Error("Received invalid model types data format.");
+            const res = await CivitaiDownloaderAPI.getModelTypes();
+            let folders = [];
+            let typeMap = {};
+            let defaultFolder = "checkpoints";
+            if (res && Array.isArray(res.folders)) {
+                folders = res.folders.filter((f) => typeof f === "string" && f);
+                typeMap = res.civitai_type_to_folder && typeof res.civitai_type_to_folder === "object" ? res.civitai_type_to_folder : {};
+                if (typeof res.default_folder === "string" && res.default_folder) defaultFolder = res.default_folder;
+            } else if (res && typeof res === "object") {
+                folders = Object.keys(res); // legacy {key: displayName}
+                typeMap = FALLBACK_TYPE_TO_FOLDER;
             }
-            this.modelTypes = types;
-            const sortedTypes = Object.entries(this.modelTypes).sort((a, b) => a[1].localeCompare(b[1]));
+            if (folders.length === 0) throw new Error("No model folders received.");
 
-            this.downloadModelTypeSelect.innerHTML = '';
-            this.searchTypeSelect.innerHTML = '<option value="any">Any Type</option>';
-            this.settingsDefaultTypeSelect.innerHTML = '';
-
-            sortedTypes.forEach(([key, displayName]) => {
-                const option = document.createElement('option');
-                option.value = key;
-                option.textContent = displayName;
-            this.downloadModelTypeSelect.appendChild(option.cloneNode(true));
-            this.settingsDefaultTypeSelect.appendChild(option.cloneNode(true));
-            this.searchTypeSelect.appendChild(option.cloneNode(true));
-        });
-        // After types are populated, load subdirs for the current selection
-        await this.loadAndPopulateSubdirs(this.downloadModelTypeSelect.value);
+            this.folders = [...new Set(folders)].sort((a, b) => a.localeCompare(b));
+            this.civitaiTypeToFolder = typeMap;
+            this.defaultFolder = this.folders.includes(defaultFolder) ? defaultFolder : this.folders[0];
         } catch (error) {
-            console.error("[Civicomfy] Failed to get or populate model types:", error);
-            this.showToast('Failed to load model types', 'error');
-            this.downloadModelTypeSelect.innerHTML = '<option value="checkpoints">Checkpoints (Default)</option>';
-            this.modelTypes = { "checkpoints": "Checkpoints (Default)" };
+            console.error("[Civicomfy] Failed to load model folders:", error);
+            this.showToast("Failed to load model folders.", "error");
+            this.folders = ["checkpoints"];
+            this.civitaiTypeToFolder = FALLBACK_TYPE_TO_FOLDER;
+            this.defaultFolder = "checkpoints";
+        }
+        const current = this.downloadModelTypeSelect.value;
+        const items = this.folders.map((f) => ({ value: f, text: f }));
+        setSelectOptions(this.downloadModelTypeSelect, items);
+        setSelectOptions(this.settingsDefaultTypeSelect, items);
+        if (hasOption(this.downloadModelTypeSelect, current)) this.downloadModelTypeSelect.value = current;
+    }
+
+    preferredDefaultFolder() {
+        const wanted = this.settings.defaultModelType;
+        return this.folders.includes(wanted) ? wanted : this.defaultFolder;
+    }
+
+    /** Folder for a Civitai model type (e.g. "LORA" -> "loras"); falls back to the default folder. */
+    folderForCivitaiType(civitaiType) {
+        if (typeof civitaiType === "string" && civitaiType) {
+            const map = this.civitaiTypeToFolder || {};
+            let folder = map[civitaiType];
+            if (!folder) {
+                const key = Object.keys(map).find((k) => k.toLowerCase() === civitaiType.toLowerCase());
+                folder = key ? map[key] : null;
+            }
+            if (folder && this.folders.includes(folder)) return folder;
+        }
+        return this.defaultFolder;
+    }
+
+    async setDownloadFolder(folder, { force = false } = {}) {
+        const select = this.downloadModelTypeSelect;
+        if (!select || !folder || !hasOption(select, folder)) return;
+        if (select.value !== folder || force) {
+            select.value = folder;
+            await this.loadAndPopulateSubdirs(folder);
+            if (this.subdirSelect) this.subdirSelect.value = "";
         }
     }
 
     async loadAndPopulateSubdirs(modelType) {
+        const select = this.subdirSelect;
+        if (!select || !modelType) return;
+        const requested = modelType;
         try {
             const res = await CivitaiDownloaderAPI.getModelDirs(modelType);
-            const select = this.subdirSelect;
-            if (!select) return;
+            if (this.downloadModelTypeSelect.value !== requested) return; // user switched meanwhile
             const current = select.value;
-            select.innerHTML = '';
-            const optRoot = document.createElement('option');
-            optRoot.value = '';
-            optRoot.textContent = '(root)';
-            select.appendChild(optRoot);
-            if (res && Array.isArray(res.subdirs)) {
-                // res.subdirs contains '' for root; skip empty since we added (root)
-                res.subdirs.filter(p => p && typeof p === 'string').forEach(rel => {
-                    const opt = document.createElement('option');
-                    opt.value = rel;
-                    opt.textContent = rel;
-                    select.appendChild(opt);
-                });
-            }
-            // Restore selection if still present
-            if (Array.from(select.options).some(o => o.value === current)) {
-                select.value = current;
-            }
+            const subdirs = Array.isArray(res?.subdirs) ? res.subdirs.filter((p) => p && typeof p === "string") : [];
+            setSelectOptions(select, [{ value: "", text: "(root)" }, ...subdirs.map((rel) => ({ value: rel, text: rel }))]);
+            if (hasOption(select, current)) select.value = current;
             if (this.saveBasePathHint) {
-                const basePath = (res && typeof res.base_dir === 'string') ? res.base_dir : '';
-                this.saveBasePathHint.textContent = basePath ? `Base path: ${basePath}` : '';
+                const basePath = typeof res?.base_dir === "string" ? res.base_dir : "";
+                this.saveBasePathHint.textContent = basePath ? `Base path: ${basePath}` : "";
             }
         } catch (e) {
-            console.error('[Civicomfy] Failed to load subdirectories:', e);
-            if (this.subdirSelect) {
-                this.subdirSelect.innerHTML = '<option value="">(root)</option>';
-            }
-            if (this.saveBasePathHint) {
-                this.saveBasePathHint.textContent = '';
-            }
+            console.error("[Civicomfy] Failed to load subfolders:", e);
+            setSelectOptions(select, [{ value: "", text: "(root)" }]);
+            if (this.saveBasePathHint) this.saveBasePathHint.textContent = "";
         }
     }
 
-    // (loadAndPopulateRoots removed; dynamic types already reflect models/ subfolders)
-
+    // --- Search filters (contract §4) ---
     async populateBaseModels() {
-        console.log("[Civicomfy] Populating base models...");
+        let baseModels = [];
+        let modelTypes = [];
         try {
             const result = await CivitaiDownloaderAPI.getBaseModels();
-            if (!result || !Array.isArray(result.base_models)) {
-                throw new Error("Invalid base models data format received.");
-            }
-            this.baseModels = result.base_models.sort();
-            const existingOptions = Array.from(this.searchBaseModelSelect.options);
-            existingOptions.slice(1).forEach(opt => opt.remove());
-            this.baseModels.forEach(baseModelName => {
-                const option = document.createElement('option');
-                option.value = baseModelName;
-                option.textContent = baseModelName;
-                this.searchBaseModelSelect.appendChild(option);
-            });
+            if (!result || !Array.isArray(result.base_models)) throw new Error("Invalid base models data received.");
+            baseModels = result.base_models.filter((b) => typeof b === "string" && b);
+            if (Array.isArray(result.model_types)) modelTypes = result.model_types.filter((t) => typeof t === "string" && t);
         } catch (error) {
-             console.error("[Civicomfy] Failed to get or populate base models:", error);
-             this.showToast('Failed to load base models list', 'error');
+            console.error("[Civicomfy] Failed to load base models:", error);
+            this.showToast("Failed to load the base model list.", "error");
         }
+        if (modelTypes.length === 0) modelTypes = FALLBACK_SEARCH_TYPES;
+
+        this.baseModels = [...new Set(baseModels)].sort((a, b) => a.localeCompare(b));
+        setSelectOptions(this.searchBaseModelSelect, [
+            { value: "any", text: "Any base model" },
+            ...this.baseModels.map((b) => ({ value: b, text: b })),
+        ]);
+        const typeItems = modelTypes
+            .map((t) => ({ value: t, text: TYPE_LABELS[t] || t }))
+            .sort((a, b) => a.text.localeCompare(b.text));
+        setSelectOptions(this.searchTypeSelect, [{ value: "any", text: "Any type" }, ...typeItems]);
+    }
+
+    /** Fill the Download tab from a search result and switch to it. */
+    async prefillDownload({ modelId, versionId, civitaiType }) {
+        this.modelUrlInput.value = String(modelId);
+        this.modelVersionIdInput.value = String(versionId);
+        this.customFilenameInput.value = "";
+        this.forceRedownloadCheckbox.checked = false;
+        this.lastAutoFolderModel = String(modelId);
+        this.switchTab("download");
+        this.showToast(`Filled the download form for model ${modelId}.`, "info", 3000);
+        await this.setDownloadFolder(this.folderForCivitaiType(civitaiType));
+        this.fetchAndDisplayDownloadPreview();
+    }
+
+    setDownloadBlocked(reason) {
+        this.downloadBlockedReason = reason || null;
+        this.downloadSubmitButton.disabled = !!reason;
+        this.downloadSubmitButton.title = reason || "";
+        if (this.downloadBlockedReasonEl) {
+            this.downloadBlockedReasonEl.textContent = reason || "";
+            this.downloadBlockedReasonEl.hidden = !reason;
+        }
+    }
+
+    setSubmitLabel(text, busy = false) {
+        this.downloadSubmitButton.innerHTML = busy ? spinner() : icon("download");
+        const span = document.createElement("span");
+        span.textContent = text;
+        this.downloadSubmitButton.appendChild(span);
+    }
+
+    updateApiKeyHint() {
+        if (this.noApiKeyHint) this.noApiKeyHint.hidden = !!this.settings.apiKey;
     }
 
     switchTab(tabId) {
-        if (this.activeTab === tabId || !this.tabs[tabId] || !this.tabContents[tabId]) return;
+        if (!this.tabs[tabId] || !this.tabContents[tabId]) return;
+        if (this.activeTab !== tabId) {
+            const prev = this.activeTab;
+            this.tabs[prev]?.classList.remove("active");
+            this.tabs[prev]?.setAttribute("aria-selected", "false");
+            if (this.tabs[prev]) this.tabs[prev].tabIndex = -1;
+            this.tabContents[prev]?.classList.remove("active");
 
-        this.tabs[this.activeTab]?.classList.remove('active');
-        this.tabContents[this.activeTab]?.classList.remove('active');
+            this.tabs[tabId].classList.add("active");
+            this.tabs[tabId].setAttribute("aria-selected", "true");
+            this.tabs[tabId].tabIndex = 0;
+            this.tabContents[tabId].classList.add("active");
+            this.tabContents[tabId].scrollTop = 0;
+            this.activeTab = tabId;
+        }
 
-        this.tabs[tabId].classList.add('active');
-        this.tabContents[tabId].classList.add('active');
-        this.tabContents[tabId].scrollTop = 0;
-        this.activeTab = tabId;
-
-        if (tabId === 'status') this.updateStatus();
-        else if (tabId === 'settings') this.applySettings();
-        else if(tabId === 'download') {
-            this.downloadConnectionsInput.value = this.settings.numConnections;
-            if (Object.keys(this.modelTypes).length > 0) {
-                this.downloadModelTypeSelect.value = this.settings.defaultModelType;
-            }
+        if (tabId === "status") this.updateStatus(true);
+        else if (tabId === "settings") this.applySettings();
+        else if (tabId === "download") {
+            this.downloadConnectionsInput.value = String(this.settings.numConnections);
+            this.updateApiKeyHint();
         }
     }
 
     // --- Modal Control ---
+    isOpen() {
+        return !!this.modal?.classList.contains("open");
+    }
+
     openModal() {
-        this.modal?.classList.add('open');
-        document.body.style.setProperty('overflow', 'hidden', 'important');
+        if (!this.modal) return;
+        if (!this.isOpen()) this.previouslyFocused = document.activeElement;
+        this.modal.classList.add("open");
+        document.body.classList.add("civitai-modal-open");
+        document.addEventListener("keydown", this.keydownHandler, true);
+        this.updateApiKeyHint();
         this.startStatusUpdates();
-        if (this.activeTab === 'status') this.updateStatus();
-        if (!this.settings.apiKey) this.switchTab('settings');
+        if (this.activeTab === "status") this.updateStatus(true);
+        requestAnimationFrame(() => this.focusFirstField());
     }
 
     closeModal() {
-        this.modal?.classList.remove('open');
-        document.body.style.removeProperty('overflow');
+        if (!this.modal) return;
+        this.resolveFallbackConfirm(false);
+        this.modal.classList.remove("open");
+        document.body.classList.remove("civitai-modal-open");
+        document.removeEventListener("keydown", this.keydownHandler, true);
         this.stopStatusUpdates();
+        const prev = this.previouslyFocused;
+        this.previouslyFocused = null;
+        if (prev && prev !== document.body && typeof prev.focus === "function" && document.contains(prev)) {
+            try { prev.focus(); } catch (_) { /* ignore */ }
+        }
+        // Never leave focus inside the hidden modal.
+        if (this.modal.contains(document.activeElement)) document.activeElement.blur();
+    }
+
+    focusFirstField() {
+        const panel = this.tabContents[this.activeTab];
+        const target = panel?.querySelector("input:not([type=hidden]):not([disabled]), select, textarea") || this.closeButton;
+        try { target?.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+    }
+
+    handleKeydown(event) {
+        if (!this.isOpen() || this.externalDialogOpen) return;
+        // Leave keys alone when focus is in something that isn't ours (e.g. a ComfyUI dialog).
+        const active = document.activeElement;
+        const ours = !active || active === document.body || this.modal.contains(active);
+        if (!ours) return;
+
+        if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (this.fallbackConfirmResolve) this.resolveFallbackConfirm(false);
+            else this.closeModal();
+            return;
+        }
+        if (event.key === "Tab") {
+            const scope = this.fallbackConfirmResolve ? this.confirmClearModal : this.dialogElement;
+            const focusables = Array.from(scope.querySelectorAll(FOCUSABLE)).filter((el) => el.offsetParent !== null || el === document.activeElement);
+            if (focusables.length === 0) return;
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (!scope.contains(active)) {
+                event.preventDefault();
+                first.focus();
+            } else if (event.shiftKey && active === first) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && active === last) {
+                event.preventDefault();
+                first.focus();
+            }
+        }
+    }
+
+    // --- Confirm dialog: ComfyUI's when available, else our own ---
+    async confirm({ title, message, type = "default" }) {
+        if (hasComfyConfirm()) {
+            this.externalDialogOpen = true;
+            try {
+                return await comfyConfirm({ title, message, type });
+            } catch (e) {
+                console.warn("[Civicomfy] ComfyUI confirm dialog failed, using fallback:", e);
+            } finally {
+                this.externalDialogOpen = false;
+            }
+        }
+        return await new Promise((resolve) => {
+            this.fallbackConfirmResolve = resolve;
+            this.confirmClearModal.hidden = false;
+            this.confirmClearNoButton.focus();
+        });
+    }
+
+    resolveFallbackConfirm(result) {
+        const resolve = this.fallbackConfirmResolve;
+        if (!resolve) return;
+        this.fallbackConfirmResolve = null;
+        this.confirmClearModal.hidden = true;
+        resolve(result === true);
+        this.clearHistoryButton?.focus();
     }
 
     // --- Utility Methods ---
     formatBytes(bytes, decimals = 2) {
-        if (bytes === null || bytes === undefined || isNaN(bytes)) return 'N/A';
-        if (bytes === 0) return '0 Bytes';
+        if (bytes === null || bytes === undefined || isNaN(bytes)) return "N/A";
+        if (bytes === 0) return "0 Bytes";
         const k = 1024;
         const dm = decimals < 0 ? 0 : decimals;
-        const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(Math.abs(bytes)) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
+        const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
+        const i = Math.min(sizes.length - 1, Math.floor(Math.log(Math.abs(bytes)) / Math.log(k)));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
     }
 
     formatSpeed(bytesPerSecond) {
-        if (!isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '';
-        return this.formatBytes(bytesPerSecond) + '/s';
+        if (!isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "";
+        return this.formatBytes(bytesPerSecond) + "/s";
     }
 
     formatDuration(isoStart, isoEnd) {
-        try {
-            const diffSeconds = Math.round((new Date(isoEnd) - new Date(isoStart)) / 1000);
-            if (isNaN(diffSeconds) || diffSeconds < 0) return 'N/A';
-            if (diffSeconds < 60) return `${diffSeconds}s`;
-            const diffMinutes = Math.floor(diffSeconds / 60);
-            const remainingSeconds = diffSeconds % 60;
-            return `${diffMinutes}m ${remainingSeconds}s`;
-        } catch (e) {
-            return 'N/A';
-        }
+        const diffSeconds = Math.round((new Date(isoEnd) - new Date(isoStart)) / 1000);
+        if (isNaN(diffSeconds) || diffSeconds < 0) return "N/A";
+        if (diffSeconds < 60) return `${diffSeconds}s`;
+        return `${Math.floor(diffSeconds / 60)}m ${diffSeconds % 60}s`;
     }
 
-    showToast(message, type = 'info', duration = 3000) {
+    showToast(message, type = "info", duration = 3000) {
         this.feedback?.show(message, type, duration);
-    }
-
-    ensureFontAwesome() {
-        this.feedback?.ensureFontAwesome();
     }
 
     // --- Rendering (delegated to external renderers) ---
     renderDownloadList = (items, container, emptyMessage) => renderDownloadList(this, items, container, emptyMessage);
     renderSearchResults = (items) => renderSearchResults(this, items);
     renderDownloadPreview = (data) => renderDownloadPreview(this, data);
-    
-    // --- Auto-select model type based on Civitai model type ---
-    inferFolderFromCivitaiType(civitaiType) {
-        if (!civitaiType || typeof civitaiType !== 'string') return null;
-        const t = civitaiType.trim().toLowerCase();
-        const keys = Object.keys(this.modelTypes || {});
-        if (keys.length === 0) return null;
-
-        const exists = (k) => keys.includes(k);
-        const findBy = (pred) => keys.find(pred);
-
-        // Direct matches first
-        if (exists(t)) return t;
-        if (exists(`${t}s`)) return `${t}s`;
-
-        // Common mappings from Civitai types to ComfyUI folders
-        const candidates = [];
-        const addIfExists = (k) => { if (exists(k)) candidates.push(k); };
-
-        switch (t) {
-            case 'checkpoint':
-                addIfExists('checkpoints');
-                addIfExists('models');
-                break;
-            case 'lora': case 'locon': case 'lycoris':
-                addIfExists('loras');
-                break;
-            case 'vae':
-                addIfExists('vae');
-                break;
-            case 'textualinversion': case 'embedding': case 'embeddings':
-                addIfExists('embeddings');
-                break;
-            case 'hypernetwork':
-                addIfExists('hypernetworks');
-                break;
-            case 'controlnet':
-                addIfExists('controlnet');
-                break;
-            case 'unet': case 'unet2':
-                addIfExists('unet');
-                break;
-            case 'diffusers': case 'diffusionmodels': case 'diffusion_models': case 'diffusion':
-                addIfExists('diffusers');
-                addIfExists('diffusion_models');
-                break;
-            case 'upscaler': case 'upscalers':
-                addIfExists('upscale_models');
-                addIfExists('upscalers');
-                break;
-            case 'motionmodule':
-                addIfExists('motion_models');
-                break;
-            case 'poses':
-                addIfExists('poses');
-                break;
-            case 'wildcards':
-                addIfExists('wildcards');
-                break;
-            case 'onnx':
-                addIfExists('onnx');
-                break;
-        }
-        if (candidates.length > 0) return candidates[0];
-
-        // Relaxed match: name contains type
-        const contains = findBy(k => k.toLowerCase().includes(t));
-        if (contains) return contains;
-
-        return null;
-    }
-
-    async autoSelectModelTypeFromCivitai(civitaiType) {
-        try {
-            const folder = this.inferFolderFromCivitaiType(civitaiType);
-            if (!folder) return;
-            if (this.downloadModelTypeSelect && this.downloadModelTypeSelect.value !== folder) {
-                this.downloadModelTypeSelect.value = folder;
-                await this.loadAndPopulateSubdirs(folder);
-                // Reset subdir to root after auto-switch
-                if (this.subdirSelect) this.subdirSelect.value = '';
-            }
-        } catch (e) {
-            console.warn('[Civicomfy] Auto-select model type failed:', e);
-        }
-    }
 
     renderSearchPagination(metadata) {
-        if (!this.searchPaginationContainer) return;
-        if (!metadata || metadata.totalPages <= 1) {
-            this.searchPaginationContainer.innerHTML = '';
-            this.searchPagination = { ...this.searchPagination, ...metadata };
+        const container = this.searchPaginationContainer;
+        if (!container) return;
+        this.searchPagination = { ...this.searchPagination, ...(metadata || {}) };
+        const currentPage = Number(this.searchPagination.currentPage) || 1;
+        const totalPages = Number(this.searchPagination.totalPages) || 1;
+        const totalItems = Number(this.searchPagination.totalItems) || 0;
+        if (totalPages <= 1) {
+            container.replaceChildren();
             return;
         }
 
-        this.searchPagination = { ...this.searchPagination, ...metadata };
-        const { currentPage, totalPages, totalItems } = this.searchPagination;
-
-        const createButton = (text, page, isDisabled = false, isCurrent = false) => {
-            const button = document.createElement('button');
-            button.className = `civitai-button small civitai-page-button ${isCurrent ? 'primary active' : ''}`;
-            button.dataset.page = page;
-            button.disabled = isDisabled;
-            button.innerHTML = text;
-            button.type = 'button';
+        const createButton = (label, page, { disabled = false, current = false, ariaLabel = "" } = {}) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = `civitai-button small civitai-page-button${current ? " primary active" : ""}`;
+            button.dataset.page = String(page);
+            button.disabled = disabled;
+            button.textContent = label;
+            if (ariaLabel) button.setAttribute("aria-label", ariaLabel);
+            if (current) button.setAttribute("aria-current", "page");
             return button;
+        };
+        const ellipsis = () => {
+            const span = document.createElement("span");
+            span.className = "civitai-pagination-ellipsis";
+            span.textContent = "…";
+            return span;
         };
 
         const fragment = document.createDocumentFragment();
-        fragment.appendChild(createButton('&laquo; Prev', currentPage - 1, currentPage === 1));
-        
-        let startPage = Math.max(1, currentPage - 2);
-        let endPage = Math.min(totalPages, currentPage + 2);
-
-        if (startPage > 1) fragment.appendChild(createButton('1', 1));
-        if (startPage > 2) fragment.appendChild(document.createElement('span')).textContent = '...';
-
+        fragment.appendChild(createButton("‹ Prev", currentPage - 1, { disabled: currentPage <= 1, ariaLabel: "Previous page" }));
+        const startPage = Math.max(1, currentPage - 2);
+        const endPage = Math.min(totalPages, currentPage + 2);
+        if (startPage > 1) fragment.appendChild(createButton("1", 1));
+        if (startPage > 2) fragment.appendChild(ellipsis());
         for (let i = startPage; i <= endPage; i++) {
-            fragment.appendChild(createButton(i, i, false, i === currentPage));
+            fragment.appendChild(createButton(String(i), i, { current: i === currentPage }));
         }
+        if (endPage < totalPages - 1) fragment.appendChild(ellipsis());
+        if (endPage < totalPages) fragment.appendChild(createButton(String(totalPages), totalPages));
+        fragment.appendChild(createButton("Next ›", currentPage + 1, { disabled: currentPage >= totalPages, ariaLabel: "Next page" }));
 
-        if (endPage < totalPages - 1) fragment.appendChild(document.createElement('span')).textContent = '...';
-        if (endPage < totalPages) fragment.appendChild(createButton(totalPages, totalPages));
-        
-        fragment.appendChild(createButton('Next &raquo;', currentPage + 1, currentPage === totalPages));
-
-        const info = document.createElement('div');
-        info.className = 'civitai-pagination-info';
+        const info = document.createElement("div");
+        info.className = "civitai-pagination-info";
         info.textContent = `Page ${currentPage} of ${totalPages} (${totalItems.toLocaleString()} models)`;
         fragment.appendChild(info);
-
-        this.searchPaginationContainer.innerHTML = '';
-        this.searchPaginationContainer.appendChild(fragment);
+        container.replaceChildren(fragment);
     }
 
     // --- Event Handlers and State Management (delegated to handlers) ---
     setupEventListeners = () => setupEventListeners(this);
-    getDefaultSettings = () => getDefaultSettings();
-    loadAndApplySettings = () => loadAndApplySettings(this);
-    loadSettingsFromCookie = () => loadSettingsFromCookie(this);
-    saveSettingsToCookie = () => saveSettingsToCookie(this);
     applySettings = () => applySettings(this);
     handleSettingsSave = () => handleSettingsSave(this);
     loadGlobalRootSetting = () => loadGlobalRootSetting(this);
@@ -457,9 +541,10 @@ export class CivitaiDownloaderUI {
     debounceFetchDownloadPreview = (delay) => debounceFetchDownloadPreview(this, delay);
     startStatusUpdates = () => startStatusUpdates(this);
     stopStatusUpdates = () => stopStatusUpdates(this);
-    updateStatus = () => updateStatus(this);
+    updateStatus = (force = false) => updateStatus(this, force);
     handleCancelDownload = (downloadId) => handleCancelDownload(this, downloadId);
     handleRetryDownload = (downloadId, button) => handleRetryDownload(this, downloadId, button);
     handleOpenPath = (downloadId, button) => handleOpenPath(this, downloadId, button);
+    requestClearHistory = () => requestClearHistory(this);
     handleClearHistory = () => handleClearHistory(this);
 }

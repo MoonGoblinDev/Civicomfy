@@ -1,397 +1,781 @@
 # ================================================
 # File: utils/helpers.py
 # ================================================
+"""Input parsing, file selection and (security-critical) download path resolution.
+
+Path rules (see the audit, "Arbitrary file write through model_type"):
+  * `model_type` is resolved to a folder key with `resolve_model_type_folder`; anything that is not a known
+    folder, a Civitai ModelType or a legacy key is refused.
+  * Output dirs only come from the allowed roots of that folder: folder_paths roots, <global root>/<folder>,
+    <models_dir>/<folder> and custom roots registered for the folder. A root inside (or containing) ComfyUI's
+    custom_nodes / user / input / output / temp dirs is never used.
+  * Every subdir component is sanitized; the realpath of the final file must stay inside the realpath of the root.
+  * Only extensions in `ALLOWED_MODEL_EXTENSIONS` may be written.
+"""
+import json
+import logging
 import os
+import re
 import urllib.parse
-import re 
-from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-import folder_paths 
+import folder_paths
 
-# Import config values needed here
-from ..config import PLUGIN_ROOT, MODEL_TYPE_DIRS
+from ..config import (
+    PLUGIN_ROOT,
+    MODEL_TYPE_DIRS,
+    CIVITAI_TYPE_FOLDERS,
+    LEGACY_MODEL_TYPE_ALIASES,
+    EXCLUDED_FOLDER_KEYS,
+    DEFAULT_MODEL_FOLDER,
+    MOTION_FOLDER,
+    DETECTION_FOLDER,
+    ALLOWED_MODEL_EXTENSIONS,
+    FORMAT_DEFAULT_EXTENSIONS,
+    CUSTOM_ROOTS_FILE,
+    ROOT_SETTINGS_FILE,
+)
 
-# Canonical aliases for model type/folder names. Values are preferred folder names.
-MODEL_TYPE_ALIASES = {
-    "checkpoint": "checkpoints",
-    "checkpoints": "checkpoints",
-    "diffusionmodel": "diffusion_models",
-    "diffusionmodels": "diffusion_models",
-    "diffusion_model": "diffusion_models",
-    "diffusion_models": "diffusion_models",
-    "diffusers": "diffusers",
-    "unet": "unet",
-    "lora": "loras",
-    "loras": "loras",
-    "locon": "loras",
-    "lycoris": "loras",
-    "vae": "vae",
-    "embedding": "embeddings",
-    "embeddings": "embeddings",
-    "textualinversion": "embeddings",
-    "hypernetwork": "hypernetworks",
-    "hypernetworks": "hypernetworks",
-    "controlnet": "controlnet",
-    "upscaler": "upscale_models",
-    "upscalers": "upscale_models",
-    "upscale_model": "upscale_models",
-    "upscale_models": "upscale_models",
-    "motionmodule": "motion_models",
-    "motionmodules": "motion_models",
-    "motion_model": "motion_models",
-    "motion_models": "motion_models",
-}
+logger = logging.getLogger("civicomfy")
 
-MODEL_TYPE_ALIASES_COMPACT = {
-    re.sub(r'[^a-z0-9]', '', k): v for k, v in MODEL_TYPE_ALIASES.items()
-}
+GLOBAL_ROOT_KEY = "global_default_root"
 
-def _normalize_model_type(model_type: str) -> str:
-    return (model_type or "").strip().lower().replace(" ", "_").replace("-", "_")
+# Folder names that only exist as legacy aliases of another folder_paths key.
+_LEGACY_DIR_NAMES = {"unet": "diffusion_models", "clip": "text_encoders"}
 
-def get_model_type_folder_name(model_type: str) -> str:
-    """
-    Returns a stable folder-name key for a model type.
-    Used when creating paths under a custom/global base root.
-    """
-    normalized = _normalize_model_type(model_type)
-    if not normalized:
-        return "checkpoints"
+_SAFE_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,127}$")
 
-    if normalized in MODEL_TYPE_ALIASES:
-        return MODEL_TYPE_ALIASES[normalized]
 
-    compact = re.sub(r'[^a-z0-9]', '', normalized)
-    if compact in MODEL_TYPE_ALIASES_COMPACT:
-        return MODEL_TYPE_ALIASES_COMPACT[compact]
+class PathValidationError(ValueError):
+    """Raised when a requested path / model type / filename is not allowed. Message is user-facing."""
 
-    # Config mapping fallback for legacy internal keys
-    display_and_type = MODEL_TYPE_DIRS.get(normalized)
-    if display_and_type:
-        _, folder_paths_type = display_and_type
-        if folder_paths_type:
-            return str(folder_paths_type)
 
-    return normalized
+# =====================================================================
+# Generic path helpers
+# =====================================================================
 
-def _get_model_type_lookup_keys(model_type: str) -> List[str]:
-    """
-    Candidate keys to query `folder_paths.get_folder_paths`.
-    Ordered from most direct to compatibility fallbacks.
-    """
-    normalized = _normalize_model_type(model_type)
-    preferred = get_model_type_folder_name(model_type)
-    keys: List[str] = []
+def _norm(path: str) -> str:
+    """realpath + normcase, for comparisons."""
+    return os.path.normcase(os.path.realpath(path))
 
-    def add(v: Optional[str]):
-        if v and v not in keys:
-            keys.append(v)
 
-    add(normalized)
-    add(preferred)
+def is_within(directory: str, target: str) -> bool:
+    """True if realpath(target) is directory or inside it (both realpath'd)."""
+    try:
+        d = _norm(directory)
+        t = _norm(target)
+        return os.path.commonpath([d, t]) == d
+    except (ValueError, OSError, TypeError):
+        return False
 
-    # Config mapping candidate
-    display_and_type = MODEL_TYPE_DIRS.get(normalized)
-    if display_and_type:
-        _, folder_paths_type = display_and_type
-        add(folder_paths_type)
 
-    compact = re.sub(r'[^a-z0-9]', '', normalized)
-    add(MODEL_TYPE_ALIASES_COMPACT.get(compact))
+def _models_dir() -> str:
+    models_dir = getattr(folder_paths, "models_dir", None)
+    if not models_dir:
+        models_dir = os.path.join(getattr(folder_paths, "base_path", os.getcwd()), "models")
+    return os.path.abspath(models_dir)
 
-    # Compatibility candidates for ComfyUI aliases/types
-    compatibility = {
-        "checkpoint": ["checkpoints"],
-        "checkpoints": ["checkpoint"],
-        "lora": ["loras"],
-        "loras": ["lora"],
-        "embedding": ["embeddings"],
-        "embeddings": ["embedding"],
-        "hypernetwork": ["hypernetworks"],
-        "hypernetworks": ["hypernetwork"],
-        "upscaler": ["upscale_models"],
-        "upscale_models": ["upscaler"],
-        "motionmodule": ["motion_models"],
-        "motion_models": ["motionmodule"],
-        "unet": ["diffusion_models"],
-        "diffusion_models": ["unet", "diffusers"],
-        "diffusers": ["diffusion_models"],
-        "clip": ["text_encoders"],
-        "text_encoders": ["clip"],
-    }
-    for item in compatibility.get(normalized, []):
-        add(item)
-    for item in compatibility.get(preferred, []):
-        add(item)
 
-    # Basic singular/plural fallback
-    if normalized.endswith("s"):
-        add(normalized[:-1])
+def _safe_call(fn_name: str) -> Optional[str]:
+    fn = getattr(folder_paths, fn_name, None)
+    if not callable(fn):
+        return None
+    try:
+        value = fn()
+        return value if isinstance(value, str) and value else None
+    except Exception:
+        return None
+
+
+def get_forbidden_dirs() -> List[str]:
+    """ComfyUI dirs we never write into: custom_nodes (all), user, input, output, temp, and this plugin."""
+    dirs: List[str] = []
+    base = getattr(folder_paths, "base_path", None)
+    if base:
+        dirs.append(os.path.join(base, "custom_nodes"))
+    try:
+        dirs.extend(folder_paths.get_folder_paths("custom_nodes"))
+    except Exception:
+        pass
+    for fn in ("get_user_directory", "get_input_directory", "get_output_directory", "get_temp_directory"):
+        d = _safe_call(fn)
+        if d:
+            dirs.append(d)
+    dirs.append(PLUGIN_ROOT)
+    seen, out = set(), []
+    for d in dirs:
+        if isinstance(d, str) and d:
+            n = _norm(d)
+            if n not in seen:
+                seen.add(n)
+                out.append(n)
+    return out
+
+
+def _custom_nodes_dirs() -> List[str]:
+    dirs = []
+    base = getattr(folder_paths, "base_path", None)
+    if base:
+        dirs.append(os.path.join(base, "custom_nodes"))
+    try:
+        dirs.extend(folder_paths.get_folder_paths("custom_nodes"))
+    except Exception:
+        pass
+    return [_norm(d) for d in dirs if isinstance(d, str) and d]
+
+
+def is_forbidden_write_root(root: str) -> bool:
+    """A directory we must not use as a download root: inside a forbidden dir, or containing one
+    (e.g. the ComfyUI base dir, which contains custom_nodes)."""
+    if not root or not isinstance(root, str) or "\x00" in root:
+        return True
+    for f in get_forbidden_dirs():
+        if is_within(f, root) or is_within(root, f):
+            return True
+    return False
+
+
+# System locations refused as user-supplied roots (create_root / global_root).
+_SYSTEM_EXACT = ["/", "/usr", "/usr/local", "/var", "/opt", "/home", "/Users", "/Volumes", "/mnt", "/media",
+                 "/private", "/root", "/srv", "/tmp", "/private/tmp", "/Applications", "/Library"]
+_SYSTEM_TREES = ["/etc", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/share",
+                 "/lib", "/lib32", "/lib64", "/boot", "/dev", "/proc", "/sys", "/System", "/private/etc",
+                 "/private/var/db", "/var/lib", "/var/log", "/Library/LaunchAgents", "/Library/LaunchDaemons"]
+_HOME_PRIVATE = [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", os.path.join("Library", "LaunchAgents")]
+
+
+def _windows_system_paths() -> Tuple[List[str], List[str]]:
+    exact, trees = [], []
+    if os.name != "nt":
+        return exact, trees
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        exact.append(f"{letter}:\\")
+    for env in ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        v = os.environ.get(env)
+        if v:
+            trees.append(v)
+    trees.extend(["C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)"])
+    return exact, trees
+
+
+def validate_user_root(path: str) -> str:
+    """Validate a user-supplied root (custom root / global root). Returns the absolute path or raises
+    PathValidationError. Requires an absolute path; refuses system dirs, the home dir itself, sensitive
+    home dot-dirs and anything inside ComfyUI's custom_nodes/user/input/output/temp dirs."""
+    if not isinstance(path, str):
+        raise PathValidationError("Path must be a string")
+    raw = os.path.expanduser(path.strip())
+    if not raw:
+        raise PathValidationError("Missing 'path'")
+    if "\x00" in raw:
+        raise PathValidationError("Invalid path")
+    if not os.path.isabs(raw):
+        raise PathValidationError("Path must be absolute")
+    abs_path = os.path.abspath(raw)
+    real = _norm(abs_path)
+
+    exact_win, trees_win = _windows_system_paths()
+    for p in _SYSTEM_EXACT + exact_win:
+        if real == _norm(p) or real == os.path.normcase(os.path.abspath(p)):
+            raise PathValidationError(f"Refusing system directory: {abs_path}")
+    for p in _SYSTEM_TREES + trees_win:
+        if is_within(p, real) or is_within(os.path.abspath(p), abs_path):
+            raise PathValidationError(f"Refusing system directory: {abs_path}")
+
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        if real == _norm(home):
+            raise PathValidationError("Refusing the home directory itself; choose a folder inside it")
+        for sub in _HOME_PRIVATE:
+            if is_within(os.path.join(home, sub), real):
+                raise PathValidationError(f"Refusing private directory: {abs_path}")
+
+    for cn in _custom_nodes_dirs():
+        if is_within(cn, real) or real == cn:
+            raise PathValidationError("Refusing a path inside ComfyUI's custom_nodes directory")
+    for f in get_forbidden_dirs():
+        if is_within(f, real):
+            raise PathValidationError("Refusing a path inside ComfyUI's own data directories")
+    return abs_path
+
+
+# =====================================================================
+# Plugin root settings (global root / custom roots), stored in the plugin dir
+# =====================================================================
+
+def _read_json(path: str) -> Dict[str, Any]:
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        logger.warning("[Civicomfy] Failed to read %s: %s", os.path.basename(path), e)
+    return {}
+
+
+def _write_json(path: str, data: Dict[str, Any]) -> bool:
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        logger.error("[Civicomfy] Failed to write %s: %s", os.path.basename(path), e)
+        return False
+
+
+def load_custom_roots() -> Dict[str, List[str]]:
+    data = _read_json(CUSTOM_ROOTS_FILE)
+    return {str(k): [str(p) for p in (v or []) if isinstance(p, str)]
+            for k, v in data.items() if isinstance(v, list)}
+
+
+def save_custom_roots(data: Dict[str, List[str]]) -> bool:
+    return _write_json(CUSTOM_ROOTS_FILE, data)
+
+
+def get_global_default_root() -> Optional[str]:
+    """The configured global root, or None. An invalid stored value (e.g. a system dir) is ignored."""
+    raw = _read_json(ROOT_SETTINGS_FILE).get(GLOBAL_ROOT_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return validate_user_root(raw)
+    except PathValidationError as e:
+        logger.warning("[Civicomfy] Ignoring stored global root %r: %s", raw, e)
+        return None
+
+
+def set_global_default_root(path: Optional[str]) -> bool:
+    settings = _read_json(ROOT_SETTINGS_FILE)
+    if path:
+        settings[GLOBAL_ROOT_KEY] = os.path.abspath(path)
     else:
-        add(f"{normalized}s")
+        settings.pop(GLOBAL_ROOT_KEY, None)
+    return _write_json(ROOT_SETTINGS_FILE, settings)
 
-    return keys
 
-def get_model_folder_paths(model_type: str) -> List[str]:
-    """
-    Returns all known paths for a model type from ComfyUI's folder_paths registry.
-    """
-    roots: List[str] = []
-    for key in _get_model_type_lookup_keys(model_type):
-        try:
-            paths_list = folder_paths.get_folder_paths(key)
-            if isinstance(paths_list, (list, tuple)):
-                for p in paths_list:
-                    if isinstance(p, str):
-                        ap = os.path.abspath(p)
-                        if ap not in roots:
-                            roots.append(ap)
-        except Exception:
+# =====================================================================
+# Model type -> folder resolution
+# =====================================================================
+
+def _registered_folder_keys() -> List[str]:
+    try:
+        return list(getattr(folder_paths, "folder_names_and_paths", {}).keys())
+    except Exception:
+        return []
+
+
+def _registered_paths(folder: str) -> List[str]:
+    fnp = getattr(folder_paths, "folder_names_and_paths", {}) or {}
+    if folder not in fnp:
+        return []
+    try:
+        paths = folder_paths.get_folder_paths(folder)
+    except Exception:
+        return []
+    return [os.path.abspath(p) for p in paths if isinstance(p, str) and p]
+
+
+def _is_safe_folder_name(name: str) -> bool:
+    return (isinstance(name, str) and bool(_SAFE_FOLDER_RE.match(name)) and name not in (".", "..")
+            and name.lower() not in EXCLUDED_FOLDER_KEYS)
+
+
+def _folder_known(name: str) -> bool:
+    return name in _registered_folder_keys() or os.path.isdir(os.path.join(_models_dir(), name))
+
+
+def _resolve_placeholder(folder: str) -> str:
+    if folder == MOTION_FOLDER:
+        return "animatediff_models" if _folder_known("animatediff_models") else "motion_models"
+    if folder == DETECTION_FOLDER:
+        return "ultralytics" if _folder_known("ultralytics") else "detection"
+    return folder
+
+
+def get_civitai_type_to_folder() -> Dict[str, str]:
+    """Civitai ModelType -> folder key (placeholders resolved against the current ComfyUI setup)."""
+    return {k: _resolve_placeholder(v) for k, v in CIVITAI_TYPE_FOLDERS.items()}
+
+
+def get_model_folders() -> List[str]:
+    """Folders downloads may target: model folders ComfyUI knows, first-level dirs under models_dir that
+    aren't just another key's registered path (e.g. models/unet), and the Civitai type targets. Sorted."""
+    folders = set()
+    registered_paths = set()
+    for key in _registered_folder_keys():
+        if not _is_safe_folder_name(key):
             continue
-    return roots
+        roots = [p for p in _registered_paths(key) if not is_forbidden_write_root(p)]
+        if not roots and _registered_paths(key):
+            continue  # every registered path is forbidden (e.g. a node registering its own dir)
+        folders.add(key)
+        for p in roots:
+            registered_paths.add(_norm(p))
+
+    models_dir = _models_dir()
+    try:
+        entries = os.listdir(models_dir) if os.path.isdir(models_dir) else []
+    except OSError:
+        entries = []
+    lowered = {f.lower() for f in folders}
+    for name in entries:
+        p = os.path.join(models_dir, name)
+        if not os.path.isdir(p) or not _is_safe_folder_name(name):
+            continue
+        if name in _LEGACY_DIR_NAMES or name.lower() in lowered:
+            continue
+        if _norm(p) in registered_paths:
+            continue  # e.g. models/t2i_adapter (controlnet), models/yolo (ultralytics)
+        if is_forbidden_write_root(p):
+            continue
+        folders.add(name)
+
+    for target in get_civitai_type_to_folder().values():
+        if _is_safe_folder_name(target):
+            folders.add(target)
+    return sorted(folders, key=lambda s: s.lower())
+
+
+def _normalize_key(value: str) -> str:
+    return value.strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def resolve_model_type_folder(model_type: Any) -> Optional[str]:
+    """THE resolver for client-supplied model types. Accepts, in order:
+       a folder from `get_model_folders()` (exact, then case-insensitive), a Civitai ModelType name
+       (case-insensitive) or a legacy key ("checkpoint", "lora", "unet", ...).
+       Returns the folder key, or None if the value is not allowed."""
+    if not isinstance(model_type, str):
+        return None
+    value = model_type.strip()
+    if not value or len(value) > 128 or any(c in value for c in "/\\\x00") or value.startswith("."):
+        return None
+
+    folders = get_model_folders()
+    if value in folders:
+        return value
+
+    civitai_map = get_civitai_type_to_folder()
+    if value in civitai_map:
+        return civitai_map[value]
+    lower = value.lower()
+    for k, v in civitai_map.items():
+        if k.lower() == lower:
+            return v
+
+    for f in folders:
+        if f.lower() == lower:
+            return f
+
+    norm = _normalize_key(value)
+    if norm in LEGACY_MODEL_TYPE_ALIASES:
+        return _resolve_placeholder(LEGACY_MODEL_TYPE_ALIASES[norm])
+    compact = re.sub(r"[^a-z0-9]", "", norm)
+    for k, v in LEGACY_MODEL_TYPE_ALIASES.items():
+        if re.sub(r"[^a-z0-9]", "", k) == compact:
+            return _resolve_placeholder(v)
+    legacy = MODEL_TYPE_DIRS.get(norm)
+    if legacy and legacy[1]:
+        return _resolve_placeholder(legacy[1])
+    return None
+
+
+def require_model_type_folder(model_type: Any) -> str:
+    folder = resolve_model_type_folder(model_type)
+    if not folder:
+        raise PathValidationError(f"Unknown or disallowed model type: {str(model_type)[:80]!r}")
+    return folder
+
+
+# Back-compat name: returns the folder key, or the default folder for unknown input.
+def get_model_type_folder_name(model_type: str) -> str:
+    return resolve_model_type_folder(model_type) or DEFAULT_MODEL_FOLDER
+
+
+# =====================================================================
+# Roots for a folder
+# =====================================================================
+
+def _dedupe_roots(paths: Iterable[str]) -> List[str]:
+    out, seen = [], set()
+    for p in paths:
+        if not isinstance(p, str) or not p:
+            continue
+        ap = os.path.abspath(p)
+        n = _norm(ap)
+        if n in seen or is_forbidden_write_root(ap):
+            continue
+        seen.add(n)
+        out.append(ap)
+    return out
+
+
+def get_custom_roots_for_folder(folder: str) -> List[str]:
+    roots: List[str] = []
+    for key, paths in load_custom_roots().items():
+        if key == folder or resolve_model_type_folder(key) == folder:
+            roots.extend(paths)
+    return _dedupe_roots(roots)
+
+
+def _preferred_registered_path(folder: str) -> Optional[str]:
+    paths = [p for p in _registered_paths(folder) if not is_forbidden_write_root(p)]
+    if not paths:
+        return None
+    # Skip legacy dirs ComfyUI lists first (models/unet for diffusion_models).
+    for p in paths:
+        if os.path.basename(os.path.normpath(p)) not in ("unet", "clip", "t2i_adapter"):
+            return p
+    return paths[0]
+
+
+def get_default_root(folder: str) -> str:
+    """Where downloads for `folder` go by default: <global root>/<folder>, else ComfyUI's preferred path,
+    else <models_dir>/<folder>."""
+    global_root = get_global_default_root()
+    if global_root:
+        candidate = os.path.join(global_root, folder)
+        if not is_forbidden_write_root(candidate):
+            return os.path.abspath(candidate)
+    preferred = _preferred_registered_path(folder)
+    if preferred:
+        return preferred
+    return os.path.abspath(os.path.join(_models_dir(), folder))
+
+
+def get_allowed_roots(folder: str) -> List[str]:
+    """All roots a download for `folder` may be written to (default root first)."""
+    candidates = [get_default_root(folder)]
+    global_root = get_global_default_root()
+    if global_root:
+        candidates.append(os.path.join(global_root, folder))
+    registered = _registered_paths(folder)
+    candidates.extend(registered)
+    if not registered:
+        candidates.append(os.path.join(_models_dir(), folder))
+    candidates.extend(get_custom_roots_for_folder(folder))
+    return _dedupe_roots(candidates)
+
+
+def get_all_allowed_roots() -> List[str]:
+    """Every allowed root of every folder (e.g. for an 'open folder' check)."""
+    roots: List[str] = []
+    for folder in get_model_folders():
+        roots.extend(get_allowed_roots(folder))
+    return _dedupe_roots(roots)
+
+
+def match_allowed_root(folder: str, root: str) -> Optional[str]:
+    """Return the allowed root of `folder` equal to `root` (compared by realpath), else None."""
+    if not isinstance(root, str) or not root.strip() or "\x00" in root:
+        return None
+    try:
+        wanted = _norm(os.path.abspath(os.path.expanduser(root.strip())))
+    except (ValueError, OSError):
+        return None
+    for r in get_allowed_roots(folder):
+        if _norm(r) == wanted:
+            return r
+    return None
+
+
+def sanitize_subdir(subdir: Any) -> List[str]:
+    """Split a client subdir into sanitized components. Raises PathValidationError on traversal or
+    absolute paths. Empty input -> []."""
+    if subdir is None:
+        return []
+    if not isinstance(subdir, str):
+        raise PathValidationError("Invalid subdirectory")
+    s = subdir.strip()
+    if not s:
+        return []
+    if "\x00" in s:
+        raise PathValidationError("Invalid subdirectory")
+    s = s.replace("\\", "/")
+    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        raise PathValidationError("Subdirectory must be relative")
+    parts = []
+    for part in s.split("/"):
+        part = part.strip()
+        if not part or part == ".":
+            continue
+        if part == ".." or set(part) == {"."}:
+            raise PathValidationError("Subdirectory may not contain '..'")
+        safe = sanitize_filename(part, default_filename="folder")
+        parts.append(safe)
+    if len(parts) > 16:
+        raise PathValidationError("Subdirectory is nested too deeply")
+    return parts
+
+
+def ensure_contained(root: str, target: str) -> None:
+    if not is_within(root, target):
+        raise PathValidationError("Resolved path escapes the allowed directory")
+    if is_forbidden_write_root(root):
+        raise PathValidationError("Target directory is not allowed")
+
+
+def resolve_download_target(model_type: Any, filename: str, save_root: Optional[str] = None,
+                            subdir: Optional[str] = None) -> Dict[str, str]:
+    """Resolve and validate where a download is written. Raises PathValidationError.
+       Returns {"folder", "root", "output_dir", "output_path", "filename"}. Does not create anything."""
+    folder = require_model_type_folder(model_type)
+
+    if save_root and str(save_root).strip():
+        root = match_allowed_root(folder, str(save_root))
+        if not root:
+            raise PathValidationError(f"save_root is not an allowed root for '{folder}'")
+    else:
+        root = get_default_root(folder)
+        if is_forbidden_write_root(root):
+            raise PathValidationError(f"No allowed download directory for '{folder}'")
+
+    if not isinstance(filename, str) or not filename or filename != os.path.basename(filename) \
+            or "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise PathValidationError("Invalid filename")
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_MODEL_EXTENSIONS:
+        raise PathValidationError(
+            f"File extension '{ext or '(none)'}' is not allowed. Allowed: {', '.join(sorted(ALLOWED_MODEL_EXTENSIONS))}")
+
+    parts = sanitize_subdir(subdir)
+    output_dir = os.path.join(root, *parts) if parts else root
+    output_path = os.path.join(output_dir, filename)
+    ensure_contained(root, output_dir)
+    ensure_contained(root, output_path)
+    if os.path.isdir(output_path):
+        raise PathValidationError("Target path is a directory")
+    return {"folder": folder, "root": root, "output_dir": output_dir,
+            "output_path": output_path, "filename": filename}
+
 
 def get_model_dir(model_type: str) -> str:
-    """
-    Resolve the absolute directory path for a model type using ComfyUI's
-    folder_paths manager. Respects extra_model_paths.yaml and symlinks.
-    Ensures the directory exists.
-    """
-    model_type_raw = (model_type or "").strip()
-    known_paths = get_model_folder_paths(model_type_raw)
-    full_path = known_paths[0] if known_paths else None
+    """Back-compat: the default download dir for a model type (default folder for unknown types).
+    Does not create the directory."""
+    return get_default_root(get_model_type_folder_name(model_type))
 
-    if not full_path:
-        # Treat model_type as a literal folder under the main models directory
-        models_dir = getattr(folder_paths, 'models_dir', None)
-        if not models_dir:
-            base = getattr(folder_paths, 'base_path', os.getcwd())
-            models_dir = os.path.join(base, 'models')
-        folder_name = get_model_type_folder_name(model_type_raw)
-        full_path = os.path.join(models_dir, folder_name)
 
-    # Ensure the directory exists
+def get_model_folder_paths(model_type: str) -> List[str]:
+    """Back-compat: allowed roots for a model type ([] for unknown types)."""
+    folder = resolve_model_type_folder(model_type)
+    return get_allowed_roots(folder) if folder else []
+
+
+def list_subdirs(root_dir: str, max_depth: int = 6, max_entries: int = 2000) -> List[str]:
+    """Relative subdirectory paths under root_dir ("" = root). Bounded by depth and entry count, skips hidden
+    dirs and symlinks that leave the root."""
+    root_dir = os.path.abspath(root_dir)
+    if not os.path.isdir(root_dir):
+        return [""]
+    rel_dirs = {""}
+    root_depth = root_dir.rstrip(os.sep).count(os.sep)
+    for current, dirs, _files in os.walk(root_dir, followlinks=False):
+        depth = current.rstrip(os.sep).count(os.sep) - root_depth
+        keep = []
+        for d in sorted(dirs):
+            if d.startswith("."):
+                continue
+            full = os.path.join(current, d)
+            if os.path.islink(full) and not is_within(root_dir, full):
+                continue
+            keep.append(d)
+            rel_dirs.add(os.path.relpath(full, root_dir))
+            if len(rel_dirs) >= max_entries:
+                return sorted(rel_dirs)
+        dirs[:] = keep if depth + 1 < max_depth else []
+    return sorted(rel_dirs)
+
+
+# =====================================================================
+# Civitai input parsing
+# =====================================================================
+
+_CIVITAI_DOMAINS = ("civitai.com", "civitai.red", "civitai.green")
+
+
+def _is_civitai_hostname(host: str) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == d or host.endswith("." + d) for d in _CIVITAI_DOMAINS)
+
+
+def _to_int(value: Any) -> Optional[int]:
     try:
-        # Ensure full_path is a string path
-        if not isinstance(full_path, (str, bytes, os.PathLike)):
-            raise TypeError(f"Resolved directory for '{model_type_raw}' is invalid: {full_path!r}")
-        os.makedirs(full_path, exist_ok=True)
-    except Exception as e:
-        print(f"Error: Could not create directory '{full_path}': {e}")
+        s = str(value).strip()
+        return int(s) if s.isdigit() and int(s) > 0 else None
+    except (ValueError, TypeError):
+        return None
 
-    return full_path
 
-def parse_civitai_input(url_or_id: str) -> tuple[int | None, int | None]:
-    """
-    Parses Civitai URL or ID string.
-    Returns: (model_id, version_id) tuple. Both can be None.
-    Handles URLs like /models/123 and /models/123?modelVersionId=456
-    """
-    if not url_or_id:
+def parse_civitai_input(url_or_id: str) -> Tuple[Optional[int], Optional[int]]:
+    """Parse a Civitai URL or ID into (model_id, version_id). Either may be None.
+    Accepts civitai.com / .red / .green (any subdomain), with or without scheme:
+      /models/123[/slug][?modelVersionId=456], /model-versions/456, /api/download/models/456,
+      /api/v1/models/123, /api/v1/model-versions/456, bare numeric model IDs. Other hosts -> (None, None)."""
+    if url_or_id is None:
+        return None, None
+    s = "".join(str(url_or_id).split())  # drop all whitespace (copy/paste artefacts)
+    if not s:
+        return None, None
+    if s.isdigit():
+        return _to_int(s), None
+
+    if s.startswith("/"):
+        s = "https://civitai.com" + s
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", s):
+        s = "https://" + s
+    try:
+        parsed = urllib.parse.urlparse(s)
+        host = parsed.hostname or ""
+    except ValueError:
+        return None, None
+    if parsed.scheme.lower() not in ("http", "https") or not _is_civitai_hostname(host):
         return None, None
 
-    url_or_id = str(url_or_id).strip()
-    model_id: int | None = None
-    version_id: int | None = None
-    query_params = {}
+    parts = [p for p in parsed.path.split("/") if p]
+    query = urllib.parse.parse_qs(parsed.query)
+    model_id: Optional[int] = None
+    version_id: Optional[int] = None
 
-    # Check if it's just a number (could be model or version ID)
-    # Treat digits-only input as MODEL ID primarily, as users often copy just that.
-    # Version ID can be specified separately or via full URL query param.
-    if url_or_id.isdigit():
-        try:
-            # Assume it's a Model ID if just digits are provided.
-             model_id = int(url_or_id)
-             print(f"Parsed input '{url_or_id}' as Model ID.")
-             # Don't assume it's a version ID here. Let it be specified if needed.
-             return model_id, None
-        except (ValueError, TypeError):
-              print(f"Warning: Could not parse '{url_or_id}' as a numeric ID.")
-              return None, None
-
-    # If not just digits, try parsing as URL
-    try:
-        parsed_url = urllib.parse.urlparse(url_or_id)
-
-        # Basic check for URL structure and domain
-        if not parsed_url.scheme or not parsed_url.netloc:
-            # Maybe it's a path like /models/123 without the domain?
-            if url_or_id.startswith(("/models/", "/model-versions/")):
-                 # Re-parse with a dummy scheme and domain
-                 parsed_url = urllib.parse.urlparse("https://civitai.com" + url_or_id)
-                 if not parsed_url.path: # If still fails, give up
-                      print(f"Input '{url_or_id}' is not a recognizable Civitai path or URL.")
-                      return None, None
-            else:
-                 print(f"Input '{url_or_id}' is not a valid ID or Civitai URL/path.")
-                 return None, None
-
-        # Check domain if it was present
-        if parsed_url.netloc and "civitai.com" not in parsed_url.netloc.lower():
-            print(f"Input URL '{url_or_id}' is not a Civitai URL.")
-            return None, None
-
-        # Extract path components and query parameters
-        path_parts = [p for p in parsed_url.path.split('/') if p] # Remove empty parts
-        query_params = urllib.parse.parse_qs(parsed_url.query)
-
-        # --- Logic ---
-        # 1. Check query params for modelVersionId FIRST (most explicit)
-        if 'modelVersionId' in query_params:
-            try:
-                version_id = int(query_params['modelVersionId'][0])
-                print(f"Found Version ID {version_id} in query parameters.")
-            except (ValueError, IndexError, TypeError):
-                print(f"Warning: Found modelVersionId in query but couldn't parse: {query_params.get('modelVersionId')}")
-                version_id = None # Reset if parsing failed
-
-        # 2. Check path for /models/ID
-        model_id_from_path = None
-        if "models" in path_parts:
-             try:
-                 models_index = path_parts.index("models")
-                 if models_index + 1 < len(path_parts):
-                     # Take the part right after /models/ and check if it's digits
-                     potential_id_str = path_parts[models_index + 1]
-                     if potential_id_str.isdigit():
-                          model_id_from_path = int(potential_id_str)
-                          print(f"Found Model ID {model_id_from_path} in URL path.")
-             except (ValueError, IndexError, TypeError):
-                  print(f"Warning: Found /models/ in path but couldn't parse ID from {path_parts}")
-
-        # 3. Check path for /model-versions/ID (less common, usually doesn't contain model ID)
-        version_id_from_path = None
-        if version_id is None and "model-versions" in path_parts: # Only check if not found in query
-             try:
-                 versions_index = path_parts.index("model-versions")
-                 if versions_index + 1 < len(path_parts):
-                     potential_id_str = path_parts[versions_index + 1]
-                     if potential_id_str.isdigit():
-                           version_id_from_path = int(potential_id_str)
-                           # Set version_id only if not already set by query param
-                           if version_id is None:
-                                version_id = version_id_from_path
-                                print(f"Found Version ID {version_id} in URL path.")
-             except (ValueError, IndexError, TypeError):
-                  print(f"Warning: Found /model-versions/ in path but couldn't parse ID from {path_parts}")
-
-        # 4. Assign final model ID (prefer path over digits-only assumption if URL was parsed)
-        if model_id_from_path is not None:
-             model_id = model_id_from_path
-        # If no model ID found yet and input looked like a URL, maybe it was ONLY a version URL?
-        elif model_id is None and version_id is not None:
-            print("Warning: Found Version ID but no Model ID in the URL. Model info might be incomplete.")
-         # Keep the initially parsed model_id if input was digits-only
-
-    except Exception as e:
-        print(f"Error parsing Civitai input '{url_or_id}': {e}")
-        return None, None
-
-    print(f"Parsed Civitai input: Model ID = {model_id}, Version ID = {version_id}")
-    # Return the determined IDs. It's the caller's responsibility to fetch model info if only version ID is present.
+    lower = [p.lower() for p in parts]
+    if lower[:3] == ["api", "download", "models"] and len(parts) > 3:
+        version_id = _to_int(parts[3])
+    else:
+        if "model-versions" in lower:
+            i = lower.index("model-versions")
+            if i + 1 < len(parts):
+                version_id = _to_int(parts[i + 1])
+        elif "models" in lower:
+            i = lower.index("models")
+            if i + 1 < len(parts):
+                model_id = _to_int(parts[i + 1])
+    if version_id is None:
+        for key in ("modelVersionId", "modelversionid", "versionId"):
+            if key in query and query[key]:
+                version_id = _to_int(query[key][0])
+                if version_id:
+                    break
+    logger.debug("[Civicomfy] Parsed Civitai input: model=%s version=%s", model_id, version_id)
     return model_id, version_id
 
-# Updated sanitize_filename to be more restrictive
+
+# =====================================================================
+# Filenames and file selection
+# =====================================================================
+
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | \
+    {f"COM{i}" for i in range(10)} | {f"LPT{i}" for i in range(10)} | \
+    {"COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"}
+
+
 def sanitize_filename(filename: str, default_filename: str = "downloaded_model") -> str:
-    """
-    Stricter filename sanitization. Replaces invalid characters, trims whitespace,
-    handles reserved names (Windows), and ensures it's not empty.
-    Aims for better cross-OS compatibility.
-    """
+    """Make a single, cross-platform-safe path component: replaces < > : " / \\ | ? * and control chars,
+    strips leading/trailing dots/spaces/underscores, avoids Windows reserved names (CON, NUL, COM1, ...)
+    and limits the length to 200 chars."""
     if not filename:
         return default_filename
-
-    # Decode if bytes
     if isinstance(filename, bytes):
         try:
-            filename = filename.decode('utf-8')
+            filename = filename.decode("utf-8")
         except UnicodeDecodeError:
-            # If decode fails, fall back to a safe default representation or hex
-            # For simplicity, just use default for now if decoding problematic bytes
             return default_filename + "_decode_error"
+    filename = str(filename)
 
-    # Remove characters invalid for Windows/Linux/MacOS filenames
-    # Invalid Chars: < > : " / \ | ? * and control characters (0-31)
-    # Also replace NULL character just in case.
-    sanitized = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', filename)
+    sanitized = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", filename)
+    sanitized = re.sub(r"[_ ]{2,}", "_", sanitized)
+    sanitized = sanitized.strip(". _")
 
-    # Replace sequences of multiple underscores or spaces introduced by replacement
-    sanitized = re.sub(r'[_ ]{2,}', '_', sanitized)
+    # Windows reserves e.g. "CON", "con.txt" and "CON.tar.gz" (the part before the first dot).
+    stem = sanitized.split(".", 1)[0].rstrip(" ")
+    if stem.upper() in _WINDOWS_RESERVED:
+        sanitized = "_" + sanitized
 
-    # Remove leading/trailing whitespace, dots, underscores
-    sanitized = sanitized.strip('. _')
-
-    # Windows Reserved Names (case-insensitive)
-    reserved_names = {'CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'}
-     # Check base name without extension
-    base_name, ext = os.path.splitext(sanitized)
-    if base_name.upper() in reserved_names:
-         sanitized = f"_{base_name}_{ext}" # Prepend underscore
-
-    # Prevent names that are just '.' or '..' (though stripping dots should handle this)
-    if sanitized == '.' or sanitized == '..':
-        sanitized = default_filename + "_invalid_name"
-
-     # If sanitization results in an empty string (unlikely now), use default
-    if not sanitized:
+    if sanitized in ("", ".", ".."):
         sanitized = default_filename
 
-    # Optional: Limit overall length (e.g., 200 chars), considering path limits
-    # Be careful as some systems have path limits, not just filename limits
-    max_len = 200 # A reasonable limit for the filename itself
+    max_len = 200
     if len(sanitized) > max_len:
-         name_part, ext_part = os.path.splitext(sanitized)
-         # Truncate the name part, ensuring total length is within max_len
-         allowed_name_len = max_len - len(ext_part)
-         if allowed_name_len <= 0: # Handle case where extension itself is too long
-              sanitized = sanitized[:max_len] # Truncate forcefully
-         else:
-              sanitized = name_part[:allowed_name_len] + ext_part
-         print(f"Warning: Sanitized filename truncated to {max_len} characters.")
-
+        name_part, ext_part = os.path.splitext(sanitized)
+        allowed = max_len - len(ext_part)
+        sanitized = sanitized[:max_len] if allowed <= 0 else name_part[:allowed] + ext_part
     return sanitized
-    
+
+
+def _file_format(file_obj: Dict[str, Any]) -> str:
+    """Normalized format: safetensor, pickletensor, gguf, diffusers, onnx, other."""
+    meta = file_obj.get("metadata") or {}
+    fmt = str(meta.get("format") or "").strip().lower()
+    if fmt in ("safetensor", "safetensors"):
+        return "safetensor"
+    if fmt in ("pickletensor", "gguf", "diffusers", "onnx"):
+        return fmt
+    name = str(file_obj.get("name") or "").lower()
+    ext = os.path.splitext(name)[1]
+    if ext in (".safetensors", ".sft"):
+        return "safetensor"
+    if ext in (".ckpt", ".pt", ".pth", ".bin", ".pt2"):
+        return "pickletensor"
+    if ext == ".gguf":
+        return "gguf"
+    if ext == ".onnx":
+        return "onnx"
+    if fmt:
+        return fmt
+    return "other"
+
+
+def default_extension_for_file(file_obj: Optional[Dict[str, Any]]) -> str:
+    """Extension to use when a name has none: from the file name, else from metadata.format."""
+    if isinstance(file_obj, dict):
+        ext = os.path.splitext(str(file_obj.get("name") or ""))[1].lower()
+        if ext in ALLOWED_MODEL_EXTENSIONS:
+            return ext
+        fmt = str((file_obj.get("metadata") or {}).get("format") or "").strip().lower()
+        if fmt in FORMAT_DEFAULT_EXTENSIONS:
+            return FORMAT_DEFAULT_EXTENSIONS[fmt]
+    return ".safetensors"
+
+
+def _scan_is_dangerous(file_obj: Dict[str, Any]) -> bool:
+    for key in ("virusScanResult", "pickleScanResult"):
+        if str(file_obj.get(key) or "").strip().lower() == "danger":
+            return True
+    return False
+
+
+_FORMAT_RANK = {"safetensor": 0, "gguf": 1, "diffusers": 2, "onnx": 3, "pickletensor": 4}
+_TYPE_RANK = {"model": 0, "pruned model": 0, "vae": 1, "text encoder": 1}
+
+
 def select_primary_file(files: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """
-    Selects the best file from a list of files based on a heuristic.
-    Prefers primary, then safetensors, then pruned, etc.
-    Returns the selected file dictionary or None.
-    """
+    """Pick the best file of a version. Ignores files without downloadUrl and files whose virus/pickle scan
+    says "Danger". A primary SafeTensor wins; otherwise ranks by file type (model first), format (SafeTensor,
+    GGUF, Diffusers, ONNX, PickleTensor, other), primary flag, pruned size, then clean scans."""
     if not files or not isinstance(files, list):
         return None
-
-    # First, try to find a file explicitly marked as "primary" with a valid download URL
-    primary_marked_file = next((f for f in files if isinstance(f, dict) and f.get("primary") and f.get('downloadUrl')), None)
-    if primary_marked_file:
-        return primary_marked_file
-
-    # If no primary file is marked, sort all available files using a heuristic
-    def sort_key(file_obj):
-        if not isinstance(file_obj, dict): return 99
-        if not file_obj.get('downloadUrl'): return 98 # Deprioritize files without URL
-
-        name_lower = file_obj.get("name", "").lower()
-        meta = file_obj.get("metadata", {}) or {}
-        format_type = meta.get("format", "").lower()
-        size_type = meta.get("size", "").lower()
-        
-        # Fallback to file extension if format metadata missing
-        is_safetensor = ".safetensors" in name_lower or format_type == "safetensor"
-        is_pickle = ".ckpt" in name_lower or ".pt" in name_lower or format_type == "pickletensor"
-        is_pruned = size_type == "pruned"
-
-        if is_safetensor and is_pruned: return 0
-        if is_safetensor: return 1
-        if is_pickle and is_pruned: return 2
-        if is_pickle: return 3
-        # Prioritize model files over others like VAEs if type is available
-        if file_obj.get("type") == "Model": return 4
-        if file_obj.get("type") == "Pruned Model": return 5
-        return 10 # Other types last
-
-    valid_files = [f for f in files if isinstance(f, dict) and f.get("downloadUrl")]
-    if not valid_files:
+    candidates = [f for f in files if isinstance(f, dict) and f.get("downloadUrl") and not _scan_is_dangerous(f)]
+    if not candidates:
         return None
-        
-    sorted_files = sorted(valid_files, key=sort_key)
-    return sorted_files[0]
+
+    for f in candidates:
+        if f.get("primary") and _file_format(f) == "safetensor":
+            return f
+
+    def sort_key(f: Dict[str, Any]):
+        ftype = str(f.get("type") or "Model").strip().lower()
+        meta = f.get("metadata") or {}
+        scans_ok = all(str(f.get(k) or "Success").strip().lower() == "success"
+                       for k in ("virusScanResult", "pickleScanResult"))
+        return (
+            _TYPE_RANK.get(ftype, 2),
+            _FORMAT_RANK.get(_file_format(f), 5),
+            0 if f.get("primary") else 1,
+            0 if str(meta.get("size") or "").lower() == "pruned" else 1,
+            0 if scans_ok else 1,
+        )
+
+    return sorted(candidates, key=sort_key)[0]

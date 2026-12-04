@@ -1,929 +1,989 @@
 # ================================================
 # File: downloader/manager.py
 # ================================================
+"""Download queue, active downloads and history.
+
+Locking: ``self.lock`` guards queue / active_downloads / history / in-memory API keys.
+No method calls another lock-taking method while holding it (the lock is an RLock only
+as a safety net). Network I/O, file I/O (history file, metadata, previews) and calls into
+a ChunkDownloader always happen outside the lock.
+
+The Civitai API key lives only in memory (``self._api_keys``); it is never written to
+download_history.json, never logged and never returned by ``get_status``.
+"""
+import datetime
+import json
+import logging
+import os
+import platform
+import re
+import shutil
+import subprocess
 import threading
 import time
-import datetime
-import os
-import json                     
+import uuid
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 import requests
-import subprocess
-import platform
-import sys
-from typing import List, Dict, Any, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .chunk_downloader import ChunkDownloader
 
-from ..config import (
-    MAX_CONCURRENT_DOWNLOADS, DOWNLOAD_HISTORY_LIMIT, DEFAULT_CONNECTIONS,
-    METADATA_SUFFIX, PREVIEW_SUFFIX, METADATA_DOWNLOAD_TIMEOUT, PLUGIN_ROOT 
-)
+from .. import config as _config
+from ..api.civitai import resize_cdn_url
+
+MAX_CONCURRENT_DOWNLOADS = getattr(_config, "MAX_CONCURRENT_DOWNLOADS", 3)
+DOWNLOAD_HISTORY_LIMIT = getattr(_config, "DOWNLOAD_HISTORY_LIMIT", 100)
+DEFAULT_CONNECTIONS = getattr(_config, "DEFAULT_CONNECTIONS", 4)
+METADATA_SUFFIX = getattr(_config, "METADATA_SUFFIX", ".cminfo.json")
+PREVIEW_SUFFIX = getattr(_config, "PREVIEW_SUFFIX", ".preview.jpeg")
+METADATA_DOWNLOAD_TIMEOUT = getattr(_config, "METADATA_DOWNLOAD_TIMEOUT", 20)
+PLUGIN_ROOT = getattr(_config, "PLUGIN_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+logger = logging.getLogger("civicomfy")
+
 try:
-    from folder_paths import get_directory_by_type, get_valid_path, base_path
+    import folder_paths  # type: ignore
     COMFY_PATHS_AVAILABLE = True
 except ImportError:
-    print("[Civicomfy Manager] Warning: ComfyUI folder_paths not available. Path validation/opening might be limited.")
+    folder_paths = None
     COMFY_PATHS_AVAILABLE = False
-    base_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
-# --- Define History File Path ---
-# Place it in the root of the extension directory
 HISTORY_FILE_PATH = os.path.join(PLUGIN_ROOT, "download_history.json")
+HISTORY_FILE_FORMAT = 2
+MAX_CONNECTIONS = 16
+ACTIVE_STATUSES = ("starting", "downloading")
+TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+PREVIEW_WIDTH = 450
+MAX_PREVIEW_BYTES = 20 * 1024 * 1024
+
+# Never sent to the UI by /civitai/status.
+_UI_EXCLUDED_KEYS = frozenset({
+    "downloader_instance", "api_key", "civitai_model_info", "civitai_version_info", "civitai_primary_file",
+    "url", "output_path", "custom_filename", "model_url_or_id", "cancel_requested", "cancel_reason",
+})
+
+# Keys copied into a history record (plus slimmed civitai_* dicts, see _make_history_record).
+HISTORY_RECORD_KEYS = (
+    "id", "status", "progress", "speed", "error",
+    "filename", "model_name", "version_name", "thumbnail", "thumbnail_nsfw_level",
+    "known_size", "file_size", "added_time", "start_time", "end_time", "connection_type",
+    "file_format", "file_precision", "file_model_size",
+    # needed by retry / open folder
+    "url", "output_path", "num_connections", "model_url_or_id", "model_version_id", "model_type",
+    "custom_filename", "force_redownload", "civitai_model_id", "civitai_version_id", "civitai_file_id",
+    "civitai_host", "expected_sha256", "sha256",
+)
+
+# Keys of a history record that a retry copies into the new queue entry.
+_RETRY_KEYS = (
+    "url", "output_path", "num_connections", "known_size", "expected_sha256",
+    "filename", "model_name", "version_name", "thumbnail", "thumbnail_nsfw_level",
+    "model_type", "model_url_or_id", "model_version_id", "custom_filename",
+    "file_format", "file_precision", "file_model_size",
+    "civitai_model_id", "civitai_version_id", "civitai_file_id", "civitai_host",
+    "civitai_model_info", "civitai_version_info", "civitai_primary_file",
+)
+
+_RETRY_HOSTS = ("civitai.red", "civitai.com")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+class DuplicateDownloadError(ValueError):
+    """Raised by add_to_queue when the target path is already queued or downloading."""
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _target_key(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _strip_token(url: Optional[str]) -> Optional[str]:
+    """Removes a ?token= API key from a URL before it is stored or logged."""
+    if not isinstance(url, str) or "token=" not in url.lower():
+        return url
+    try:
+        parts = urlsplit(url)
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() != "token"]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    except Exception:
+        return url
+
+
+def _normalize_sha256(value: Any) -> Optional[str]:
+    if isinstance(value, str) and _SHA256_RE.match(value.strip()):
+        return value.strip().lower()
+    return None
+
+
+def _pick(d: Any, keys) -> Dict[str, Any]:
+    if not isinstance(d, dict):
+        return {}
+    return {k: d[k] for k in keys if k in d}
+
+
+def _slim_model_info(info: Any) -> Dict[str, Any]:
+    slim = _pick(info, ("id", "name", "type", "nsfw", "poi", "allowNoCredit", "allowCommercialUse",
+                        "allowDerivatives", "allowDifferentLicense", "tags", "stats"))
+    if isinstance(info, dict) and isinstance(info.get("creator"), dict):
+        slim["creator"] = _pick(info["creator"], ("username",))
+    return slim
+
+
+def _slim_version_info(info: Any) -> Dict[str, Any]:
+    slim = _pick(info, ("id", "modelId", "name", "baseModel", "baseModelType", "earlyAccessDeadline",
+                        "publishedAt", "updatedAt", "status", "trainedWords", "stats"))
+    if isinstance(info, dict):
+        if isinstance(info.get("model"), dict):
+            slim["model"] = _pick(info["model"], ("name", "type", "nsfw", "poi"))
+        if isinstance(info.get("images"), list):
+            slim["images"] = [_pick(img, ("url", "type", "nsfwLevel", "index", "width", "height"))
+                              for img in info["images"][:3] if isinstance(img, dict)]
+    return slim
+
+
+def _slim_primary_file(info: Any) -> Dict[str, Any]:
+    slim = _pick(info, ("id", "name", "sizeKB", "type", "primary", "metadata", "hashes"))
+    if isinstance(info, dict) and info.get("downloadUrl"):
+        slim["downloadUrl"] = _strip_token(info.get("downloadUrl"))
+    return slim
+
+
+def _make_history_record(info: Dict[str, Any]) -> Dict[str, Any]:
+    """Slim, JSON-safe copy of a download entry for history (no API key, no descriptions)."""
+    record = {k: info.get(k) for k in HISTORY_RECORD_KEYS if k in info}
+    record["url"] = _strip_token(record.get("url"))
+    record["civitai_model_info"] = _slim_model_info(info.get("civitai_model_info"))
+    record["civitai_version_info"] = _slim_version_info(info.get("civitai_version_info"))
+    record["civitai_primary_file"] = _slim_primary_file(info.get("civitai_primary_file"))
+    if not record.get("expected_sha256"):
+        hashes = record["civitai_primary_file"].get("hashes") or {}
+        sha = _normalize_sha256(hashes.get("SHA256") if isinstance(hashes, dict) else None)
+        if sha:
+            record["expected_sha256"] = sha
+    record["speed"] = 0
+    if not record.get("end_time"):
+        record["end_time"] = _now_iso()
+    status = record.get("status")
+    if status not in TERMINAL_STATUSES:
+        record["status"] = "failed"
+        record["error"] = record.get("error") or "Interrupted: ComfyUI stopped during the download."
+    elif status != "completed" and not record.get("error"):
+        record["error"] = f"Finished with status '{status}'."
+    return record
+
 
 class DownloadManager:
     """Manages a queue of downloads, running them concurrently and saving metadata."""
 
-    def __init__(self, max_concurrent: int = MAX_CONCURRENT_DOWNLOADS):
+    def __init__(self, max_concurrent: int = MAX_CONCURRENT_DOWNLOADS,
+                 history_file: Optional[str] = None, start: bool = True):
         self.queue: List[Dict[str, Any]] = []
-        self.active_downloads: Dict[str, Dict[str, Any]] = {} # {download_id: download_info}
-        # History now stores more complete dictionaries for retry functionality
+        self.active_downloads: Dict[str, Dict[str, Any]] = {}
         self.history: List[Dict[str, Any]] = []
-        self.lock: threading.Lock = threading.Lock()
-        self.max_concurrent: int = max(1, max_concurrent)
+        self.lock = threading.RLock()
+        self.max_concurrent: int = max(1, int(max_concurrent or 1))
         self.running: bool = True
-        self._load_history_from_file()
-        self._process_thread: threading.Thread = threading.Thread(target=self._process_queue, daemon=True)
-        print(f"Civitai Download Manager starting (Max Concurrent: {self.max_concurrent}).")
-        self._process_thread.start()
+        self.history_file = history_file or HISTORY_FILE_PATH
 
-    # --- add_to_queue remains largely the same, ensuring all necessary fields are initialized ---
+        self._api_keys: Dict[str, str] = {}               # download_id -> key, memory only
+        self._in_flight: Dict[str, Dict[str, Any]] = {}   # download_id -> {"record", "temp_paths"}
+        self._wake = threading.Event()
+        self._history_write_lock = threading.Lock()
+        self._history_version = 0
+        self._history_written_version = 0
+
+        stale_temp_paths = self._load_history_from_file()
+        self._cleanup_stale_temp_paths(stale_temp_paths)
+        if self._history_version > self._history_written_version:
+            self._flush_history()
+
+        self._process_thread = threading.Thread(target=self._process_queue, daemon=True, name="civicomfy-queue")
+        if start:
+            logger.info("Civicomfy download manager started (max concurrent: %d).", self.max_concurrent)
+            self._process_thread.start()
+
+    # ------------------------------------------------------------------ queueing
+    def queue_download(self, download_info: Dict[str, Any]) -> Dict[str, Any]:
+        """Queue a download. Always returns a dict:
+
+        Success::
+
+            {"success": True, "download_id": "dl_...", "status": "queued"}
+
+        Same output path already queued or downloading (route should answer HTTP 409)::
+
+            {"success": False, "error": "<message>", "error_code": "duplicate",
+             "status_code": 409, "existing_download_id": "dl_..."}
+
+        Invalid input (route should answer HTTP 400)::
+
+            {"success": False, "error": "<message>", "error_code": "invalid", "status_code": 400}
+
+        ``download_info`` keys used: url (Civitai download URL), output_path, num_connections
+        (clamped to 1-16), known_size (bytes, a hint only), api_key (kept in memory only),
+        expected_sha256, civitai_host, plus the display / metadata keys DownloadModel sends
+        (filename, model_name, version_name, thumbnail, thumbnail_nsfw_level, model_type,
+        file_*, civitai_model_id/version_id/file_id, civitai_model_info/version_info/primary_file).
+        The caller's dict is not modified.
+        """
+        if not isinstance(download_info, dict):
+            return {"success": False, "error": "Invalid download request.", "error_code": "invalid", "status_code": 400}
+        info = dict(download_info)
+        api_key = info.pop("api_key", None)
+        url = info.get("url")
+        output_path = info.get("output_path")
+        if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+            return {"success": False, "error": "Missing or invalid download URL.", "error_code": "invalid", "status_code": 400}
+        if not isinstance(output_path, str) or not output_path.strip():
+            return {"success": False, "error": "Missing output path.", "error_code": "invalid", "status_code": 400}
+
+        with self.lock:
+            conflict = self._find_conflict_locked(output_path)
+            if conflict:
+                return self._duplicate_result(conflict, output_path)
+            download_id = self._enqueue_locked(info, api_key)
+        self._wake.set()
+        logger.info("Queued %s (id %s).", info.get("filename") or os.path.basename(output_path), download_id)
+        return {"success": True, "download_id": download_id, "status": "queued"}
+
     def add_to_queue(self, download_info: Dict[str, Any]) -> str:
-        """Adds a download task to the queue."""
-        with self.lock:
-            # Generate a unique ID
-            timestamp = int(time.time() * 1000)
-            file_hint = os.path.basename(download_info.get('output_path', 'file'))[:10]
-            unique_num = sum(1 for item in self.queue if file_hint in item.get("id", "") or any(file_hint in h.get("id","") for h in self.history)) # Check history too
-            download_id = f"dl_{timestamp}_{unique_num}_{file_hint}"
+        """Backward-compatible wrapper: returns the new id, raises DuplicateDownloadError/ValueError."""
+        result = self.queue_download(download_info)
+        if result.get("success"):
+            return result["download_id"]
+        if result.get("error_code") == "duplicate":
+            raise DuplicateDownloadError(result.get("error"))
+        raise ValueError(result.get("error"))
 
-            # Set initial status and info
-            download_info["id"] = download_id
-            download_info["status"] = "queued"
-            download_info["added_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            download_info["progress"] = 0
-            download_info["speed"] = 0
-            download_info["error"] = None
-            download_info["start_time"] = None
-            download_info["end_time"] = None
-            download_info["connection_type"] = "N/A"
-
-            # --- Ensure all fields potentially needed for retry exist ---
-            # (Most were likely already filled by the calling route, but double-check)
-            required_for_retry = [
-                'url', 'output_path', 'num_connections', 'api_key', 'known_size',
-                'civitai_model_info', 'civitai_version_info', 'civitai_primary_file',
-                'thumbnail', 'filename', 'model_url_or_id', 'model_version_id', 'model_type',
-                'custom_filename', 'force_redownload' # Add force_redownload too
-            ]
-            for key in required_for_retry:
-                if key not in download_info:
-                    # Add default or None if missing. More robust handling might be needed
-                    # depending on how routes.py prepares the dict.
-                    if key in ['civitai_model_info', 'civitai_version_info', 'civitai_primary_file']:
-                        download_info[key] = {}
-                    elif key == 'num_connections':
-                        download_info[key] = DEFAULT_CONNECTIONS
-                    elif key == 'force_redownload':
-                        download_info[key] = False # Default for new downloads
-                    else:
-                        download_info[key] = None
-                    print(f"[Manager Warning] Queued item '{download_id}' missing '{key}', added default.")
-
-            self.queue.append(download_info)
-            print(f"[Manager] Queued: {download_info.get('filename', 'N/A')} (ID: {download_id}, Size: {download_info.get('known_size', 'Unknown')})")
-            return download_id
-
-    # --- cancel_download remains the same ---
-    def cancel_download(self, download_id: str) -> bool:
-        """Requests cancellation of a queued or active download."""
-        # ... (no changes needed here) ...
-        print(f"[Manager] Received cancellation request for: {download_id}") # Moved print earlier
-        downloader_to_cancel: Optional['ChunkDownloader'] = None
-        found_in_active = False
-
-        with self.lock:
-            # 1. Check queue first (can be fully handled under lock)
-            for i, item in enumerate(self.queue):
-                if item["id"] == download_id:
-                    cancelled_info = self.queue.pop(i)
-                    cancelled_info["status"] = "cancelled"
-                    cancelled_info["end_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    cancelled_info["error"] = "Cancelled from queue"
-                    self._add_to_history(cancelled_info) # _add_to_history is safe under lock
-                    print(f"[Manager] Cancelled queued download: {download_id}")
-                    return True # Cancelled from queue, we are done
-
-            # 2. Check active downloads - Find the instance *under lock*
-            if download_id in self.active_downloads:
-                found_in_active = True
-                active_info = self.active_downloads[download_id]
-                downloader_to_cancel = active_info.get("downloader_instance")
-                current_status = active_info.get("status")
-
-                # If downloader instance doesn't exist yet (status 'starting')
-                # or if already terminal, handle it here under lock
-                if not downloader_to_cancel and current_status == "starting":
-                    print(f"[Manager] Marking 'starting' download as cancelled: {download_id}")
-                    # Mark as cancelled, it won't start or will be caught by wrapper
-                    active_info["status"] = "cancelled"
-                    if not active_info.get("end_time"):
-                        active_info["end_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    active_info["error"] = "Cancelled before download thread fully started"
-                    # Don't assign downloader_to_cancel, let process_queue clean it up
-                    downloader_to_cancel = None # Explicitly clear
-                    # Indicate we handled it (or attempted to)
-                    return True # Exit, processed within lock
-                elif current_status in ["completed", "failed", "cancelled"]:
-                    print(f"[Manager] Download {download_id} is already in terminal state '{current_status}'. Cannot cancel.")
-                    # Indicate we don't need to proceed further outside the lock
-                    downloader_to_cancel = None # Explicitly clear
-                    return False # Already finished/cancelled
-
-                # If we found an instance and it's potentially running,
-                # store it to call cancel *after* releasing the lock.
-                print(f"[Manager] Found active downloader instance for {download_id}. Will signal outside lock.")
-
-            # Lock is released automatically here when exiting 'with'
-
-        # 3. Signal the downloader instance *outside* the lock
-        if downloader_to_cancel:
-            try:
-                # Check if already cancelled (to avoid duplicate logs/actions) - This check is thread-safe
-                if not downloader_to_cancel.is_cancelled:
-                    print(f"[Manager] Calling downloader.cancel() for {download_id}")
-                    downloader_to_cancel.cancel() # This can now call _update_download_status safely
-                    print(f"[Manager] Signalled downloader.cancel() for {download_id}")
-                    # Let the download thread's final status update handle moving to history
-                    return True # Signal sent
-                else:
-                    print(f"[Manager] Active download {download_id} was already cancelling.")
-                    return True # Already in cancelling state is considered a success here
-            except Exception as e:
-                print(f"[Manager] Error calling downloader.cancel() for {download_id}: {e}")
-                # Update status to failed maybe? Or just log.
-                # Use _update_download_status directly here as we are outside the lock
-                self._update_download_status(download_id, status="failed", error=f"Error during cancel signaling: {e}")
-                return False # Failed to signal
-
-        # 4. Handle cases where it wasn't in queue and wasn't running/starting
-        if not found_in_active:
-            print(f"[Manager] Could not cancel - ID not found in queue or active: {download_id}")
-            return False # Not found
-
-        # It was found in active but was already terminal or couldn't be signalled
-        # Return value determined above
-        return False # Should have returned True earlier if successful
-
-    # --- get_status remains the same (still strips data for UI) ---
-    def get_status(self) -> Dict[str, List[Dict[str, Any]]]:
-        """Returns the current state of the queue, active downloads, and history.
-           Strips sensitive/large data for UI efficiency."""
-        with self.lock:
-            # Fields to exclude when sending status to UI
-            exclude_fields_for_ui = [
-                'downloader_instance', 'civitai_model_info', 'civitai_version_info',
-                'api_key', # Don't send API key to frontend status
-                # Large potentially redundant fields:
-                'url', 'output_path', 'custom_filename', 'model_url_or_id',
-                # Keep 'thumbnail', 'filename', 'model_name', 'version_name' etc for display
-            ]
-
-            # Prepare active downloads list
-            active_list = [
-                {k: v for k, v in item_data.items() if k not in exclude_fields_for_ui}
-                for item_id, item_data in self.active_downloads.items()
-            ]
-
-            # Prepare history list similarly
-            history_list = [
-                {k: v for k, v in item_data.items() if k not in exclude_fields_for_ui}
-                for item_data in self.history[:DOWNLOAD_HISTORY_LIMIT]
-            ]
-
-            # Return copies
-            return {
-                "queue": [
-                    {k:v for k,v in item.items() if k not in exclude_fields_for_ui}
-                    for item in self.queue
-                ],
-                "active": active_list,
-                "history": history_list,
-            }
-
-    def _load_history_from_file(self):
-        """Loads download history from the JSON file."""
-        # No lock needed here as it's called during __init__ before the thread starts
-        if not os.path.exists(HISTORY_FILE_PATH):
-            print(f"[Manager] History file not found ({HISTORY_FILE_PATH}). Starting with empty history.")
-            self.history = []
-            return
-
-        try:
-            with open(HISTORY_FILE_PATH, 'r', encoding='utf-8') as f:
-                loaded_data = json.load(f)
-
-            if isinstance(loaded_data, list):
-                # Basic validation: Ensure items have IDs (optional but good)
-                validated_history = [item for item in loaded_data if isinstance(item, dict) and 'id' in item]
-                invalid_count = len(loaded_data) - len(validated_history)
-                if invalid_count > 0:
-                    print(f"[Manager Warning] {invalid_count} items removed from loaded history due to missing 'id'.")
-
-                # Ensure history limit
-                self.history = validated_history[:DOWNLOAD_HISTORY_LIMIT]
-                print(f"[Manager] Successfully loaded {len(self.history)} items from {HISTORY_FILE_PATH}.")
-            else:
-                print(f"[Manager Warning] History file ({HISTORY_FILE_PATH}) contained invalid data (not a list). Starting fresh.")
-                self.history = []
-                # Optionally try to delete the corrupted file?
-                # try: os.remove(HISTORY_FILE_PATH) except Exception: pass
-
-        except json.JSONDecodeError as e:
-             print(f"[Manager Error] Failed to parse history file ({HISTORY_FILE_PATH}): {e}. Starting fresh.")
-             self.history = []
-             # Optionally try to delete the corrupted file?
-        except Exception as e:
-            print(f"[Manager Error] Failed to read history file ({HISTORY_FILE_PATH}): {e}. Starting fresh.")
-            self.history = []
-
-    # --- Save History Method ---
-    def _save_history_to_file(self):
-        """Saves the current in-memory history list to the JSON file."""
-        # Assumes self.lock is HELD when this is called
-        history_to_save = self.history[:DOWNLOAD_HISTORY_LIMIT] # Ensure limit before saving
-
-        try:
-            # Ensure directory exists (should already, but belt-and-suspenders)
-            os.makedirs(os.path.dirname(HISTORY_FILE_PATH), exist_ok=True)
-
-            # Write atomically (write to temp then rename) to reduce corruption risk
-            temp_file_path = HISTORY_FILE_PATH + ".tmp"
-            with open(temp_file_path, 'w', encoding='utf-8') as f:
-                json.dump(history_to_save, f, indent=2, ensure_ascii=False) # Pretty print
-
-            os.replace(temp_file_path, HISTORY_FILE_PATH) # Atomic rename/replace
-            # print(f"[Manager] Saved {len(history_to_save)} items to history file.") # Can be noisy
-
-        except Exception as e:
-             # Log error, but don't crash the manager
-             print(f"[Manager Error] Failed to save history file ({HISTORY_FILE_PATH}): {e}")
-             # Attempt to remove temp file if it exists
-             if os.path.exists(temp_file_path):
-                  try: os.remove(temp_file_path)
-                  except Exception: pass
-
-    # --- Updated _add_to_history Method ---
-    def _add_to_history(self, download_info: Dict[str, Any]):
-        """Adds a completed/failed/cancelled item to history (internal).
-           Stores most original parameters needed for potential retry.
-           NOW ALSO TRIGGERS SAVING HISTORY TO FILE."""
-        # --- (Keep existing logic to prepare info_copy) ---
-        info_copy = {
-            k: v for k, v in download_info.items()
-            if k not in ['downloader_instance']
+    @staticmethod
+    def _duplicate_result(existing_id: str, output_path: str) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "error": f"'{os.path.basename(output_path)}' is already queued or downloading to the same location.",
+            "error_code": "duplicate",
+            "status_code": 409,
+            "existing_download_id": existing_id,
         }
-        if "end_time" not in info_copy or info_copy["end_time"] is None:
-             info_copy["end_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        if "status" not in info_copy:
-             info_copy["status"] = "unknown"
-        if info_copy["status"] != "completed" and not info_copy.get("error"):
-            info_copy["error"] = f"Finished with status '{info_copy['status']}' but no error recorded."
 
-        # --- Update in-memory history ---
-        self.history.insert(0, info_copy) # Prepend
-        # Trim in-memory list (save will also respect limit)
-        if len(self.history) > DOWNLOAD_HISTORY_LIMIT:
-            self.history = self.history[:DOWNLOAD_HISTORY_LIMIT]
+    def _find_conflict_locked(self, output_path: str) -> Optional[str]:
+        key = _target_key(output_path)
+        for item in self.queue:
+            if item.get("output_path") and _target_key(item["output_path"]) == key:
+                return item.get("id")
+        for dl_id, item in self.active_downloads.items():
+            if item.get("output_path") and _target_key(item["output_path"]) == key:
+                return dl_id
+        return None
 
-        # --- Trigger Save to File (still under lock) ---
-        self._save_history_to_file() # <--- Added call
-
-    # --- Updated clear_history Method ---
-    def clear_history(self) -> Dict[str, Any]:
-        """Clears the download history (in-memory and the JSON file)."""
-        cleared_count = 0
-        file_deleted = False
-        error_msg = None
-
+    def _enqueue_locked(self, info: Dict[str, Any], api_key: Optional[str]) -> str:
+        download_id = f"dl_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         try:
-            with self.lock:
-                cleared_count = len(self.history)
-                if cleared_count > 0:
-                    print(f"[Manager] Clearing {cleared_count} items from in-memory history.")
-                    self.history = [] # Clear memory list first
+            num = int(info.get("num_connections") or DEFAULT_CONNECTIONS)
+        except (TypeError, ValueError):
+            num = DEFAULT_CONNECTIONS
+        known = info.get("known_size")
+        info.update({
+            "id": download_id,
+            "status": "queued",
+            "added_time": _now_iso(),
+            "progress": 0,
+            "speed": 0,
+            "error": None,
+            "start_time": None,
+            "end_time": None,
+            "connection_type": "N/A",
+            "num_connections": max(1, min(MAX_CONNECTIONS, num)),
+            "known_size": int(known) if isinstance(known, (int, float)) and known > 0 else None,
+            "expected_sha256": _normalize_sha256(info.get("expected_sha256"))
+                               or _normalize_sha256(((info.get("civitai_primary_file") or {}).get("hashes") or {}).get("SHA256")
+                                                    if isinstance(info.get("civitai_primary_file"), dict) else None),
+            "cancel_requested": False,
+        })
+        info.setdefault("force_redownload", False)
+        for key in ("civitai_model_info", "civitai_version_info", "civitai_primary_file"):
+            if not isinstance(info.get(key), dict):
+                info[key] = {}
+        if isinstance(api_key, str) and api_key.strip():
+            self._api_keys[download_id] = api_key.strip()
+        self.queue.append(info)
+        return download_id
 
-                    # Attempt to delete the history file
-                    if os.path.exists(HISTORY_FILE_PATH):
-                        try:
-                            os.remove(HISTORY_FILE_PATH)
-                            file_deleted = True
-                            print(f"[Manager] Deleted history file: {HISTORY_FILE_PATH}")
-                        except OSError as e:
-                            error_msg = f"Failed to delete history file {HISTORY_FILE_PATH}: {e}"
-                            print(f"[Manager Error] {error_msg}")
-                    else:
-                        print(f"[Manager] History file ({HISTORY_FILE_PATH}) did not exist, nothing to delete.")
-                        file_deleted = True # Consider success if file wasn't there anyway
+    # ------------------------------------------------------------------ cancel
+    def cancel_download(self, download_id: str, reason: Optional[str] = None) -> bool:
+        """Cancels a queued or active download. Returns False if the id isn't queued/active."""
+        reason = reason or "Cancelled by user"
+        downloader = None
+        found = False
+        removed_from_queue = False
+        with self.lock:
+            for i, item in enumerate(self.queue):
+                if item.get("id") == download_id:
+                    info = self.queue.pop(i)
+                    info["status"] = "cancelled"
+                    info["error"] = reason
+                    info["end_time"] = _now_iso()
+                    self._add_to_history_locked(info)
+                    found = removed_from_queue = True
+                    break
+            if not found and download_id in self.active_downloads:
+                info = self.active_downloads[download_id]
+                info["cancel_requested"] = True
+                info["cancel_reason"] = reason
+                downloader = info.get("downloader_instance")
+                found = True
+        if removed_from_queue:
+            self._flush_history()
+            self._wake.set()
+            logger.info("Cancelled queued download %s.", download_id)
+        elif downloader is not None:
+            # Outside the lock: cancel() only sets events and closes sockets.
+            downloader.cancel(reason)
+            logger.info("Cancelling active download %s.", download_id)
+        elif found:
+            logger.info("Cancel requested for %s before its downloader started.", download_id)
+        return found
 
-                else:
-                    print("[Manager] History clear request received, but history was already empty.")
-                    # Should we still check/delete the file just in case? Yes.
-                    if os.path.exists(HISTORY_FILE_PATH):
-                        try:
-                            os.remove(HISTORY_FILE_PATH)
-                            file_deleted = True
-                            print(f"[Manager] Deleted potentially orphaned history file: {HISTORY_FILE_PATH}")
-                        except OSError as e:
-                             error_msg = f"Failed to delete potentially orphaned history file {HISTORY_FILE_PATH}: {e}"
-                             print(f"[Manager Error] {error_msg}")
-                    else:
-                        file_deleted = True # Success if clear requested and neither memory/file had anything
+    # ------------------------------------------------------------------ status
+    def get_status(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Queue, active and history for the UI (cheap: shallow copies under the lock)."""
+        with self.lock:
+            queue = [{k: v for k, v in item.items() if k not in _UI_EXCLUDED_KEYS} for item in self.queue]
+            active = [{k: v for k, v in item.items() if k not in _UI_EXCLUDED_KEYS}
+                      for item in self.active_downloads.values()]
+            history = [{k: v for k, v in item.items() if k not in _UI_EXCLUDED_KEYS}
+                       for item in self.history[:DOWNLOAD_HISTORY_LIMIT]]
+        # Records from older versions point at multi-MB originals; the UI re-renders every poll.
+        for item in (*queue, *active, *history):
+            thumb = item.get("thumbnail")
+            if isinstance(thumb, str) and "original=true" in thumb:
+                item["thumbnail"] = resize_cdn_url(thumb, width=PREVIEW_WIDTH, poster="anim=false" in thumb)
+        return {"queue": queue, "active": active, "history": history}
 
-            if error_msg:
-                 return {"success": False, "error": f"History cleared from memory, but could not delete file: {error_msg}"}
-            elif cleared_count > 0:
-                 return {"success": True, "message": f"Cleared {cleared_count} history items (memory and file)."}
-            else:
-                 # If count was 0 but file deletion was attempted/succeeded
-                 return {"success": True, "message": "History was already empty."}
-
-        except Exception as e:
-            print(f"[Manager] Critical error during clear_history: {e}")
-            import traceback
-            traceback.print_exc()
-            return {"success": False, "error": f"Failed to clear history due to unexpected error: {e}"}
-        
-    # --- _process_queue remains the same ---
-    def _process_queue(self):
-        """Internal thread function to manage downloads."""
-        # ... (no changes needed here) ...
-        print("[Manager] Process queue thread started.")
-        while self.running:
-            processed_something = False
-            with self.lock:
-                # 1. Check for finished/failed/cancelled active downloads to move to history
-                finished_ids = [
-                    dl_id for dl_id, info in self.active_downloads.items()
-                    if info.get("status") in ["completed", "failed", "cancelled"] # Use .get() for safety
-                ]
-                for dl_id in finished_ids:
-                    # Check if still in active_downloads before popping (might have been removed by another thread edge case?)
-                    if dl_id in self.active_downloads:
-                        finished_info = self.active_downloads.pop(dl_id)
-                        self._add_to_history(finished_info) # Will now store more data
-                        print(f"[Manager] Moved '{finished_info.get('filename', dl_id)}' to history (Status: {finished_info['status']})")
-                        processed_something = True
-                    else:
-                         print(f"[Manager] Warning: Item {dl_id} intended for history was already removed from active list.")
-
-                # 2. Start new downloads if slots available and queue has items
-                while len(self.active_downloads) < self.max_concurrent and self.queue:
-                    download_info = self.queue.pop(0)
-                    download_id = download_info["id"]
-
-                     # Double check if cancelled just before starting
-                    if download_info["status"] == "cancelled":
-                        # Ensure it has an end time before adding to history
-                        if not download_info.get("end_time"):
-                             download_info["end_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                        self._add_to_history(download_info)
-                        print(f"[Manager] Skipping cancelled item from queue: {download_id}")
-                        processed_something = True
-                        continue
-
-                    # Update status to 'starting'
-                    download_info["status"] = "starting"
-                    download_info["start_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    download_info["downloader_instance"] = None # Placeholder
-
-                    # Add to active downloads BEFORE starting thread
-                    self.active_downloads[download_id] = download_info
-
-                    # Start download in a separate thread
-                    thread = threading.Thread(
-                        target=self._download_file_wrapper,
-                        args=(download_info,),
-                        daemon=True # Ensure thread exits if main program exits
-                    )
-                    thread.start()
-                    print(f"[Manager] Starting download thread for: {download_info.get('filename', 'N/A')} ({download_id})")
-                    processed_something = True
-
-            # Sleep only if nothing was processed to avoid busy-waiting
-            if not processed_something:
-                time.sleep(0.5) # Small delay before checking again
-
-        print("[Manager] Process queue thread stopped.")
-
-   # --- _update_download_status remains the same ---
     def _update_download_status(self, download_id: str, status: Optional[str] = None,
                                 progress: Optional[float] = None, speed: Optional[float] = None,
-                                error: Optional[str] = None, connection_type: Optional[str] = None):
-        """Safely updates the status fields of an active download (thread-safe)."""
-        # ... (no changes needed here) ...
+                                error: Optional[str] = None, connection_type: Optional[str] = None,
+                                total_size: Optional[int] = None):
+        """Updates an active download's fields. Called by the downloader; never moves an item
+        to a terminal state (only _finish_download does that) and never resurrects one."""
         with self.lock:
-            if download_id in self.active_downloads:
-                item = self.active_downloads[download_id]
-                updated = False # Track if any field was actually updated
-                # Only update if value is provided
-                if status is not None and item.get("status") != status:
+            item = self.active_downloads.get(download_id)
+            if item is None:
+                return
+            if status is not None and status not in TERMINAL_STATUSES:
+                if not item.get("cancel_requested") and item.get("status") in ACTIVE_STATUSES:
                     item["status"] = status
-                    updated = True
-                    # If status becomes terminal, record end time
-                    if status in ["completed", "failed", "cancelled"] and not item.get("end_time"):
-                        item["end_time"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                if progress is not None:
-                    # Clamp progress between 0 and 100
-                    clamped_progress = max(0.0, min(100.0, progress))
-                    # Only update if different enough to avoid excessive updates
-                    if abs(item.get("progress", 0) - clamped_progress) > 0.01:
-                         item["progress"] = clamped_progress
-                         updated = True
-                if speed is not None:
-                    clamped_speed = max(0.0, speed) # Speed cannot be negative
-                    if item.get("speed") != clamped_speed: # Update if different
-                         item["speed"] = clamped_speed
-                         updated = True
-                if error is not None and item.get("error") != error:
-                    # Update error only if it's new or different
-                    item["error"] = str(error)[:500] # Limit length
-                    updated = True
-                if connection_type is not None and connection_type != "N/A" and item.get("connection_type") != connection_type: # Only update if not N/A and different
-                    item["connection_type"] = connection_type
-                    updated = True
+            if progress is not None:
+                item["progress"] = max(0.0, min(100.0, float(progress)))
+            if speed is not None:
+                item["speed"] = max(0.0, float(speed))
+            if error is not None:
+                item["error"] = str(error)[:500]
+            if connection_type and connection_type != "N/A":
+                item["connection_type"] = connection_type
+            if total_size:
+                item["known_size"] = int(total_size)
+                item["file_size"] = int(total_size)
 
-    # --- _save_civitai_metadata remains the same ---
-    def _save_civitai_metadata(self, download_info: Dict[str, Any]):
-        """Saves the .cminfo.json file."""
-        # ... (no changes needed here) ...
-        output_path = download_info.get('output_path')
-        model_info = download_info.get('civitai_model_info', {})
-        version_info = download_info.get('civitai_version_info', {})
-        primary_file = download_info.get('civitai_primary_file', {})
-        download_id = download_info.get('id', 'unknown')
-
+    # ------------------------------------------------------------------ history file
+    def _load_history_from_file(self) -> List[str]:
+        """Loads history. Returns temp paths of downloads interrupted by a restart."""
+        path = self.history_file
+        if not os.path.exists(path):
+            return []
         try:
-            file_meta = primary_file.get('metadata', {}) or {} # Ensure dict
-            creator_info = model_info.get('creator', {}) or {}
-            model_stats = model_info.get('stats', {}) or {}
-            version_stats = version_info.get('stats', {}) or {}
-
-            metadata = {
-                "ModelId": model_info.get('id', version_info.get('modelId')) , # Use .get() on version info too
-                "ModelName": model_info.get('name', version_info.get('model',{}).get('name')), # Nested .get()
-                "ModelDescription": model_info.get('description'),
-                "CreatorUsername": creator_info.get('username'),
-                "Nsfw": model_info.get('nsfw', version_info.get('model',{}).get('nsfw')),
-                "Poi": model_info.get('poi', version_info.get('model',{}).get('poi')),
-                "AllowNoCredit": model_info.get('allowNoCredit', True),
-                "AllowCommercialUse": str(model_info.get('allowCommercialUse', 'Unknown')), # Ensure string
-                "AllowDerivatives": model_info.get('allowDerivatives', True),
-                "AllowDifferentLicense": model_info.get('allowDifferentLicense', True),
-                "Tags": model_info.get('tags', []),
-                "ModelType": model_info.get('type'),
-                "VersionId": version_info.get('id'),
-                "VersionName": version_info.get('name'),
-                "VersionDescription": version_info.get('description'),
-                "BaseModel": version_info.get('baseModel'),
-                "BaseModelType": version_info.get('baseModelType'),
-                "EarlyAccessDeadline": version_info.get('earlyAccessDeadline'),
-                "VersionPublishedAt": version_info.get('publishedAt'),
-                "VersionUpdatedAt": version_info.get('updatedAt'),
-                "VersionStatus": version_info.get('status'),
-                "IsPrimaryFile": primary_file.get('primary', False),
-                "PrimaryFileId": primary_file.get('id'),
-                "PrimaryFileName": primary_file.get('name'),
-                "FileMetadata": {
-                    "fp": file_meta.get('fp'),
-                    "size": file_meta.get('size'),
-                    "format": file_meta.get('format', 'Unknown')
-                },
-                "ImportedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "Hashes": primary_file.get('hashes', {}),
-                "TrainedWords": version_info.get('trainedWords', []),
-                "Stats": {
-                    "downloadCount": version_stats.get('downloadCount', model_stats.get('downloadCount', 0)),
-                    "rating": version_stats.get('rating', model_stats.get('rating', 0)),
-                    "ratingCount": version_stats.get('ratingCount', model_stats.get('ratingCount', 0)),
-                    "favoriteCount": version_stats.get('favoriteCount', model_stats.get('favoriteCount', 0)), # Correct source needed? Check API docs
-                    "commentCount": version_stats.get('commentCount', model_stats.get('commentCount', 0)), # Correct source needed? Check API docs
-                    "thumbsUpCount": version_stats.get('thumbsUpCount', 0),
-                 },
-                 "DownloadUrlUsed": download_info.get('url'),
-            }
-
-            base, _ = os.path.splitext(output_path)
-            meta_filename = base + METADATA_SUFFIX
-            meta_path = os.path.join(os.path.dirname(output_path), meta_filename)
-
-            print(f"[Manager Meta {download_id}] Saving metadata to: {meta_path}")
-            with open(meta_path, 'w', encoding='utf-8') as f:
-                json.dump(metadata, f, indent=2, ensure_ascii=False)
-            print(f"[Manager Meta {download_id}] Metadata saved successfully.")
-
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
         except Exception as e:
-            import traceback
-            print(f"[Manager Meta {download_id}] Error saving metadata file {meta_path}: {e}")
-            # traceback.print_exc() # Uncomment for full trace
+            logger.warning("Could not read download history (%s); starting fresh.", e)
+            return []
 
-    # --- _download_and_save_preview remains the same ---
-    def _download_and_save_preview(self, download_info: Dict[str, Any]):
-        """Downloads and saves the .preview.jpeg file."""
-        # ... (no changes needed here) ...
-        output_path = download_info.get('output_path')
-        thumbnail_url = download_info.get('thumbnail')
-        api_key = download_info.get('api_key')
-        download_id = download_info.get('id', 'unknown')
+        needs_rewrite = False
+        in_flight: List[Dict[str, Any]] = []
+        if isinstance(data, list):  # format 1: plain list, may contain API keys
+            raw_history = data
+            needs_rewrite = True
+        elif isinstance(data, dict):
+            raw_history = data.get("history") if isinstance(data.get("history"), list) else []
+            in_flight = data.get("in_flight") if isinstance(data.get("in_flight"), list) else []
+        else:
+            logger.warning("Download history file has an unexpected format; starting fresh.")
+            return []
 
-        if not output_path:
-             print(f"[Manager Preview {download_id}] Skipping preview download: Missing output path.")
-             return
-        if not thumbnail_url:
-             print(f"[Manager Preview {download_id}] Skipping preview download: No thumbnail URL provided.")
-            # Optionally try to find one in version_info images again? Might be redundant.
-             version_info = download_info.get('civitai_version_info', {})
-             if version_info and isinstance(version_info.get('images'), list) and version_info['images']:
-                  sorted_images = sorted([img for img in version_info['images'] if img and img.get("url")], key=lambda x: x.get('index', 0))
-                  img_data = next((img for img in sorted_images if img.get("type") == "image" and "/width=" in img.get("url","")), None) # Prefer image type with width param
-                  if not img_data: img_data = next((img for img in sorted_images if img.get("type") == "image"), None) # Fallback to any image type
-                  if not img_data: img_data = next((img for img in sorted_images), None) # Fallback to any image at all
-                  if img_data and img_data.get('url'):
-                       thumbnail_url = img_data['url']
-                       # Attempt to get a reasonable size (e.g. ~450px width)
-                       if "/width=" in thumbnail_url:
-                            thumbnail_url = thumbnail_url.split("/width=")[0] + "/width=450"
-                       elif "/blob/" not in thumbnail_url: # Avoid adding params to blob URLs
-                           separator = "&" if "?" in thumbnail_url else "?"
-                           thumbnail_url += f"{separator}width=450"
-                       print(f"[Manager Preview {download_id}] Found alternative thumbnail URL: {thumbnail_url}")
-                  else:
-                      print(f"[Manager Preview {download_id}] Still no thumbnail URL found in version info.")
-                      return # Exit if still no URL
-             else:
-                 return # Exit if no URL and no version info to search
+        history = []
+        for item in raw_history:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            model_info = item.get("civitai_model_info")
+            if "api_key" in item or (isinstance(model_info, dict) and "description" in model_info):
+                needs_rewrite = True
+            history.append(_make_history_record(item))
 
-        base, _ = os.path.splitext(output_path)
-        preview_filename = base + PREVIEW_SUFFIX
-        preview_path = os.path.join(os.path.dirname(output_path), preview_filename)
+        stale_paths: List[str] = []
+        for entry in in_flight:
+            if not isinstance(entry, dict):
+                continue
+            rec = entry.get("record")
+            if isinstance(rec, dict) and rec.get("id"):
+                rec = dict(rec)
+                rec["status"] = "failed"
+                rec["error"] = "Interrupted: ComfyUI stopped during the download. You can retry it."
+                rec["end_time"] = rec.get("end_time") or _now_iso()
+                history.insert(0, _make_history_record(rec))
+            for p in entry.get("temp_paths") or []:
+                if isinstance(p, str):
+                    stale_paths.append(p)
+            needs_rewrite = True
 
-        print(f"[Manager Preview {download_id}] Downloading thumbnail from {thumbnail_url} to {preview_path}")
-        response = None
-        try:
-            headers = {}
-            if api_key: headers["Authorization"] = f"Bearer {api_key}"
-            response = requests.get(thumbnail_url, stream=True, headers=headers, timeout=METADATA_DOWNLOAD_TIMEOUT, allow_redirects=True)
-            response.raise_for_status()
-            content_type = response.headers.get('Content-Type', '').lower()
-            if not content_type.startswith('image/'):
-                 print(f"[Manager Preview {download_id}] Warning: Thumbnail URL returned non-image content type '{content_type}'. Skipping save.")
-                 return
-            with open(preview_path, 'wb') as f:
-                 for chunk in response.iter_content(chunk_size=8192): f.write(chunk)
-            print(f"[Manager Preview {download_id}] Thumbnail downloaded successfully.")
-        except requests.exceptions.RequestException as e:
-             error_msg = f"Error downloading thumbnail {thumbnail_url}: {e}"
-             if hasattr(e, 'response') and e.response is not None: error_msg += f" (Status: {e.response.status_code})"
-             print(f"[Manager Preview {download_id}] {error_msg}")
-        except Exception as e: print(f"[Manager Preview {download_id}] Error saving thumbnail {preview_path}: {e}")
-        finally:
-            if response: response.close()
+        self.history = history[:DOWNLOAD_HISTORY_LIMIT]
+        if needs_rewrite:
+            self._history_version += 1  # rewrite without keys / in-flight entries
+        logger.info("Loaded %d download history items.", len(self.history))
+        return stale_paths
 
-    # --- _download_file_wrapper remains the same ---
+    @staticmethod
+    def _cleanup_stale_temp_paths(paths: List[str]):
+        """Deletes temp artifacts we recorded for downloads cut off by a restart.
+        Only exact '<file>.part' files and '<file>.parts' dirs holding nothing but part_N files."""
+        for p in paths:
+            try:
+                if p.endswith(".part") and os.path.isfile(p):
+                    os.remove(p)
+                    logger.info("Removed stale partial download %s", p)
+                elif p.endswith(".parts") and os.path.isdir(p):
+                    entries = os.listdir(p)
+                    if all(re.fullmatch(r"part_\d+", e) and os.path.isfile(os.path.join(p, e)) for e in entries):
+                        shutil.rmtree(p)
+                        logger.info("Removed stale partial download dir %s", p)
+            except OSError as e:
+                logger.warning("Could not remove stale partial download %s: %s", p, e)
+
+    def _mark_dirty_locked(self):
+        self._history_version += 1
+
+    def _add_to_history_locked(self, info: Dict[str, Any]):
+        record = _make_history_record(info)
+        self.history.insert(0, record)
+        if len(self.history) > DOWNLOAD_HISTORY_LIMIT:
+            dropped = self.history[DOWNLOAD_HISTORY_LIMIT:]
+            self.history = self.history[:DOWNLOAD_HISTORY_LIMIT]
+            for old in dropped:
+                self._api_keys.pop(old.get("id"), None)
+        self._mark_dirty_locked()
+
+    def _flush_history(self) -> bool:
+        """Writes history to disk. Snapshot under the lock, write outside it (atomic replace)."""
+        with self.lock:
+            version = self._history_version
+            snapshot = {
+                "format": HISTORY_FILE_FORMAT,
+                "history": list(self.history[:DOWNLOAD_HISTORY_LIMIT]),
+                "in_flight": [dict(v) for v in self._in_flight.values()],
+            }
+        with self._history_write_lock:
+            if version <= self._history_written_version:
+                return True  # a newer or equal snapshot is already on disk
+            tmp = f"{self.history_file}.{os.getpid()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(self.history_file) or ".", exist_ok=True)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(snapshot, f, indent=2, ensure_ascii=False, default=str)
+                os.replace(tmp, self.history_file)
+                self._history_written_version = version
+                return True
+            except Exception as e:
+                logger.error("Failed to save download history: %s", e)
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                return False
+
+    def clear_history(self) -> Dict[str, Any]:
+        """Clears finished downloads (memory and file). Queued/active downloads are kept."""
+        with self.lock:
+            count = len(self.history)
+            for rec in self.history:
+                dl_id = rec.get("id")
+                if dl_id not in self.active_downloads and not any(q.get("id") == dl_id for q in self.queue):
+                    self._api_keys.pop(dl_id, None)
+            self.history = []
+            self._mark_dirty_locked()
+        if not self._flush_history():
+            return {"success": False, "error": "History cleared in memory, but the history file could not be written."}
+        if count:
+            return {"success": True, "message": f"Cleared {count} history items."}
+        return {"success": True, "message": "History was already empty."}
+
+    # ------------------------------------------------------------------ worker loop
+    def _process_queue(self):
+        logger.debug("Download queue thread started.")
+        while self.running:
+            self._wake.clear()
+            to_start = []
+            with self.lock:
+                while len(self.active_downloads) < self.max_concurrent and self.queue:
+                    info = self.queue.pop(0)
+                    info["status"] = "starting"
+                    info["start_time"] = _now_iso()
+                    info["downloader_instance"] = None
+                    self.active_downloads[info["id"]] = info
+                    out = info["output_path"]
+                    self._in_flight[info["id"]] = {
+                        "record": _make_history_record(info),
+                        "temp_paths": [out + ".part", out + ".parts"],
+                    }
+                    self._mark_dirty_locked()
+                    to_start.append(info)
+            if to_start:
+                self._flush_history()
+                for info in to_start:
+                    threading.Thread(target=self._download_file_wrapper, args=(info,), daemon=True,
+                                     name=f"civicomfy-{info['id']}").start()
+            self._wake.wait(1.0)
+        logger.debug("Download queue thread stopped.")
+
     def _download_file_wrapper(self, download_info: Dict[str, Any]):
-        """Wraps the download execution, handles status updates, exceptions, and metadata saving."""
-        # ... (no changes needed here) ...
-        download_id = download_info["id"]
-        filename = download_info.get('filename', download_id)
         from .chunk_downloader import ChunkDownloader
-        downloader = None
-        success = False
-        final_status = "failed"
-        error_msg = None
 
+        download_id = download_info["id"]
+        downloader: Optional['ChunkDownloader'] = None
+        final_status = "failed"
+        error_msg: Optional[str] = None
         try:
-            print(f"[Downloader Wrapper {download_id}] Preparing download for '{filename}'.")
+            with self.lock:
+                api_key = self._api_keys.get(download_id)
             downloader = ChunkDownloader(
                 url=download_info["url"],
                 output_path=download_info["output_path"],
                 num_connections=download_info.get("num_connections", DEFAULT_CONNECTIONS),
                 manager=self,
                 download_id=download_id,
-                api_key=download_info.get("api_key"),
-                known_size=download_info.get("known_size")
+                api_key=api_key,
+                known_size=download_info.get("known_size"),
+                expected_sha256=download_info.get("expected_sha256"),
             )
-
             with self.lock:
-                  if download_id not in self.active_downloads or self.active_downloads[download_id]["status"] == "cancelled":
-                       print(f"[Downloader Wrapper {download_id}] Download was cancelled before instance could be fully linked/started.")
-                       self._update_download_status(download_id, status="cancelled", error="Cancelled before start")
-                       return
-
-                  self.active_downloads[download_id]["downloader_instance"] = downloader
-
-            self._update_download_status(download_id, status="downloading")
-            print(f"[Downloader Wrapper {download_id}] Starting download process for '{filename}'.")
-            success = downloader.download() # Blocking call
-
-            error_msg = downloader.error
-
-            if success:
-                final_status = "completed"
-                print(f"[Downloader Wrapper {download_id}] Download completed successfully for '{filename}'.")
-                try:
-                    self._save_civitai_metadata(download_info)
-                    self._download_and_save_preview(download_info)
-                except Exception as meta_err:
-                     print(f"[Downloader Wrapper {download_id}] Error during post-download metadata/preview saving: {meta_err}")
-
-            elif downloader.is_cancelled:
+                cancelled_early = bool(download_info.get("cancel_requested"))
+                if not cancelled_early:
+                    download_info["downloader_instance"] = downloader
+                    download_info["status"] = "downloading"
+            if cancelled_early:
                 final_status = "cancelled"
-                error_msg = downloader.error or "Download cancelled"
-                print(f"[Downloader Wrapper {download_id}] Download cancelled for '{filename}'. Reason: {error_msg}")
+                error_msg = download_info.get("cancel_reason") or "Cancelled by user"
             else:
-                final_status = "failed"
-                error_msg = downloader.error or "Download failed with unknown error"
-                print(f"[Downloader Wrapper {download_id}] Download failed for '{filename}'. Error: {error_msg}")
-
+                ok = downloader.download()
+                if ok:
+                    final_status = "completed"
+                elif downloader.error:
+                    final_status, error_msg = "failed", downloader.error
+                elif downloader.is_cancelled:
+                    final_status, error_msg = "cancelled", downloader.cancel_reason or "Cancelled by user"
+                else:
+                    final_status, error_msg = "failed", "Download failed (unknown error)."
         except Exception as e:
-            import traceback
-            print(f"--- Critical Error in Download Wrapper {download_id} ('{filename}') ---")
-            traceback.print_exc()
-            print("--- End Error ---")
-            final_status = "failed"
-            error_msg = f"Unexpected wrapper error: {str(e)}"
-            if downloader and not downloader.is_cancelled:
-                try: downloader.cancel()
-                except: pass
-
+            logger.exception("Download %s crashed", download_id)
+            final_status, error_msg = "failed", f"Unexpected error: {type(e).__name__}: {e}"
         finally:
-            final_progress_percent = 0
-            conn_type = download_info.get("connection_type", "N/A")
+            self._finish_download(download_id, final_status, error_msg, downloader)
 
-            if downloader:
-                 conn_type = downloader.connection_type
-                 if downloader.total_size and downloader.total_size > 0:
-                      final_progress_percent = (downloader.downloaded / downloader.total_size * 100)
-                 if final_status == "completed": final_progress_percent = 100.0
-                 final_progress_percent = min(100.0, max(0.0, final_progress_percent))
-
-            print(f"[Downloader Wrapper {download_id}] Finalizing status: {final_status}, Error: {error_msg}")
-            self._update_download_status(
-                download_id, status=final_status, progress=final_progress_percent,
-                speed=0, error=error_msg, connection_type=conn_type
-            )
-            if final_status == "completed":
-                 print(f"[Manager] Download {download_id} completed ('{filename}'). Manual ComfyUI refresh may be needed for model list.")
-
-    # --- NEW: Retry Download Method ---
-    def retry_download(self, original_download_id: str) -> Dict[str, Any]:
-        """Finds a failed/cancelled download in history and re-queues it."""
-        with self.lock:
-            # Find the original download info in history
-            original_info = next((item for item in self.history if item.get("id") == original_download_id), None)
-
-            if not original_info:
-                return {"success": False, "error": f"Original download ID '{original_download_id}' not found in history."}
-
-            original_status = original_info.get("status")
-            if original_status not in ["failed", "cancelled"]:
-                return {"success": False, "error": f"Cannot retry download with status '{original_status}'. Only 'failed' or 'cancelled' are retryable."}
-
-            # --- Prepare the new download info dictionary ---
-            # Make a deep copy to avoid modifying the history item directly
+        if final_status == "completed":
             try:
-                retry_info = json.loads(json.dumps(original_info))
-                print(retry_info)
+                self._save_civitai_metadata(download_info)
             except Exception as e:
-                 return {"success": False, "error": f"Failed to copy original download data: {e}"}
+                logger.warning("Could not save metadata for %s: %s", download_id, e)
+            try:
+                self._download_and_save_preview(download_info)
+            except Exception as e:
+                logger.warning("Could not save preview for %s: %s", download_id, e)
 
-            # Remove fields specific to the *previous* attempt
-            retry_info.pop("id", None) # Will get a new ID
-            retry_info.pop("status", None)
-            retry_info.pop("progress", None)
-            retry_info.pop("speed", None)
-            retry_info.pop("error", None)
-            retry_info.pop("start_time", None)
-            retry_info.pop("end_time", None)
-            retry_info.pop("added_time", None)
-            retry_info.pop("connection_type", None)
-            retry_info.pop("downloader_instance", None) 
-            # --- Crucially: Set force_redownload to True for retry ---
-            # This ensures it overwrites the potentially corrupted/partial file from the previous attempt.
-            retry_info["force_redownload"] = True
-
-            # --- Validate required fields for queuing (redundant check, but safe) ---
-            required_for_retry = [
-                'url', 'output_path', 'num_connections', 'api_key', 'known_size',
-                'civitai_model_info', 'civitai_version_info', 'civitai_primary_file',
-                'thumbnail', 'filename', 'model_url_or_id', 'model_version_id', 'model_type',
-                'custom_filename', 'force_redownload'
-            ]
-            missing_keys = [key for key in required_for_retry if key not in retry_info or retry_info[key] is None and key != 'api_key' and key != 'custom_filename'] # Allow api_key/custom_filename to be None
-            #if missing_keys:
-            #    return {"success": False, "error": f"Cannot retry: Original download data is missing required fields: {', '.join(missing_keys)}"}
-
-        # --- Add the prepared info to the queue (outside the lock for add_to_queue's own lock) ---
-        # Note: add_to_queue acquires its own lock internally
-        try:
-            new_download_id = self.add_to_queue(retry_info)
-            if new_download_id: # Check if add_to_queue returned a valid ID (indicating success)
-                with self.lock:
-                    original_len = len(self.history)
-                    # Filter out the item matching the original ID
-                    self.history = [item for item in self.history if item.get("id") != original_download_id]
-                    items_removed = original_len - len(self.history)
-
-                    if items_removed == 1:
-                        print(f"[Manager] Successfully removed original download '{original_download_id}' from history.")
-                        return {
-                            "success": True,
-                            "message": f"Retry initiated. New download queued. Original removed from history.",
-                            "new_download_id": new_download_id
-                        }
-
-            else:
-                # Should have been caught by the except block, but as a failsafe
-                print(f"[Manager] Retry queueing failed for '{original_download_id}' for an unknown reason (no ID returned).")
-                return {"success": False, "error": "Failed to queue retry (unknown internal error)."}
-        
-        except Exception as e:
-             print(f"[Manager] Error requeuing download for retry (Original ID: {original_download_id}): {e}")
-             return {"success": False, "error": f"Failed to queue retry: {e}"}
-
-    # --- NEW: Open Containing Folder Method ---
-    def open_containing_folder(self, download_id: str) -> Dict[str, Any]:
-        """Opens the directory containing the specified completed download file."""
-        file_path = None
+    def _finish_download(self, download_id: str, status: str, error: Optional[str],
+                         downloader: Optional['ChunkDownloader']):
         with self.lock:
-            # Check history first (most likely location for completed items)
-            item_info = next((item for item in self.history if item.get("id") == download_id), None)
-            # Fallback to active (less likely, but possible if called very quickly after completion)
-            if not item_info and download_id in self.active_downloads:
-                 item_info = self.active_downloads.get(download_id)
+            info = self.active_downloads.pop(download_id, None)
+            self._in_flight.pop(download_id, None)
+            if info is None:
+                self._mark_dirty_locked()
+            else:
+                info.pop("downloader_instance", None)
+                info["status"] = status
+                info["error"] = None if status == "completed" else (str(error)[:500] if error else None)
+                info["end_time"] = _now_iso()
+                info["speed"] = 0
+                if downloader is not None:
+                    if downloader.connection_type and downloader.connection_type != "N/A":
+                        info["connection_type"] = downloader.connection_type
+                    if downloader.total_size:
+                        info["known_size"] = downloader.total_size
+                        info["file_size"] = downloader.total_size
+                    if downloader.sha256 and status == "completed":
+                        info["sha256"] = downloader.sha256
+                    size = downloader.total_size or downloader.size_hint or 0
+                    progress = (downloader.downloaded * 100.0 / size) if size else 0.0
+                else:
+                    progress = 0.0
+                info["progress"] = 100.0 if status == "completed" else max(0.0, min(99.9, progress))
+                self._add_to_history_locked(info)
+        self._flush_history()
+        self._wake.set()
+        if status == "completed":
+            logger.info("Download %s completed: %s", download_id, os.path.basename(str((info or {}).get("output_path", ""))))
+        else:
+            logger.info("Download %s %s: %s", download_id, status, error)
 
-            if not item_info:
-                 return {"success": False, "error": "Download ID not found."}
+    # ------------------------------------------------------------------ retry
+    def retry_download(self, download_id: str, api_key: Optional[str] = None,
+                       civitai_host: Optional[str] = None) -> Dict[str, Any]:
+        """Re-queues a failed/cancelled download from history. Always returns a dict:
 
-            if item_info.get("status") != "completed":
-                 return {"success": False, "error": f"Cannot open path for download with status '{item_info.get('status')}'. Must be 'completed'."}
+        {"success": True, "message": str, "new_download_id": str, "download_id": str}
+        {"success": False, "error": str, "status_code": 404|409|400}
 
-            file_path = item_info.get("output_path") # Get the full path to the file
+        The download URL is re-resolved by the new attempt (presigned links expire).
+        ``api_key`` falls back to the key the original download used, if still in memory.
+        ``civitai_host`` ("civitai.red"/"civitai.com") rewrites the host of a Civitai download URL.
+        """
+        with self.lock:
+            original = next((h for h in self.history if h.get("id") == download_id), None)
+            if original is None:
+                return {"success": False, "error": f"Download ID '{download_id}' not found in history.", "status_code": 404}
+            status = original.get("status")
+            if status not in ("failed", "cancelled"):
+                return {"success": False, "status_code": 409,
+                        "error": f"Cannot retry a download with status '{status}'. Only failed or cancelled downloads can be retried."}
+            if not original.get("url") or not original.get("output_path"):
+                return {"success": False, "status_code": 400, "error": "This history entry has no download URL or path to retry."}
 
-        # --- Perform file operations outside the lock ---
+            new_info = {k: original.get(k) for k in _RETRY_KEYS if k in original}
+            new_info["force_redownload"] = True
+            if civitai_host in _RETRY_HOSTS:
+                new_info["url"] = self._rewrite_civitai_host(new_info["url"], civitai_host)
+                new_info["civitai_host"] = civitai_host
+
+            conflict = self._find_conflict_locked(new_info["output_path"])
+            if conflict:
+                return self._duplicate_result(conflict, new_info["output_path"])
+
+            key = api_key if isinstance(api_key, str) and api_key.strip() else self._api_keys.get(download_id)
+            self.history = [h for h in self.history if h.get("id") != download_id]
+            self._api_keys.pop(download_id, None)
+            new_id = self._enqueue_locked(new_info, key)
+            self._mark_dirty_locked()
+        self._flush_history()
+        self._wake.set()
+        logger.info("Retry of %s queued as %s.", download_id, new_id)
+        return {"success": True, "message": "Retry queued.", "new_download_id": new_id, "download_id": new_id}
+
+    @staticmethod
+    def _rewrite_civitai_host(url: str, host: str) -> str:
+        try:
+            parts = urlsplit(url)
+            current = (parts.hostname or "").lower()
+            if any(current == h or current.endswith("." + h) for h in ("civitai.com", "civitai.red", "civitai.green")):
+                return urlunsplit((parts.scheme or "https", host, parts.path, parts.query, parts.fragment))
+        except Exception:
+            pass
+        return url
+
+    # ------------------------------------------------------------------ metadata / preview
+    def _save_civitai_metadata(self, download_info: Dict[str, Any]):
+        """Writes <model>.cminfo.json next to the model."""
+        output_path = download_info.get("output_path")
+        if not output_path:
+            return
+        meta_path = os.path.splitext(output_path)[0] + METADATA_SUFFIX
+        model_info = download_info.get("civitai_model_info") or {}
+        version_info = download_info.get("civitai_version_info") or {}
+        primary_file = download_info.get("civitai_primary_file") or {}
+        file_meta = primary_file.get("metadata") or {}
+        creator_info = model_info.get("creator") or {}
+        model_stats = model_info.get("stats") or {}
+        version_stats = version_info.get("stats") or {}
+        version_model = version_info.get("model") or {}
+
+        metadata = {
+            "ModelId": model_info.get("id", version_info.get("modelId")),
+            "ModelName": model_info.get("name", version_model.get("name")),
+            "ModelDescription": model_info.get("description"),
+            "CreatorUsername": creator_info.get("username"),
+            "Nsfw": model_info.get("nsfw", version_model.get("nsfw")),
+            "Poi": model_info.get("poi", version_model.get("poi")),
+            "AllowNoCredit": model_info.get("allowNoCredit", True),
+            "AllowCommercialUse": str(model_info.get("allowCommercialUse", "Unknown")),
+            "AllowDerivatives": model_info.get("allowDerivatives", True),
+            "AllowDifferentLicense": model_info.get("allowDifferentLicense", True),
+            "Tags": model_info.get("tags", []),
+            "ModelType": model_info.get("type", version_model.get("type")),
+            "VersionId": version_info.get("id"),
+            "VersionName": version_info.get("name"),
+            "VersionDescription": version_info.get("description"),
+            "BaseModel": version_info.get("baseModel"),
+            "BaseModelType": version_info.get("baseModelType"),
+            "EarlyAccessDeadline": version_info.get("earlyAccessDeadline"),
+            "VersionPublishedAt": version_info.get("publishedAt"),
+            "VersionUpdatedAt": version_info.get("updatedAt"),
+            "VersionStatus": version_info.get("status"),
+            "IsPrimaryFile": primary_file.get("primary", False),
+            "PrimaryFileId": primary_file.get("id"),
+            "PrimaryFileName": primary_file.get("name"),
+            "FileMetadata": {
+                "fp": file_meta.get("fp"),
+                "size": file_meta.get("size"),
+                "format": file_meta.get("format", "Unknown"),
+            },
+            "ImportedAt": _now_iso(),
+            "Hashes": primary_file.get("hashes", {}),
+            "SHA256Verified": bool(download_info.get("expected_sha256")),
+            "TrainedWords": version_info.get("trainedWords", []),
+            "Stats": {
+                "downloadCount": version_stats.get("downloadCount", model_stats.get("downloadCount", 0)),
+                "rating": version_stats.get("rating", model_stats.get("rating", 0)),
+                "ratingCount": version_stats.get("ratingCount", model_stats.get("ratingCount", 0)),
+                "favoriteCount": version_stats.get("favoriteCount", model_stats.get("favoriteCount", 0)),
+                "commentCount": version_stats.get("commentCount", model_stats.get("commentCount", 0)),
+                "thumbsUpCount": version_stats.get("thumbsUpCount", 0),
+            },
+            "DownloadUrlUsed": _strip_token(download_info.get("url")),
+        }
+        tmp = meta_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=2, ensure_ascii=False, default=str)
+            os.replace(tmp, meta_path)
+            logger.debug("Saved metadata %s", meta_path)
+        except Exception as e:
+            logger.warning("Error saving metadata file %s: %s", meta_path, e)
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _preview_url(download_info: Dict[str, Any]) -> Optional[str]:
+        url = download_info.get("thumbnail")
+        is_video = False
+        if not url:
+            images = (download_info.get("civitai_version_info") or {}).get("images") or []
+            images = sorted([i for i in images if isinstance(i, dict) and i.get("url")], key=lambda x: x.get("index", 0))
+            img = next((i for i in images if i.get("type") == "image"), None) or (images[0] if images else None)
+            url = img.get("url") if img else None
+            is_video = bool(img and img.get("type") == "video")
+        if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+            return None
+        # Ask the Civitai CDN for a resized JPEG instead of the (often multi-MB) original;
+        # keep it a still frame when the thumbnail is already a video poster.
+        poster = is_video or "anim=false" in url
+        return resize_cdn_url(url, width=PREVIEW_WIDTH, poster=poster)
+
+    def _download_and_save_preview(self, download_info: Dict[str, Any]):
+        """Saves <model>.preview.jpeg (converted when the CDN sends another format). No auth header."""
+        output_path = download_info.get("output_path")
+        url = self._preview_url(download_info)
+        if not output_path or not url:
+            return
+        base = os.path.splitext(output_path)[0]
+        response = None
+        try:
+            response = requests.get(url, stream=True, timeout=METADATA_DOWNLOAD_TIMEOUT,
+                                    headers={"Accept": "image/jpeg,image/png,image/webp,image/*;q=0.8"})
+            response.raise_for_status()
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not content_type.startswith("image/"):
+                logger.debug("Preview URL returned %s; skipping.", content_type or "no content type")
+                return
+            data = bytearray()
+            for chunk in response.iter_content(64 * 1024):
+                data.extend(chunk)
+                if len(data) > MAX_PREVIEW_BYTES:
+                    logger.debug("Preview too large; skipping.")
+                    return
+        except requests.RequestException as e:
+            logger.debug("Could not download preview: %s", type(e).__name__)
+            return
+        finally:
+            if response is not None:
+                response.close()
+
+        if content_type in ("image/jpeg", "image/jpg", "image/pjpeg"):
+            payload, path = bytes(data), base + PREVIEW_SUFFIX
+        else:
+            payload, path = None, None
+            try:  # convert to JPEG so the file matches its .jpeg name
+                from io import BytesIO
+                from PIL import Image  # available in ComfyUI
+                with Image.open(BytesIO(bytes(data))) as img:
+                    img.seek(0)
+                    out = BytesIO()
+                    img.convert("RGB").save(out, format="JPEG", quality=90)
+                payload, path = out.getvalue(), base + PREVIEW_SUFFIX
+            except Exception:
+                ext = {"image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(content_type)
+                if not ext:
+                    return
+                payload, path = bytes(data), base + ".preview" + ext
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(payload)
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.warning("Could not save preview %s: %s", path, e)
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------------ open folder
+    @staticmethod
+    def _allowed_open_roots() -> List[str]:
+        """Model roots a completed download's folder must be inside to be opened.
+        Uses helpers.get_all_allowed_roots() (folder_paths roots + global root + custom roots,
+        forbidden dirs filtered); falls back to a local scan if that isn't available."""
+        try:
+            from ..utils.helpers import get_all_allowed_roots  # type: ignore
+            helper_roots = [os.path.realpath(r) for r in get_all_allowed_roots() if isinstance(r, str) and r]
+            if helper_roots:
+                return helper_roots
+        except Exception as e:
+            logger.debug("get_all_allowed_roots unavailable (%s); using fallback roots.", e)
+        roots: List[str] = []
+        if folder_paths is not None:
+            models_dir = getattr(folder_paths, "models_dir", None)
+            if models_dir:
+                roots.append(models_dir)
+            for value in (getattr(folder_paths, "folder_names_and_paths", None) or {}).values():
+                try:
+                    paths = value[0]
+                except (TypeError, IndexError, KeyError):
+                    continue
+                for p in paths or []:
+                    if isinstance(p, str):
+                        roots.append(p)
+            for t in ("output", "input"):
+                try:
+                    d = folder_paths.get_directory_by_type(t)
+                    if d:
+                        roots.append(d)
+                except Exception:
+                    pass
+        # Global root / custom roots configured in Civicomfy.
+        global_root = None
+        try:
+            from ..server.routes.GetModelDirs import get_global_default_root  # type: ignore
+            global_root = get_global_default_root()
+        except Exception:
+            try:
+                with open(os.path.join(PLUGIN_ROOT, "root_settings.json"), "r", encoding="utf-8") as f:
+                    global_root = (json.load(f) or {}).get("global_default_root")
+            except Exception:
+                global_root = None
+        if isinstance(global_root, str) and global_root.strip():
+            roots.append(global_root.strip())
+        try:
+            with open(os.path.join(PLUGIN_ROOT, "custom_roots.json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for lst in data.values():
+                    if isinstance(lst, list):
+                        roots.extend(p for p in lst if isinstance(p, str))
+        except Exception:
+            pass
+        # Never treat filesystem roots or the home dir itself as an allowed root.
+        home = os.path.realpath(os.path.expanduser("~"))
+        out = []
+        for r in roots:
+            real = os.path.realpath(os.path.abspath(r))
+            if real == home or os.path.dirname(real) == real:
+                continue
+            out.append(real)
+        return out
+
+    def open_containing_folder(self, download_id: str) -> Dict[str, Any]:
+        """Opens the folder of a completed download in the OS file manager."""
+        with self.lock:
+            item = next((h for h in self.history if h.get("id") == download_id), None)
+            if item is None:
+                return {"success": False, "error": "Download ID not found."}
+            if item.get("status") != "completed":
+                return {"success": False, "error": f"Cannot open path for download with status '{item.get('status')}'. Must be 'completed'."}
+            file_path = item.get("output_path")
         if not file_path:
             return {"success": False, "error": "Output path not found for this download."}
 
-        # --- Security Check: Ensure the path is within expected ComfyUI directories ---
-        # (This is a basic check, might need refinement based on your setup)
-        is_safe_path = False
-        try:
-            # Get the absolute path
-            abs_file_path = os.path.abspath(file_path)
-            folder_path = os.path.dirname(abs_file_path)
-
-            # Option 1: Check against ComfyUI's known directories (preferred)
-            if COMFY_PATHS_AVAILABLE:
-                 # Check if the folder is within any known model type directory
-                 known_types = [
-                     "checkpoints", "loras", "vae", "embeddings", "hypernetworks",
-                     "controlnet", "upscale_models", "clip_vision", "gligen", "configs",
-                     "unet", "diffusers", "motion_models", "poses", "wildcards"
-                 ]
-                 known_dirs = [os.path.abspath(get_directory_by_type(t)) for t in known_types if get_directory_by_type(t)]
-                 # Also allow output and input directories
-                 if get_directory_by_type("output"): known_dirs.append(os.path.abspath(get_directory_by_type("output")))
-                 if get_directory_by_type("input"): known_dirs.append(os.path.abspath(get_directory_by_type("input")))
-                 # Add the plugin's own 'other_models' directory as safe
-                 known_dirs.append(os.path.abspath(os.path.join(PLUGIN_ROOT, "other_models")))
-                 # Add plugin-managed custom roots as safe
-                 try:
-                     import json as _json
-                     _roots_file = os.path.join(PLUGIN_ROOT, "custom_roots.json")
-                     if os.path.exists(_roots_file):
-                         with open(_roots_file, 'r', encoding='utf-8') as _f:
-                             _data = _json.load(_f)
-                             if isinstance(_data, dict):
-                                 for _lst in _data.values():
-                                     if isinstance(_lst, list):
-                                         for _p in _lst:
-                                             if isinstance(_p, str):
-                                                 known_dirs.append(os.path.abspath(_p))
-                 except Exception as _e:
-                     print(f"[Manager OpenPath] Warning: Failed to load custom roots: {_e}")
-                 # Include all first-level subdirectories under models_dir as safe
-                 try:
-                     models_dir = getattr(__import__('folder_paths'), 'folder_paths').models_dir
-                 except Exception:
-                     models_dir = None
-                 try:
-                     if models_dir and os.path.isdir(models_dir):
-                         for _name in os.listdir(models_dir):
-                             _p = os.path.join(models_dir, _name)
-                             if os.path.isdir(_p):
-                                 known_dirs.append(os.path.abspath(_p))
-                 except Exception as _e2:
-                     print(f"[Manager OpenPath] Warning: Failed enumerating models_dir subfolders: {_e2}")
-
-                 for known_dir in known_dirs:
-                      if os.path.commonpath([known_dir, folder_path]) == known_dir:
-                           is_safe_path = True
-                           break
-            else:
-                 # Option 2: Fallback - Check if path is within the ComfyUI base directory
-                 comfy_base = os.path.abspath(base_path)
-                 if os.path.commonpath([comfy_base, folder_path]) == comfy_base:
-                      is_safe_path = True
-                      #print(f"[Manager OpenPath Warning] ComfyUI paths unavailable. Using base path check for {folder_path}")
-
-            if not is_safe_path:
-                  print(f"[Manager OpenPath Denied] Path '{folder_path}' is outside known safe ComfyUI directories.")
-                  return {"success": False, "error": "Cannot open path: Directory is outside allowed locations."}
-
-            # --- Open the directory ---
-            if not os.path.exists(folder_path):
-                 return {"success": False, "error": f"Directory does not exist: {folder_path}"}
-            if not os.path.isdir(folder_path):
-                 return {"success": False, "error": f"Path is not a directory: {folder_path}"}
-
+        folder = os.path.realpath(os.path.dirname(os.path.abspath(file_path)))
+        allowed = False
+        for root in self._allowed_open_roots():
             try:
-                 system = platform.system()
-                 print(f"[Manager OpenPath] Attempting to open folder '{folder_path}' on {system}...")
-                 if system == "Windows":
-                      # Use startfile for better handling of spaces etc.
-                      os.startfile(folder_path)
-                 elif system == "Darwin": # macOS
-                      subprocess.check_call(["open", folder_path])
-                 elif system == "Linux":
-                      # Use xdg-open, handle potential errors if command not found
-                      try:
-                            subprocess.check_call(["xdg-open", folder_path])
-                      except FileNotFoundError:
-                            # Fallback for headless systems or if xdg-open isn't installed
-                           print(f"[Manager OpenPath] 'xdg-open' not found. Cannot automatically open folder on this Linux system.")
-                           return {"success": False, "error": "'xdg-open' command not found. Cannot open folder."}
-                 else:
-                      print(f"[Manager OpenPath] Unsupported operating system: {system}. Cannot open folder.")
-                      return {"success": False, "error": f"Unsupported OS ({system}) for opening folder."}
+                if os.path.commonpath([root, folder]) == root:
+                    allowed = True
+                    break
+            except ValueError:  # different drives on Windows
+                continue
+        if not allowed:
+            logger.warning("Refused to open folder outside model directories: %s", folder)
+            return {"success": False, "error": "Cannot open path: directory is outside the allowed model folders."}
+        if not os.path.isdir(folder):
+            return {"success": False, "error": "Directory does not exist."}
 
-                 print(f"[Manager OpenPath] Successfully requested folder opening for '{folder_path}'.")
-                 return {"success": True, "message": f"Opened directory: {folder_path}"}
+        system = platform.system()
+        try:
+            if system == "Windows":
+                os.startfile(folder)  # type: ignore[attr-defined]
+            elif system == "Darwin":
+                subprocess.run(["open", folder], check=True, timeout=15,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif system == "Linux":
+                try:
+                    subprocess.Popen(["xdg-open", folder], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                except FileNotFoundError:
+                    return {"success": False, "error": "'xdg-open' command not found. Cannot open folder."}
+            else:
+                return {"success": False, "error": f"Unsupported OS ({system}) for opening folder."}
+        except Exception as e:
+            logger.warning("Failed to open folder %s: %s", folder, e)
+            return {"success": False, "error": f"Failed to open directory: {e}"}
+        return {"success": True, "message": "Opened the download folder."}
 
+    # ------------------------------------------------------------------ shutdown
+    def shutdown(self, wait: float = 3.0):
+        self.running = False
+        self._wake.set()
+        with self.lock:
+            ids = [q.get("id") for q in self.queue] + list(self.active_downloads.keys())
+        for dl_id in ids:
+            try:
+                self.cancel_download(dl_id, reason="Cancelled: ComfyUI is shutting down")
             except Exception as e:
-                 print(f"[Manager OpenPath] Failed to open directory '{folder_path}': {e}")
-                 return {"success": False, "error": f"Failed to open directory: {e}"}
+                logger.debug("Error cancelling %s during shutdown: %s", dl_id, e)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            with self.lock:
+                if not self.active_downloads:
+                    break
+            time.sleep(0.1)
+        if self._process_thread.is_alive():
+            self._process_thread.join(timeout=max(0.0, deadline - time.monotonic()) + 0.5)
 
-        except Exception as path_err:
-            # Catch errors during path validation itself
-            print(f"[Manager OpenPath] Error during path validation/retrieval for {download_id}: {path_err}")
-            return {"success": False, "error": f"Error processing path: {path_err}"}
 
 # --- Global Instance ---
 manager = DownloadManager(max_concurrent=MAX_CONCURRENT_DOWNLOADS)
 
-# --- Graceful Shutdown ---
-# (shutdown_manager remains the same)
+
 def shutdown_manager():
-    # ... (no changes) ...
-    print("[Manager] Shutdown requested.")
     if manager:
-        manager.running = False
-        acquired_lock = False
-        try: acquired_lock = manager.lock.acquire(timeout=1.0)
-        except RuntimeError: pass # Lock might not be initialised if init failed
-
-        if acquired_lock:
-             try:
-                 active_ids = list(manager.active_downloads.keys())
-                 queue_ids = [item['id'] for item in manager.queue]
-                 print(f"[Manager] Requesting cancellation for {len(active_ids)} active and {len(queue_ids)} queued downloads on shutdown...")
-                 all_ids_to_cancel = active_ids + queue_ids
-                 manager.lock.release() # Release lock BEFORE calling cancel_download
-
-                 for dl_id in all_ids_to_cancel:
-                      try:
-                          # Reuse cancel_download which handles both active and queued safely
-                          manager.cancel_download(dl_id)
-                      except Exception as e:
-                           print(f"Error cancelling {dl_id} during shutdown: {e}")
-             except Exception as e:
-                 print(f"[Manager] Error accessing lists during shutdown (after lock acquired): {e}")
-                 try: manager.lock.release() # Ensure release on error
-                 except RuntimeError: pass
-             # Give threads/tasks a brief moment to react
-             time.sleep(0.5)
-        else:
-            print("[Manager] Warning: Could not acquire lock to cancel downloads during shutdown.")
-
-        # Attempt to join the manager's process thread (best effort)
         try:
-            if manager._process_thread and manager._process_thread.is_alive():
-                 manager._process_thread.join(timeout=2.0)
-                 if manager._process_thread.is_alive():
-                      print("[Manager] Warning: Process thread did not exit cleanly within timeout.")
+            manager.shutdown()
         except Exception as e:
-            print(f"[Manager] Error joining manager thread during shutdown: {e}")
-    print("[Manager] Shutdown complete.")
+            logger.debug("Download manager shutdown error: %s", e)
 
-import atexit
+
+import atexit  # noqa: E402
 atexit.register(shutdown_manager)

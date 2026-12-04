@@ -1,22 +1,55 @@
 # ================================================
 # File: server/utils.py
 # ================================================
-import json
+import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
 from aiohttp import web
 
-# Import necessary components from our modules
-from ..api.civitai import CivitaiAPI
+from ..api.civitai import (
+    CivitaiAPI,
+    DEFAULT_CIVITAI_HOST,
+    normalize_civitai_host,
+)
 from ..utils.helpers import parse_civitai_input, select_primary_file
+
+log = logging.getLogger("civicomfy")
+
 
 async def get_request_json(request):
     """Safely get JSON data from request."""
     try:
         return await request.json()
     except Exception as e:
-        print(f"Error parsing request JSON: {e}")
+        log.info("Invalid JSON in request to %s: %s", request.path, e)
         raise web.HTTPBadRequest(reason=f"Invalid JSON format: {e}")
+
+
+def json_error(status: int, error: str, details: Any = None, **extra: Any) -> web.Response:
+    """Uniform error response: {"error": str, "details": any, "status_code": int, ...extra}."""
+    body: Dict[str, Any] = {"error": error, "details": details, "status_code": status}
+    body.update(extra)
+    headers = None
+    if status == 429 and extra.get("retry_after") is not None:
+        headers = {"Retry-After": str(extra["retry_after"])}
+    return web.json_response(body, status=status, headers=headers)
+
+
+def http_error_response(http_err: web.HTTPException) -> web.Response:
+    """Turn an aiohttp HTTPException raised inside a route into the uniform JSON error shape."""
+    details = None
+    try:
+        # aiohttp 3: `.text` is a str property (not a coroutine); `.body` may be bytes.
+        text = http_err.text if isinstance(getattr(http_err, "text", None), str) else None
+        if text is None and isinstance(http_err.body, (bytes, bytearray)):
+            text = http_err.body.decode("utf-8", errors="ignore")
+        if text and text.strip() != f"{http_err.status}: {http_err.reason}":
+            details = text
+    except Exception:
+        details = None
+    return json_error(http_err.status, http_err.reason or "Error", details)
+
 
 def resolve_civitai_api_key(payload: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """
@@ -39,138 +72,247 @@ def resolve_civitai_api_key(payload: Optional[Dict[str, Any]] = None) -> Optiona
 
     return None
 
-async def get_civitai_model_and_version_details(api: CivitaiAPI, model_url_or_id: str, req_version_id: Optional[int]) -> Dict[str, Any]:
+
+def resolve_civitai_host(payload: Optional[Dict[str, Any]] = None) -> str:
     """
-    Helper to fetch Civitai details.
-    Prioritizes fetching model info based on resolved Model ID.
-    Fetches specific version info if version ID is provided/resolved, otherwise latest.
-    Returns a dict with 'model_info', 'version_info', 'primary_file', and resolved IDs.
-    Raises HTTP exceptions on critical failures.
+    Resolve the Civitai host to use:
+    1) payload `civitai_host` (only "civitai.red" / "civitai.com"; "civitai.green" maps to .com)
+    2) `CIVITAI_HOST` environment variable (same rule)
+    3) DEFAULT_CIVITAI_HOST ("civitai.red")
     """
-    target_model_id = None
-    target_version_id = None
-    potential_version_id_from_input = None
-    model_info = {}
-    version_info_to_use = {} # The version (specific or latest) whose file we'll use
-    primary_file = None
+    if isinstance(payload, dict):
+        host = normalize_civitai_host(payload.get("civitai_host"))
+        if host:
+            return host
+    host = normalize_civitai_host(os.getenv("CIVITAI_HOST", ""))
+    if host:
+        return host
+    return DEFAULT_CIVITAI_HOST
 
-    # --- 1. Parse Input to get potential IDs ---
-    parsed_model_id, parsed_version_id = parse_civitai_input(model_url_or_id)
 
-    # Determine the initial target model ID (input URL/ID takes precedence)
-    target_model_id = parsed_model_id
+# ---------------------------------------------------------------------------
+# Shared model lookup (used by the details and download routes)
+# ---------------------------------------------------------------------------
+class CivitaiLookupError(Exception):
+    """A lookup failure with the HTTP status to return and a human readable message.
 
-    # Determine the specific version requested (explicit param > URL param)
-    if req_version_id and str(req_version_id).isdigit():
+    `message` is short and friendly; `details` is a string that repeats it with whatever Civitai
+    said (the current frontend shows `details` first). `retry_after` is set for 429.
+    """
+
+    def __init__(self, status: int, message: str, details: Any = None, retry_after: Optional[int] = None):
+        super().__init__(message)
+        self.status = int(status)
+        self.message = message
+        self.details = details if details is not None else message
+        self.retry_after = retry_after
+
+    def to_response(self, **extra: Any) -> web.Response:
+        if self.retry_after is not None:
+            extra.setdefault("retry_after", self.retry_after)
+        return json_error(self.status, self.message, self.details, **extra)
+
+
+def _to_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        s = str(value).strip()
+        return int(s) if s.isdigit() and int(s) > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_api_error(result: Any) -> bool:
+    return isinstance(result, dict) and "error" in result and "status_code" in result
+
+
+def _fail(status: int, message: str, api_text: str = "", retry_after: Optional[int] = None):
+    details = f"{message} Civitai said: {api_text}" if api_text else message
+    raise CivitaiLookupError(status, message, details, retry_after=retry_after)
+
+
+def _raise_for_api_error(result: Any, what: str) -> None:
+    """Raise CivitaiLookupError for an error dict from CivitaiAPI (or an empty result)."""
+    if result is None:
+        _fail(502, f"Civitai returned an empty response for {what}.")
+    if not _is_api_error(result):
+        if not isinstance(result, dict):
+            _fail(502, f"Unexpected response from Civitai for {what}.")
+        return
+
+    status = result.get("status_code")
+    api_msg = result.get("details")
+    api_text = api_msg if isinstance(api_msg, str) else (str(api_msg) if api_msg else "")
+    api_text = api_text[:300]
+    lowered = api_text.lower()
+
+    if status is None:
+        _fail(502, "Could not reach Civitai. Check your internet connection and try again.", api_text)
+    if status == 404:
+        _fail(404, f"{what} was not found on Civitai (deleted, private, or wrong ID).", api_text)
+    if status == 400:
+        _fail(400, f"Civitai rejected the request for {what}.", api_text)
+    if status == 401:
+        _fail(401, f"{what} requires a Civitai API key. Add your key in the Civicomfy settings.", api_text)
+    if status == 403:
+        if "scope" in lowered:
+            _fail(403, "Your Civitai API key lacks the required scope (ModelsRead). "
+                       "Create a key with read access in your Civitai account settings.", api_text)
+        _fail(403, f"Civitai denied access to {what}.", api_text)
+    if status == 410:
+        _fail(410, f"{what} has been archived on Civitai; its files are no longer available.", api_text)
+    if status == 429:
+        retry_after = result.get("retry_after")
+        wait = f" Try again in {retry_after} s." if retry_after else " Try again in a moment."
+        _fail(429, "Rate limited by Civitai." + wait, retry_after=retry_after)
+    if status >= 500:
+        _fail(502, f"Civitai had a server error ({status}) while loading {what}. Try again later.", api_text)
+    _fail(status, f"Civitai error {status} while loading {what}.", api_text)
+
+
+def is_model_archived(model_info: Dict[str, Any]) -> bool:
+    return str(model_info.get("mode") or "").lower() in ("archived", "takendown")
+
+
+def resolve_civitai_model(api: CivitaiAPI, model_url_or_id: Any, version_id: Any = None,
+                          file_id: Any = None, file_name_contains: Optional[str] = None) -> Dict[str, Any]:
+    """SYNC (call through asyncio.to_thread). Resolve a Civitai URL/ID to model, version and file.
+
+    Returns {"model_info", "version_info", "primary_file", "target_model_id", "target_version_id"}.
+    - version_id (explicit) wins over a modelVersionId in the URL; without either, the first
+      Published version (model.modelVersions is newest-first) is used.
+    - primary_file honours file_id, then file_name_contains, else helpers.select_primary_file.
+    Raises CivitaiLookupError (status, message, details) on every failure.
+    """
+    model_id: Optional[int] = None
+    parsed_version_id: Optional[int] = None
+    if model_url_or_id is not None and str(model_url_or_id).strip():
         try:
-            potential_version_id_from_input = int(req_version_id)
-        except (ValueError, TypeError):
-             print(f"[API Helper] Warning: Invalid req_version_id: {req_version_id}. Ignoring.")
-    elif parsed_version_id:
-        potential_version_id_from_input = parsed_version_id
+            model_id, parsed_version_id = parse_civitai_input(str(model_url_or_id).strip())
+        except Exception as exc:  # helpers owns parsing; never let it 500 us
+            log.info("Could not parse Civitai input %r: %s", model_url_or_id, exc)
+            model_id, parsed_version_id = None, None
 
-    # --- 2. Ensure we have a Model ID ---
-    # If we only got a version ID from the input (e.g., civitai.com/model-versions/456),
-    # we need to fetch that version *first* just to find the model ID.
-    if not target_model_id and potential_version_id_from_input:
-        print(f"[API Helper] Input requires fetching version {potential_version_id_from_input} first to find model ID.")
-        temp_version_info = api.get_model_version_info(potential_version_id_from_input)
-        if temp_version_info and "error" not in temp_version_info and temp_version_info.get('modelId'):
-            target_model_id = temp_version_info['modelId']
-            print(f"[API Helper] Found Model ID {target_model_id} from Version ID {potential_version_id_from_input}.")
-            # We might reuse temp_version_info later if this was the specifically requested version
-        else:
-            err = temp_version_info.get('details', 'Could not find model ID from version') if isinstance(temp_version_info, dict) else 'API error'
-            raise web.HTTPNotFound(reason=f"Could not determine Model ID from Version ID {potential_version_id_from_input}", body=json.dumps({"error": f"Version {potential_version_id_from_input} not found or missing modelId", "details": err}))
+    explicit_version = _to_int(version_id)
+    target_version_id = explicit_version or parsed_version_id
+    target_file_id = _to_int(file_id)
 
-    # If still no model ID after potential lookup, fail
-    if not target_model_id:
-        raise web.HTTPBadRequest(reason="Could not determine a valid Model ID from the input.")
+    if not model_id and not target_version_id:
+        raise CivitaiLookupError(400, "Could not find a Civitai model ID in the input. Paste a model URL "
+                                      "(e.g. https://civitai.red/models/12345) or a numeric model ID.")
 
-    # --- 3. Fetch Core Model Information (Always based on target_model_id) ---
-    print(f"[API Helper] Fetching core model info for Model ID: {target_model_id}")
-    model_info_result = api.get_model_info(target_model_id)
-    if not model_info_result or "error" in model_info_result:
-        err_details = model_info_result.get('details', 'Unknown API error') if isinstance(model_info_result, dict) else 'Unknown API error'
-        raise web.HTTPNotFound(reason=f"Model {target_model_id} not found or API error", body=json.dumps({"error": f"Model {target_model_id} not found or API error", "details": err_details}))
-    model_info = model_info_result # Store the successfully fetched model info
+    # --- Version first when we have one (gives us the model ID for /model-versions/ URLs) ---
+    version_info: Optional[Dict[str, Any]] = None
+    if target_version_id:
+        result = api.get_model_version_info(target_version_id)
+        _raise_for_api_error(result, f"Version {target_version_id}")
+        version_info = result
+        version_model_id = _to_int(version_info.get("modelId"))
+        if version_model_id and model_id and version_model_id != model_id:
+            log.info("Version %s belongs to model %s, not %s; using %s",
+                     target_version_id, version_model_id, model_id, version_model_id)
+        model_id = version_model_id or model_id
+        if not model_id:
+            raise CivitaiLookupError(404, f"Version {target_version_id} has no parent model on Civitai.")
 
-    # --- 4. Determine and Fetch Version Info for File Details ---
-    if potential_version_id_from_input:
-        # User specified a version explicitly, fetch its details
-        print(f"[API Helper] Fetching specific version info for Version ID: {potential_version_id_from_input}")
-        target_version_id = potential_version_id_from_input # This is the version we need info for
-        # Check if we already fetched this during Model ID lookup
-        if 'temp_version_info' in locals() and temp_version_info.get('id') == target_version_id:
-             print("[API Helper] Reusing version info fetched earlier.")
-             version_info_to_use = temp_version_info
-        else:
-            version_info_result = api.get_model_version_info(target_version_id)
-            if not version_info_result or "error" in version_info_result:
-                err_details = version_info_result.get('details', 'Unknown API error') if isinstance(version_info_result, dict) else 'Unknown API error'
-                raise web.HTTPNotFound(reason=f"Specified Version {target_version_id} not found or API error", body=json.dumps({"error": f"Version {target_version_id} not found or API error", "details": err_details}))
-            version_info_to_use = version_info_result
-    else:
-        # No specific version requested, find latest/default from model_info
-        print(f"[API Helper] Finding latest/default version for Model ID: {target_model_id}")
-        versions = model_info.get("modelVersions")
-        if not versions or not isinstance(versions, list) or len(versions) == 0:
-            raise web.HTTPNotFound(reason=f"Model {target_model_id} has no listed model versions.")
+    # --- Model ---
+    model_info = api.get_model_info(model_id)
+    _raise_for_api_error(model_info, f"Model {model_id}")
 
-        # Find the 'best' default version (usually first published)
-        default_version_summary = next((v for v in versions if v.get('status') == 'Published'), versions[0])
-        target_version_id = default_version_summary.get('id')
+    versions = model_info.get("modelVersions") if isinstance(model_info.get("modelVersions"), list) else []
+    if version_info is None:
+        if not versions:
+            if is_model_archived(model_info):
+                raise CivitaiLookupError(410, f"Model {model_id} has been archived on Civitai; "
+                                              "its files are no longer available.")
+            raise CivitaiLookupError(404, f"Model {model_id} has no published versions.")
+        summary = next((v for v in versions if isinstance(v, dict) and v.get("status") == "Published"), None)
+        summary = summary or next((v for v in versions if isinstance(v, dict)), None)
+        target_version_id = _to_int(summary.get("id")) if summary else None
         if not target_version_id:
-            raise web.HTTPNotFound(reason=f"Model {target_model_id}'s latest version has no ID.")
+            raise CivitaiLookupError(404, f"Model {model_id} has no usable version.")
 
-        print(f"[API Helper] Using latest/default Version ID: {target_version_id}. Fetching its full details.")
-        # Fetch full details for this latest version
-        version_info_result = api.get_model_version_info(target_version_id)
-        if not version_info_result or "error" in version_info_result:
-             # Log error, but maybe try to proceed with summary data if desperate? Risky.
-            err_details = version_info_result.get('details', 'Unknown error getting full version') if isinstance(version_info_result, dict) else 'Error'
-            print(f"[API Helper] Warning: Could not fetch full details for latest version {target_version_id}. Details: {err_details}. Falling back to summary.")
-            # Use summary data from model_info as fallback - file info might be missing!
-            version_info_to_use = default_version_summary
-            # Ensure minimal structure for file finding later
-            version_info_to_use['files'] = version_info_to_use.get('files', [])
-            version_info_to_use['images'] = version_info_to_use.get('images', [])
-            version_info_to_use['modelId'] = version_info_to_use.get('modelId', target_model_id) # Ensure modelId is present
-            version_info_to_use['model'] = version_info_to_use.get('model', {'name': model_info.get('name', 'Unknown')}) # Add fallback model name
-
+        result = api.get_model_version_info(target_version_id)
+        transient = _is_api_error(result) and (result.get("status_code") is None
+                                               or result.get("status_code") >= 500)
+        if transient:
+            # The summary inside model_info has files/images/downloadUrl too; good enough.
+            log.warning("Could not load full details for version %s (%s); using the model summary",
+                        target_version_id, result.get("details") or result.get("error"))
+            version_info = dict(summary)
         else:
-            version_info_to_use = version_info_result
+            _raise_for_api_error(result, f"Version {target_version_id}")
+            version_info = result
 
-    # --- 5. Find Primary File from the Determined Version (version_info_to_use) ---
-    print(f"[API Helper] Finding primary file for Version ID: {target_version_id}")
-    files = version_info_to_use.get("files", [])
-    if not isinstance(files, list): files = []
+    # Make sure the keys downstream code relies on are always present.
+    version_info.setdefault("id", target_version_id)
+    version_info.setdefault("modelId", model_id)
+    if not isinstance(version_info.get("model"), dict):
+        version_info["model"] = {
+            "name": model_info.get("name"),
+            "type": model_info.get("type"),
+            "nsfw": model_info.get("nsfw"),
+            "poi": model_info.get("poi"),
+        }
+    if not isinstance(version_info.get("files"), list):
+        version_info["files"] = []
+    if not isinstance(version_info.get("images"), list):
+        version_info["images"] = []
+    version_info.setdefault("description", None)
+    version_info.setdefault("baseModel", None)
 
-    # Handle fallback downloadUrl at version level if 'files' is empty/missing
-    if not files and 'downloadUrl' in version_info_to_use and version_info_to_use['downloadUrl']:
-        print("[API Helper] Warning: No 'files' array found, using version-level 'downloadUrl'.")
+    # Early-access deadline only appears in the model's version summary.
+    summary_for_version = next((v for v in versions if isinstance(v, dict)
+                                and _to_int(v.get("id")) == target_version_id), None)
+    if summary_for_version:
+        for key in ("earlyAccessDeadline", "availability", "status"):
+            if summary_for_version.get(key) is not None and version_info.get(key) is None:
+                version_info[key] = summary_for_version[key]
+
+    # --- Files ---
+    files: List[Dict[str, Any]] = [f for f in version_info["files"] if isinstance(f, dict)]
+    if not files and version_info.get("downloadUrl"):
         files = [{
-            "id": None, "name": version_info_to_use.get('name', f"version_{target_version_id}_file"),
-            "primary": True, "type": "Model", "sizeKB": version_info_to_use.get('fileSizeKB'),
-            "downloadUrl": version_info_to_use['downloadUrl'], "hashes": {}, "metadata": {}
+            "id": None,
+            "name": version_info.get("name") or f"version_{target_version_id}_file",
+            "primary": True, "type": "Model", "sizeKB": version_info.get("fileSizeKB"),
+            "downloadUrl": version_info["downloadUrl"], "hashes": {}, "metadata": {},
         }]
+        version_info["files"] = files
 
+    version_label = f"Version {target_version_id} ({version_info.get('name') or 'unnamed'})"
     if not files:
-        raise web.HTTPNotFound(reason=f"Version {target_version_id} (Name: {version_info_to_use.get('name', 'N/A')}) has no files listed.")
+        if is_model_archived(model_info):
+            raise CivitaiLookupError(410, f"Model {model_id} has been archived on Civitai; "
+                                          "its files are no longer available.")
+        raise CivitaiLookupError(410, f"{version_label} has no downloadable files on Civitai.")
 
-    # Use the centralized helper to select the best file
-    primary_file = select_primary_file(files)
+    primary_file: Optional[Dict[str, Any]] = None
+    if target_file_id:
+        primary_file = next((f for f in files if _to_int(f.get("id")) == target_file_id), None)
+        if primary_file is None:
+            available = ", ".join(str(f.get("id")) for f in files)
+            _fail(404, f"File {target_file_id} is not part of {version_label}. Available file IDs: {available}.")
+    elif file_name_contains and isinstance(file_name_contains, str) and file_name_contains.strip():
+        needle = file_name_contains.strip().lower()
+        primary_file = next((f for f in files if needle in str(f.get("name") or "").lower()
+                             and f.get("downloadUrl")), None)
+        if primary_file is None:
+            log.info("No file in %s matches %r; using the primary file", version_label, file_name_contains)
 
+    if primary_file is None:
+        primary_file = select_primary_file(files)
     if not primary_file:
-        raise web.HTTPNotFound(reason=f"Could not find any usable file with a download URL for version {target_version_id}.")
+        raise CivitaiLookupError(410, f"{version_label} has no file with a download URL.")
+    if not primary_file.get("downloadUrl"):
+        raise CivitaiLookupError(410, f"File '{primary_file.get('name')}' in {version_label} "
+                                      "has no download URL on Civitai.")
 
-    print(f"[API Helper] Selected file: Name='{primary_file.get('name', 'N/A')}', SizeKB={primary_file.get('sizeKB')}")
-
-    # --- 6. Return Results ---
     return {
-        "model_info": model_info,                  # Always the full model info
-        "version_info": version_info_to_use,       # Info for the specific/latest version
-        "primary_file": primary_file,              # The file from that version
-        "target_model_id": target_model_id,        # Resolved model ID
-        "target_version_id": target_version_id,    # Resolved version ID (specific or latest)
+        "model_info": model_info,
+        "version_info": version_info,
+        "primary_file": primary_file,
+        "target_model_id": int(model_id),
+        "target_version_id": int(target_version_id),
     }

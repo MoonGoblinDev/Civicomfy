@@ -1,190 +1,203 @@
-// Modal template for Civicomfy UI
-// Keep structure identical to the original inline HTML to minimize risk
+// Static modal template for the Civicomfy UI. No dynamic values are interpolated here;
+// everything from the backend or Civitai is filled in later with textContent or escaping.
 
-export function modalTemplate(settings = {}) {
-  const numConnections = Number.isFinite(settings.numConnections) ? settings.numConnections : 1;
+import { icon } from "./icons.js";
+
+const SORT_OPTIONS = [
+  "Relevancy", "Most Downloaded", "Highest Rated", "Most Liked", "Most Discussed",
+  "Most Collected", "Most Buzz", "Newest",
+];
+
+export function modalTemplate() {
   return `
-    <div class="civitai-downloader-modal-content">
+    <div class="civitai-downloader-modal-content" role="dialog" aria-modal="true" aria-labelledby="civitai-modal-title">
       <div class="civitai-downloader-header">
-        <h2>Civicomfy</h2>
-        <button class="civitai-close-button" id="civitai-close-modal">&times;</button>
+        <h2 id="civitai-modal-title">Civicomfy</h2>
+        <button type="button" class="civitai-close-button" id="civitai-close-modal" title="Close (Esc)" aria-label="Close">${icon("x")}</button>
       </div>
       <div class="civitai-downloader-body">
-        <div class="civitai-downloader-tabs">
-          <button class="civitai-downloader-tab active" data-tab="download">Download</button>
-          <button class="civitai-downloader-tab" data-tab="search">Search</button>
-          <button class="civitai-downloader-tab" data-tab="status">Status <span id="civitai-status-indicator" style="display: none;">(<span id="civitai-active-count">0</span>)</span></button>
-          <button class="civitai-downloader-tab" data-tab="settings">Settings</button>
+        <div class="civitai-downloader-tabs" role="tablist">
+          <button type="button" role="tab" class="civitai-downloader-tab active" data-tab="download" aria-selected="true" aria-controls="civitai-tab-download">${icon("download")}<span>Download</span></button>
+          <button type="button" role="tab" class="civitai-downloader-tab" data-tab="search" aria-selected="false" aria-controls="civitai-tab-search">${icon("search")}<span>Search</span></button>
+          <button type="button" role="tab" class="civitai-downloader-tab" data-tab="status" aria-selected="false" aria-controls="civitai-tab-status">${icon("layers")}<span>Status</span> <span id="civitai-status-indicator" class="civitai-count-badge" hidden><span id="civitai-active-count">0</span></span></button>
+          <button type="button" role="tab" class="civitai-downloader-tab" data-tab="settings" aria-selected="false" aria-controls="civitai-tab-settings">${icon("settings")}<span>Settings</span></button>
         </div>
-        <div id="civitai-tab-download" class="civitai-downloader-tab-content active">
-          <form id="civitai-download-form">
+
+        <div id="civitai-tab-download" class="civitai-downloader-tab-content active" role="tabpanel">
+          <form id="civitai-download-form" novalidate>
+            <p id="civitai-no-api-key-hint" class="civitai-hint civitai-notice" hidden>
+              No Civitai API key set. Many downloads need one: add it in the Settings tab.
+            </p>
             <div class="civitai-form-group">
               <label for="civitai-model-url">Model URL or ID</label>
-              <input type="text" id="civitai-model-url" class="civitai-input" placeholder="e.g., https://civitai.com/models/12345 or 12345" required>
+              <input type="text" id="civitai-model-url" class="civitai-input" placeholder="e.g. https://civitai.red/models/12345 or 12345" autocomplete="off" spellcheck="false" required>
+              <p class="civitai-hint">civitai.com and civitai.red links both work. Add <code>?modelVersionId=…</code> or use the Version ID field to pick a version.</p>
             </div>
-            <p style="font-size: 0.9em; color: #ccc; margin-top: -10px; margin-bottom: 15px;">You can optionally specify a version ID using "?modelVersionId=xxxxx" in the URL or in the field below.</p>
             <div class="civitai-form-row">
               <div class="civitai-form-group">
-                <label for="civitai-model-type">Model Type (Save Location)</label>
-                <div style="display:flex; gap:6px; align-items:center;">
+                <label for="civitai-model-type">Save to folder</label>
+                <div class="civitai-input-with-button">
                   <select id="civitai-model-type" class="civitai-select" required></select>
-                  <button type="button" id="civitai-create-model-type" class="civitai-button small" title="Create new model type folder"><i class="fas fa-folder-plus"></i></button>
+                  <button type="button" id="civitai-create-model-type" class="civitai-button small icon-only" title="Create a new model folder" aria-label="Create a new model folder">${icon("folder-plus")}</button>
                 </div>
               </div>
               <div class="civitai-form-group">
-                <label for="civitai-subdir-select">Save Subfolder</label>
-                <div style="display:flex; gap:6px; align-items:center;">
+                <label for="civitai-subdir-select">Subfolder</label>
+                <div class="civitai-input-with-button">
                   <select id="civitai-subdir-select" class="civitai-select">
                     <option value="">(root)</option>
                   </select>
-                  <button type="button" id="civitai-create-subdir" class="civitai-button small" title="Create new subfolder"><i class="fas fa-folder-plus"></i></button>
+                  <button type="button" id="civitai-create-subdir" class="civitai-button small icon-only" title="Create a new subfolder" aria-label="Create a new subfolder">${icon("folder-plus")}</button>
                 </div>
-                <p id="civitai-save-base-path" style="font-size: 0.8em; color: #bbb; margin-top: 6px; word-break: break-all;"></p>
+                <p id="civitai-save-base-path" class="civitai-hint civitai-path-hint"></p>
               </div>
               <div class="civitai-form-group">
-                <label for="civitai-model-version-id">Version ID (Optional)</label>
-                <input type="number" id="civitai-model-version-id" class="civitai-input" placeholder="Overrides URL/Latest">
+                <label for="civitai-model-version-id">Version ID (optional)</label>
+                <input type="number" id="civitai-model-version-id" class="civitai-input" placeholder="Overrides URL / latest" min="1" step="1">
               </div>
             </div>
             <div class="civitai-form-row">
               <div class="civitai-form-group">
-                <label for="civitai-custom-filename">Custom Filename (Optional)</label>
-                <input type="text" id="civitai-custom-filename" class="civitai-input" placeholder="Leave blank to use original name">
+                <label for="civitai-custom-filename">Custom filename (optional)</label>
+                <input type="text" id="civitai-custom-filename" class="civitai-input" placeholder="Leave blank to keep the original name" autocomplete="off" spellcheck="false">
               </div>
               <div class="civitai-form-group">
                 <label for="civitai-connections">Connections</label>
-                <input type="number" id="civitai-connections" class="civitai-input" value="${numConnections}" min="1" max="16" step="1" required disabled>
-                <p style="font-size: 0.9em; color: #ccc; margin-top: 7px; margin-bottom: 15px;">Disabled: Only single connection possible for now</p>
+                <input type="number" id="civitai-connections" class="civitai-input" value="1" min="1" max="16" step="1" required>
               </div>
             </div>
             <div class="civitai-form-group inline">
               <input type="checkbox" id="civitai-force-redownload" class="civitai-checkbox">
-              <label for="civitai-force-redownload">Force Re-download (if exists)</label>
+              <label for="civitai-force-redownload">Force re-download (if the file exists)</label>
             </div>
-            <div id="civitai-download-preview-area" class="civitai-download-preview-area" style="margin-top: 25px; margin-bottom: 25px; padding-top: 15px; border-top: 1px solid var(--border-color, #444);">
-              <!-- Preview content will be injected here -->
+            <div id="civitai-download-preview-area" class="civitai-download-preview-area" aria-live="polite"></div>
+            <div class="civitai-submit-row">
+              <button type="submit" id="civitai-download-submit" class="civitai-button primary">${icon("download")}<span>Start Download</span></button>
+              <p id="civitai-download-blocked-reason" class="civitai-blocked-reason" hidden></p>
             </div>
-            <button type="submit" id="civitai-download-submit" class="civitai-button primary">Start Download</button>
           </form>
         </div>
-        <div id="civitai-tab-search" class="civitai-downloader-tab-content">
-          <form id="civitai-search-form">
+
+        <div id="civitai-tab-search" class="civitai-downloader-tab-content" role="tabpanel">
+          <form id="civitai-search-form" novalidate>
             <div class="civitai-search-controls">
-              <input type="text" id="civitai-search-query" class="civitai-input" placeholder="Search Civitai...">
-              <select id="civitai-search-type" class="civitai-select">
-                <option value="any">Any Type</option>
+              <input type="search" id="civitai-search-query" class="civitai-input" placeholder="Search Civitai…" aria-label="Search query" autocomplete="off">
+              <select id="civitai-search-type" class="civitai-select" aria-label="Model type">
+                <option value="any">Any type</option>
               </select>
-              <select id="civitai-search-base-model" class="civitai-select">
-                <option value="any">Any Base Model</option>
+              <select id="civitai-search-base-model" class="civitai-select" aria-label="Base model">
+                <option value="any">Any base model</option>
               </select>
-              <select id="civitai-search-sort" class="civitai-select">
-                <option value="Relevancy">Relevancy</option>
-                <option value="Highest Rated">Highest Rated</option>
-                <option value="Most Liked">Most Liked</option>
-                <option value="Most Discussed">Most Discussed</option>
-                <option value="Most Collected">Most Collected</option>
-                <option value="Most Buzz">Most Buzz</option>
-                <option value="Most Downloaded">Most Downloaded</option>
-                <option value="Newest">Newest</option>
+              <select id="civitai-search-sort" class="civitai-select" aria-label="Sort order">
+                ${SORT_OPTIONS.map((s) => `<option value="${s}">${s}</option>`).join("")}
               </select>
+              <button type="submit" id="civitai-search-submit" class="civitai-button primary">${icon("search")}<span>Search</span></button>
             </div>
-            <button type="submit" id="civitai-search-submit" class="civitai-button primary">Search</button>
           </form>
-          <div id="civitai-search-results" class="civitai-search-results"></div>
-          <div id="civitai-search-pagination" style="text-align: center; margin-top: 20px;"></div>
+          <div id="civitai-search-results" class="civitai-search-results" aria-live="polite"></div>
+          <div id="civitai-search-pagination" class="civitai-pagination"></div>
         </div>
-        <div id="civitai-tab-status" class="civitai-downloader-tab-content">
+
+        <div id="civitai-tab-status" class="civitai-downloader-tab-content" role="tabpanel">
           <div id="civitai-status-content">
             <div class="civitai-status-section">
               <h3>Active Downloads</h3>
-              <div id="civitai-active-list" class="civitai-download-list">
-                <p>No active downloads.</p>
-              </div>
+              <div id="civitai-active-list" class="civitai-download-list"><p class="civitai-empty">No active downloads.</p></div>
             </div>
             <div class="civitai-status-section">
               <h3>Queued Downloads</h3>
-              <div id="civitai-queued-list" class="civitai-download-list">
-                <p>Download queue is empty.</p>
-              </div>
+              <div id="civitai-queued-list" class="civitai-download-list"><p class="civitai-empty">Download queue is empty.</p></div>
             </div>
             <div class="civitai-status-section">
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                <h3>Download History (Recent)</h3>
-                <button id="civitai-clear-history-button" class="civitai-button danger small" title="Clear all history items">
-                  <i class="fas fa-trash-alt"></i> Clear History
-                </button>
+              <div class="civitai-section-header">
+                <h3>Download History</h3>
+                <button type="button" id="civitai-clear-history-button" class="civitai-button danger small" title="Clear all history items">${icon("trash")}<span>Clear History</span></button>
               </div>
-              <div id="civitai-history-list" class="civitai-download-list">
-                <p>No download history yet.</p>
-              </div>
+              <div id="civitai-history-list" class="civitai-download-list"><p class="civitai-empty">No download history yet.</p></div>
             </div>
           </div>
         </div>
-        <div id="civitai-tab-settings" class="civitai-downloader-tab-content">
-          <form id="civitai-settings-form">
+
+        <div id="civitai-tab-settings" class="civitai-downloader-tab-content" role="tabpanel">
+          <form id="civitai-settings-form" novalidate>
+            <p class="civitai-hint">These settings are stored in ComfyUI's settings and are also available under ComfyUI Settings → Civicomfy.</p>
             <div class="civitai-settings-container">
               <div class="civitai-settings-section">
-                <h4>API & Defaults</h4>
+                <h4>Civitai</h4>
                 <div class="civitai-form-group">
-                  <label for="civitai-settings-api-key">Civitai API Key (Optional)</label>
-                  <input type="password" id="civitai-settings-api-key" class="civitai-input" placeholder="Enter API key for higher limits / authenticated access" autocomplete="new-password">
-                  <p style="font-size: 0.85em; color: #bbb; margin-top: 5px;">Needed for some downloads/features. Leave blank to use server env <code>CIVITAI_API_KEY</code>. Find keys at civitai.com/user/account</p>
+                  <label for="civitai-settings-api-key">Civitai API key (optional)</label>
+                  <input type="password" id="civitai-settings-api-key" class="civitai-input" placeholder="Paste your API key" autocomplete="new-password" spellcheck="false">
+                  <p class="civitai-hint">Needed for many downloads. Create one with the <strong>ModelsRead</strong> scope at <a href="https://civitai.com/user/account" target="_blank" rel="noopener noreferrer">civitai.com/user/account</a>. Leave blank to use the server's <code>CIVITAI_API_KEY</code>.</p>
                 </div>
                 <div class="civitai-form-group">
-                  <label for="civitai-settings-global-root">Global Download Root (Optional)</label>
-                  <input type="text" id="civitai-settings-global-root" class="civitai-input" placeholder="e.g., /runpod-volume/ComfyUI or F:/Models/ComfyUI">
-                  <p style="font-size: 0.85em; color: #bbb; margin-top: 5px;">
-                    When set, downloads use <code>&lt;global_root&gt;/&lt;model_type&gt;</code> (for example <code>/runpod-volume/ComfyUI/checkpoints</code>).
-                  </p>
-                  <div style="display:flex; gap:8px; margin-top: 8px; flex-wrap: wrap;">
+                  <label for="civitai-settings-host">Civitai site</label>
+                  <select id="civitai-settings-host" class="civitai-select">
+                    <option value="civitai.red">civitai.red (all content)</option>
+                    <option value="civitai.com">civitai.com (SFW only)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="civitai-settings-section">
+                <h4>Downloads</h4>
+                <div class="civitai-form-group">
+                  <label for="civitai-settings-default-type">Default save folder</label>
+                  <select id="civitai-settings-default-type" class="civitai-select"></select>
+                </div>
+                <div class="civitai-form-group">
+                  <label for="civitai-settings-connections">Default connections</label>
+                  <input type="number" id="civitai-settings-connections" class="civitai-input" value="1" min="1" max="16" step="1">
+                  <p class="civitai-hint">1 is the safest. More connections can speed up large downloads.</p>
+                </div>
+                <div class="civitai-form-group inline">
+                  <input type="checkbox" id="civitai-settings-auto-open-status" class="civitai-checkbox">
+                  <label for="civitai-settings-auto-open-status">Switch to the Status tab after starting a download</label>
+                </div>
+                <div class="civitai-form-group">
+                  <label for="civitai-settings-global-root">Global download root (optional)</label>
+                  <input type="text" id="civitai-settings-global-root" class="civitai-input" placeholder="e.g. /runpod-volume/ComfyUI or F:/Models/ComfyUI" spellcheck="false">
+                  <p class="civitai-hint">When set, downloads go to <code>&lt;global_root&gt;/&lt;folder&gt;</code>. Saved on the server right away.</p>
+                  <div class="civitai-button-row">
                     <button type="button" id="civitai-settings-set-global-root" class="civitai-button small">Set Global Root</button>
                     <button type="button" id="civitai-settings-clear-global-root" class="civitai-button danger small">Clear Global Root</button>
                   </div>
                 </div>
-                <div class="civitai-form-group">
-                  <label for="civitai-settings-connections">Default Connections</label>
-                  <input type="number" id="civitai-settings-connections" class="civitai-input" value="1" min="1" max="16" step="1" required disabled>
-                  <p style="font-size: 0.85em; color: #bbb; margin-top: 5px;">Disabled. Only single connection possible for now</p>
-                </div>
-                <div class="civitai-form-group">
-                  <label for="civitai-settings-default-type">Default Model Type (for saving)</label>
-                  <select id="civitai-settings-default-type" class="civitai-select" required></select>
-                </div>
               </div>
               <div class="civitai-settings-section">
-                <h4>Interface & Search</h4>
+                <h4>Search</h4>
                 <div class="civitai-form-group inline">
-                  <input type="checkbox" id="civitai-settings-auto-open-status" class="civitai-checkbox">
-                  <label for="civitai-settings-auto-open-status">Switch to Status tab after starting download</label>
-                </div>
-                <div class="civitai-form-group inline">
-                  <input type="checkbox" id="civitai-settings-hide-mature" class="civitai-checkbox" ${settings.hideMatureInSearch ? 'checked' : ''}>
-                  <label for="civitai-settings-hide-mature">Hide R-rated (Mature) images in search (click to reveal)</label>
+                  <input type="checkbox" id="civitai-settings-hide-mature" class="civitai-checkbox">
+                  <label for="civitai-settings-hide-mature">Hide explicit (X and above) models in search</label>
                 </div>
                 <div class="civitai-form-group">
-                  <label for="civitai-settings-nsfw-threshold">NSFW Blur Threshold (nsfwLevel)</label>
-                  <input type="number" id="civitai-settings-nsfw-threshold" class="civitai-input" value="${Number.isFinite(settings.nsfwBlurMinLevel) ? settings.nsfwBlurMinLevel : 4}" min="0" max="128" step="1">
-                  <p style="font-size: 0.85em; color: #bbb; margin-top: 5px;">
-                    Blur thumbnails when an image's <code>nsfwLevel</code> is greater than or equal to this value.
-                    Higher numbers indicate more explicit content. None (Safe/PG): 1, Mild (PG-13): 2, Mature (R): 4, Adult (X): 5, Extra Explicit (R): 8, Explicit (XXX): 16/32+
-                  </p>
+                  <label for="civitai-settings-nsfw-threshold">Blur thumbnails at or above level</label>
+                  <select id="civitai-settings-nsfw-threshold" class="civitai-select">
+                    <option value="0">Never blur</option>
+                    <option value="2">PG-13 (2) and above</option>
+                    <option value="4">R (4) and above</option>
+                    <option value="8">X (8) and above</option>
+                    <option value="16">XXX (16) and above</option>
+                    <option value="32">Blocked (32) only</option>
+                  </select>
+                  <p class="civitai-hint">Click a blurred thumbnail to reveal it.</p>
+                </div>
+                <div class="civitai-form-group">
+                  <label for="civitai-settings-search-limit">Results per page</label>
+                  <input type="number" id="civitai-settings-search-limit" class="civitai-input" value="20" min="5" max="100" step="1">
                 </div>
               </div>
             </div>
-            <button type="submit" id="civitai-settings-save" class="civitai-button primary" style="margin-top: 20px;">Save Settings</button>
+            <button type="submit" id="civitai-settings-save" class="civitai-button primary civitai-settings-save">Save Settings</button>
           </form>
         </div>
       </div>
-      <!-- Toast Notification Area -->
-      <div id="civitai-toast" class="civitai-toast"></div>
-      <!-- Confirmation Modal -->
-      <div id="civitai-confirm-clear-modal" class="civitai-confirmation-modal">
-        <div class="civitai-confirmation-modal-content">
-          <h4>Confirm Clear History</h4>
-          <p>Are you sure you want to clear the download history? This action cannot be undone.</p>
+      <div id="civitai-toast" class="civitai-toast" aria-live="polite"></div>
+      <div id="civitai-confirm-clear-modal" class="civitai-confirmation-modal" hidden>
+        <div class="civitai-confirmation-modal-content" role="alertdialog" aria-modal="true" aria-labelledby="civitai-confirm-title">
+          <h4 id="civitai-confirm-title">Clear download history?</h4>
+          <p>This removes every entry from the download history. This cannot be undone.</p>
           <div class="civitai-confirmation-modal-actions">
-            <button id="civitai-confirm-clear-no" class="civitai-button secondary">Cancel</button>
-            <button id="civitai-confirm-clear-yes" class="civitai-button danger">Confirm Clear</button>
+            <button type="button" id="civitai-confirm-clear-no" class="civitai-button secondary">Cancel</button>
+            <button type="button" id="civitai-confirm-clear-yes" class="civitai-button danger">Clear History</button>
           </div>
         </div>
       </div>

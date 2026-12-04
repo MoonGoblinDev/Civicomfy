@@ -1,153 +1,174 @@
 # ================================================
 # File: server/routes/SearchModels.py
 # ================================================
-import json
+import asyncio
+import logging
 import math
-import traceback
+
 from aiohttp import web
 
-import server # ComfyUI server instance
-from ..utils import get_request_json, resolve_civitai_api_key
-from ...api.civitai import CivitaiAPI
-from ...config import CIVITAI_API_TYPE_MAP
+import server  # ComfyUI server instance
+from ..utils import (
+    get_request_json,
+    http_error_response,
+    json_error,
+    resolve_civitai_api_key,
+    resolve_civitai_host,
+)
+from ...api.civitai import (
+    CivitaiAPI,
+    DEFAULT_SORT,
+    SEARCH_MAX_HITS,
+    SEARCH_MAX_LIMIT,
+    SORT_MAP,
+    normalize_base_model,
+    normalize_model_type,
+    process_search_hit,
+)
 
+log = logging.getLogger("civicomfy")
 prompt_server = server.PromptServer.instance
+
+_ANY_VALUES = {"", "any", "all"}
+
+
+def _as_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return None
+
+
+def _parse_nsfw(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes"):
+            return True
+        if v in ("false", "0", "no", ""):
+            return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return None
+
 
 @prompt_server.routes.post("/civitai/search")
 async def route_search_models(request):
-    """API Endpoint for searching models using Civitai's Meilisearch."""
+    """Search Civitai models through the Meilisearch proxy at https://{host}/api/search/multi-search."""
     try:
         data = await get_request_json(request)
+        if not isinstance(data, dict):
+            return json_error(400, "Request body must be a JSON object")
 
-        query = data.get("query", "").strip()
-        model_type_keys = data.get("model_types", []) # e.g., ["lora", "checkpoint"] (frontend internal keys)
-        base_model_filters = data.get("base_models", []) # e.g., ["SD 1.5", "Pony"]
-        sort = data.get("sort", "Most Downloaded") # Frontend display value
-        # Make period optional or remove if not supported by Meili sort directly
-        # period = data.get("period", "AllTime")
-        limit = int(data.get("limit", 20))
-        page = int(data.get("page", 1))
-        resolved_api_key = resolve_civitai_api_key(data)
-        nsfw = data.get("nsfw", None) # Expect Boolean or None
+        query = data.get("query") or ""
+        if not isinstance(query, str):
+            return json_error(400, "'query' must be a string")
+        query = query.strip()[:200]
 
-        if not query and not model_type_keys and not base_model_filters:
-             raise web.HTTPBadRequest(reason="Search requires a query or at least one filter (type or base model).")
+        try:
+            limit = max(1, min(SEARCH_MAX_LIMIT, int(data.get("limit", 20))))
+            page = max(1, int(data.get("page", 1)))
+        except (TypeError, ValueError):
+            return json_error(400, "'limit' and 'page' must be integers")
 
-        # API key priority: request payload > CIVITAI_API_KEY env var
-        api = CivitaiAPI(resolved_api_key)
+        sort = data.get("sort") or DEFAULT_SORT
+        if sort not in SORT_MAP:
+            log.info("Unknown search sort %r; using %s", sort, DEFAULT_SORT)
+            sort = DEFAULT_SORT
 
-        # --- Prepare Filters for Meili API call ---
+        nsfw = _parse_nsfw(data.get("nsfw"))
 
-        # 1. Map internal type keys to Civitai API 'type' names (used in Meili filter)
-        # This assumes Meili filters on the uppercase names like "LORA", "Checkpoint"
-        api_types_filter = []
-        if isinstance(model_type_keys, list) and model_type_keys and "any" not in model_type_keys:
-            for key in model_type_keys:
-                # Map key.lower() for robustness - use the existing map from config
-                # CIVITAI_API_TYPE_MAP maps internal key -> Civitai API type name (e.g. 'lora' -> 'LORA')
-                api_type = CIVITAI_API_TYPE_MAP.get(key.lower())
-                # Ensure we handle cases where the map might return None or duplicate types
-                if api_type and api_type not in api_types_filter:
-                    api_types_filter.append(api_type)
+        # --- Model types: exact Civitai ModelType names, legacy internal keys accepted ---
+        raw_types = _as_list(data.get("model_types"))
+        if raw_types is None:
+            return json_error(400, "'model_types' must be a list of strings")
+        types = []
+        unknown_types = []
+        for t in raw_types:
+            if isinstance(t, str) and t.strip().lower() in _ANY_VALUES:
+                continue
+            norm = normalize_model_type(t)
+            if norm is None:
+                unknown_types.append(t)
+            elif norm not in types:
+                types.append(norm)
+        if unknown_types:
+            return json_error(400, "Unknown model type", f"Not a Civitai model type: {', '.join(map(str, unknown_types))}")
 
-        # 2. Base Model Filters (assume frontend sends exact names like "SD 1.5")
-        valid_base_models = []
-        if isinstance(base_model_filters, list) and base_model_filters:
-             # Optional: Validate against known list?
-             valid_base_models = [bm for bm in base_model_filters if isinstance(bm, str) and bm]
-             # Example validation (optional):
-             # valid_base_models = [bm for bm in base_model_filters if bm in AVAILABLE_MEILI_BASE_MODELS]
-             # if len(valid_base_models) != len(base_model_filters):
-             #     print("Warning: Some provided base model filters were invalid.")
+        # --- Base models: validated / escaped before they go into the Meili filter ---
+        raw_bases = _as_list(data.get("base_models"))
+        if raw_bases is None:
+            return json_error(400, "'base_models' must be a list of strings")
+        base_models = []
+        bad_bases = []
+        for b in raw_bases:
+            if isinstance(b, str) and b.strip().lower() in _ANY_VALUES:
+                continue
+            norm = normalize_base_model(b)
+            if norm is None:
+                bad_bases.append(b)
+            elif norm not in base_models:
+                base_models.append(norm)
+        if bad_bases:
+            return json_error(400, "Invalid base model", f"Not a valid base model: {', '.join(map(str, bad_bases))}")
 
-        # --- Call the New API Method ---
-        print(f"[Server Search] Meili: query='{query if query else '<none>'}', types={api_types_filter or 'Any'}, baseModels={valid_base_models or 'Any'}, sort={sort}, nsfw={nsfw}, limit={limit}, page={page}")
+        host = resolve_civitai_host(data)
+        api = CivitaiAPI(resolve_civitai_api_key(data), host)
 
-        # Call the new search method
-        meili_results = api.search_models_meili(
-             query=query or None, # Meili handles empty query if filters exist
-             types=api_types_filter or None,
-             base_models=valid_base_models or None,
-             sort=sort, # Pass the frontend value, mapping happens inside search_models_meili
-             limit=limit,
-             page=page,
-             nsfw=nsfw
+        log.debug("Search on %s: q=%r types=%s base=%s sort=%s nsfw=%s page=%s limit=%s",
+                  host, query, types or "any", base_models or "any", sort, nsfw, page, limit)
+
+        result = await asyncio.to_thread(
+            api.search_models_meili,
+            query=query, types=types or None, base_models=base_models or None,
+            sort=sort, limit=limit, page=page, nsfw=nsfw,
         )
 
-        # Handle API error response from CivitaiAPI helper
-        if meili_results and isinstance(meili_results, dict) and "error" in meili_results:
-             status_code = meili_results.get("status_code", 500) or 500
-             reason = f"Civitai API Meili Search Error: {meili_results.get('details', meili_results.get('error', 'Unknown error'))}"
-             raise web.HTTPException(reason=reason, status=status_code, body=json.dumps(meili_results))
+        if isinstance(result, dict) and "error" in result:
+            status = result.get("status_code")
+            api_text = result.get("details")
+            api_text = api_text if isinstance(api_text, str) else (str(api_text) if api_text else "")
+            if status == 429:
+                retry_after = result.get("retry_after")
+                retry_after = retry_after if retry_after is not None else 10
+                return json_error(429, "Rate limited by Civitai",
+                                  f"Civitai is rate limiting searches. Try again in {retry_after} s.",
+                                  retry_after=retry_after)
+            if status is None:
+                return json_error(502, "Could not reach Civitai search",
+                                  f"Could not reach Civitai search: {api_text}")
+            if status == 400:
+                return json_error(400, "Civitai rejected the search", f"Civitai rejected the search: {api_text}")
+            return json_error(502, f"Civitai search failed (HTTP {status})",
+                              f"Civitai search failed (HTTP {status}). {api_text}".strip())
 
-        # --- Process Meili Response for Frontend ---
-        if meili_results and isinstance(meili_results, dict) and "hits" in meili_results:
-              processed_items = []
-              image_base_url = "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7QA" # Base URL for images
+        items = [process_search_hit(hit, host) for hit in result.get("hits", []) if isinstance(hit, dict)]
 
-              for hit in meili_results.get("hits", []):
-                   if not isinstance(hit, dict): continue # Skip invalid hits
+        total_hits = int(result.get("estimatedTotalHits") or 0)
+        reachable = min(total_hits, SEARCH_MAX_HITS)
+        total_pages = math.ceil(reachable / limit) if reachable else 0
 
-                   thumbnail_url = None
-                   # Get thumbnail from images array (prefer first image)
-                   images = hit.get("images")
-                   if images and isinstance(images, list) and len(images) > 0:
-                       first_image = images[0]
-                       # Ensure first image is a dict with a 'url' field
-                       if isinstance(first_image, dict) and first_image.get("url"):
-                           image_id = first_image["url"]
-                           # Construct URL with a default width (e.g., 256 or 450)
-                           thumbnail_url = f"{image_base_url}/{image_id}/width=256" # Adjust width as needed
+        return web.json_response({
+            "items": items,
+            "metadata": {
+                "totalItems": total_hits,
+                "currentPage": page,
+                "pageSize": limit,
+                "totalPages": total_pages,
+                # Civitai caps search results at 1000; totalItems is then a lower bound.
+                "totalItemsCapped": total_hits >= SEARCH_MAX_HITS,
+                "civitaiHost": host,
+                "meiliProcessingTimeMs": result.get("processingTimeMs"),
+                "meiliOffset": result.get("offset"),
+            },
+        })
 
-                   # Extract latest version info (Meili response includes 'version' object for the primary version)
-                   latest_version_info = hit.get("version", {}) or {} # Ensure it's a dict
-
-                   # Prepare item structure for frontend (can pass raw hit + extras, or build a specific structure)
-                   # Let's pass the raw `hit` and add the `thumbnailUrl` and potentially other processed fields.
-                   hit['thumbnailUrl'] = thumbnail_url # Add processed thumbnail URL directly to the hit object
-
-                   # Optional: Add more processed fields if needed, e.g., formatted stats
-                   # hit['processedStats'] = { ... }
-
-                   processed_items.append(hit)
-
-              # --- Calculate Pagination Info ---
-              total_hits = meili_results.get("estimatedTotalHits", 0)
-              current_page = page # Use the requested page number
-              total_pages = math.ceil(total_hits / limit) if limit > 0 else 0
-
-              # --- Return Structure for Frontend ---
-              response_data = {
-                  "items": processed_items, # The array of processed hits
-                  "metadata": {
-                      "totalItems": total_hits,
-                      "currentPage": current_page,
-                      "pageSize": limit, # The limit used for the request
-                      "totalPages": total_pages,
-                      # Meili provides offset, limit, processingTimeMs which could also be passed if useful
-                      "meiliProcessingTimeMs": meili_results.get("processingTimeMs"),
-                      "meiliOffset": meili_results.get("offset"),
-                  }
-              }
-              return web.json_response(response_data)
-        else:
-             # Handle unexpected format from API or empty results
-             print(f"[Server Search] Warning: Unexpected Meili search result format or empty hits: {meili_results}")
-             return web.json_response({"items": [], "metadata": {"totalItems": 0, "currentPage": page, "pageSize": limit, "totalPages": 0}}, status=500)
-
-    # --- Keep existing error handlers ---
-    except web.HTTPError as http_err:
-         # ... (keep existing HTTP error handling) ...
-         body_detail = ""
-         try:
-              body_detail = await http_err.text() if hasattr(http_err, 'text') else http_err.body.decode('utf-8', errors='ignore') if http_err.body else ""
-              if body_detail.startswith('{') and body_detail.endswith('}'): body_detail = json.loads(body_detail)
-         except Exception: pass
-         return web.json_response({"error": http_err.reason, "details": body_detail or "No details", "status_code": http_err.status}, status=http_err.status)
-
+    except web.HTTPException as http_err:
+        return http_error_response(http_err)
     except Exception as e:
-        # ... (keep existing generic error handling) ...
-        print("--- Unhandled Error in /civitai/search ---")
-        traceback.print_exc()
-        print("--- End Error ---")
-        return web.json_response({"error": "Internal Server Error", "details": f"An unexpected search error occurred: {str(e)}", "status_code": 500}, status=500)
+        log.exception("Unhandled error in /civitai/search")
+        return json_error(500, "Internal Server Error", f"An unexpected search error occurred: {e}")

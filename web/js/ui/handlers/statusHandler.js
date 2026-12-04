@@ -1,10 +1,13 @@
 import { CivitaiDownloaderAPI } from "../../api/civitai.js";
+import { errorToastText, renderErrorBlock } from "../../utils/errors.js";
+import { setButtonContent } from "../icons.js";
+
+const POLL_MS = 3000;
 
 export function startStatusUpdates(ui) {
     if (!ui.statusInterval) {
-        console.log("[Civicomfy] Starting status updates (every 3s)...");
         ui.updateStatus();
-        ui.statusInterval = setInterval(() => ui.updateStatus(), 3000);
+        ui.statusInterval = setInterval(() => ui.updateStatus(), POLL_MS);
     }
 }
 
@@ -12,143 +15,140 @@ export function stopStatusUpdates(ui) {
     if (ui.statusInterval) {
         clearInterval(ui.statusInterval);
         ui.statusInterval = null;
-        console.log("[Civicomfy] Stopped status updates.");
     }
 }
 
-export async function updateStatus(ui) {
-    if (!ui.modal || !ui.modal.classList.contains('open')) return;
-
+/** Poll /civitai/status. `force` re-renders even when nothing changed (e.g. on tab switch). */
+export async function updateStatus(ui, force = false) {
+    if (!ui.modal || !ui.modal.classList.contains("open")) return;
+    if (ui.statusRequestInFlight) return;
+    ui.statusRequestInFlight = true;
     try {
-        const newStatusData = await CivitaiDownloaderAPI.getStatus();
-        if (!newStatusData || !Array.isArray(newStatusData.active) || !Array.isArray(newStatusData.queue) || !Array.isArray(newStatusData.history)) {
-            throw new Error("Invalid status data structure received from server.");
+        const data = await CivitaiDownloaderAPI.getStatus();
+        if (!data || !Array.isArray(data.active) || !Array.isArray(data.queue) || !Array.isArray(data.history)) {
+            throw new Error("Invalid status data received from the server.");
         }
+        const serialized = JSON.stringify(data);
+        const changed = serialized !== ui.lastStatusSerialized;
+        ui.lastStatusSerialized = serialized;
+        ui.statusData = data;
 
-        const oldStateString = JSON.stringify(ui.statusData);
-        const newStateString = JSON.stringify(newStatusData);
+        const activeCount = data.active.length + data.queue.length;
+        ui.activeCountSpan.textContent = String(activeCount);
+        ui.statusIndicator.hidden = activeCount === 0;
 
-        // Cache new state if it differs
-        if (oldStateString !== newStateString) {
-            ui.statusData = newStatusData;
-        }
-
-        // Always keep counters in sync
-        const activeCount = ui.statusData.active.length + ui.statusData.queue.length;
-        ui.activeCountSpan.textContent = activeCount;
-        ui.statusIndicator.style.display = activeCount > 0 ? 'inline' : 'none';
-
-        // Always render when Status tab is active, even if data hasn't changed
-        if (ui.activeTab === 'status') {
-            ui.renderDownloadList(ui.statusData.active, ui.activeListContainer, 'No active downloads.');
-            ui.renderDownloadList(ui.statusData.queue, ui.queuedListContainer, 'Download queue is empty.');
-            ui.renderDownloadList(ui.statusData.history, ui.historyListContainer, 'No download history yet.');
+        if (ui.activeTab === "status" && (changed || force || ui.statusErrorShown)) {
+            ui.statusErrorShown = false;
+            ui.renderDownloadList(data.active, ui.activeListContainer, "No active downloads.");
+            ui.renderDownloadList(data.queue, ui.queuedListContainer, "Download queue is empty.");
+            ui.renderDownloadList(data.history, ui.historyListContainer, "No download history yet.");
         }
     } catch (error) {
-        console.error("[Civicomfy] Failed to update status:", error);
-        if (ui.activeTab === 'status') {
-            const errorHtml = `<p style="color: var(--error-text, #ff6b6b);">${error.details || error.message}</p>`;
-            if (ui.activeListContainer) ui.activeListContainer.innerHTML = errorHtml;
-            if (ui.queuedListContainer) ui.queuedListContainer.innerHTML = '';
-            if (ui.historyListContainer) ui.historyListContainer.innerHTML = '';
+        if (ui.activeTab === "status") {
+            ui.statusErrorShown = true;
+            renderErrorBlock(ui.activeListContainer, error, "Could not load download status");
+            ui.queuedListContainer?.replaceChildren();
+            ui.historyListContainer?.replaceChildren();
         }
+    } finally {
+        ui.statusRequestInFlight = false;
     }
 }
 
 export async function handleCancelDownload(ui, downloadId) {
-    const button = ui.modal.querySelector(`.civitai-cancel-button[data-id="${downloadId}"]`);
+    const button = ui.modal.querySelector(`.civitai-cancel-button[data-id="${CSS.escape(downloadId)}"]`);
     if (button) {
         button.disabled = true;
-        button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-        button.title = "Cancelling...";
+        setButtonContent(button, "spinner");
+        button.title = "Cancelling…";
     }
     try {
         const result = await CivitaiDownloaderAPI.cancelDownload(downloadId);
-        ui.showToast(result.message || `Cancellation requested for ${downloadId}`, 'info');
-        ui.updateStatus();
+        ui.showToast(result?.message || "Cancellation requested.", "info");
+        ui.updateStatus(true);
     } catch (error) {
-        const message = `Cancel failed: ${error.details || error.message}`;
-        console.error("Cancel Download Error:", error);
-        ui.showToast(message, 'error');
+        ui.showToast(errorToastText(error, "Cancel failed"), "error", 6000);
         if (button) {
             button.disabled = false;
-            button.innerHTML = '<i class="fas fa-times"></i>';
-            button.title = "Cancel Download";
+            setButtonContent(button, "x");
+            button.title = "Cancel download";
         }
     }
 }
 
 export async function handleRetryDownload(ui, downloadId, button) {
     button.disabled = true;
-    button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-    button.title = "Retrying...";
+    setButtonContent(button, "spinner");
+    button.title = "Retrying…";
+    const restore = () => {
+        button.disabled = false;
+        setButtonContent(button, "retry");
+        button.title = "Retry download";
+    };
     try {
-        const result = await CivitaiDownloaderAPI.retryDownload(downloadId);
-        if (result.success) {
-            ui.showToast(result.message || `Retry queued successfully!`, 'success');
-            if (ui.settings.autoOpenStatusTab) ui.switchTab('status');
-            else ui.updateStatus();
+        const settings = ui.settings;
+        const result = await CivitaiDownloaderAPI.retryDownload(downloadId, {
+            api_key: settings.apiKey,
+            civitai_host: settings.civitaiHost,
+        });
+        if (result && result.success) {
+            ui.showToast(result.message || "Retry queued.", "success");
+            if (settings.autoOpenStatusTab) ui.switchTab("status");
+            ui.updateStatus(true);
         } else {
-            ui.showToast(`Retry failed: ${result.details || result.error}`, 'error', 5000);
-            button.disabled = false;
-            button.innerHTML = '<i class="fas fa-redo"></i>';
-            button.title = "Retry Download";
+            ui.showToast(errorToastText({ message: result?.error || "Unknown error", details: result?.details }, "Retry failed"), "error", 6000);
+            restore();
         }
     } catch (error) {
-        const message = `Retry failed: ${error.details || error.message}`;
-        console.error("Retry Download UI Error:", error);
-        ui.showToast(message, 'error', 5000);
-        button.disabled = false;
-        button.innerHTML = '<i class="fas fa-redo"></i>';
-        button.title = "Retry Download";
+        ui.showToast(errorToastText(error, "Retry failed"), "error", 6000);
+        restore();
     }
 }
 
 export async function handleOpenPath(ui, downloadId, button) {
-    const originalIcon = button.innerHTML;
     button.disabled = true;
-    button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-    button.title = "Opening...";
+    setButtonContent(button, "spinner");
+    button.title = "Opening…";
     try {
         const result = await CivitaiDownloaderAPI.openPath(downloadId);
-        if (result.success) {
-            ui.showToast(result.message || `Opened path successfully!`, 'success');
+        if (result && result.success) {
+            ui.showToast(result.message || "Opened the folder.", "success");
         } else {
-            ui.showToast(`Open path failed: ${result.details || result.error}`, 'error', 5000);
+            ui.showToast(errorToastText({ message: result?.error || "Unknown error", details: result?.details }, "Open folder failed"), "error", 6000);
         }
     } catch (error) {
-        const message = `Open path failed: ${error.details || error.message}`;
-        console.error("Open Path UI Error:", error);
-        ui.showToast(message, 'error', 5000);
+        ui.showToast(errorToastText(error, "Open folder failed"), "error", 6000);
     } finally {
         button.disabled = false;
-        button.innerHTML = originalIcon;
-        button.title = "Open Containing Folder";
+        setButtonContent(button, "folder-open");
+        button.title = "Open containing folder";
     }
 }
 
-export async function handleClearHistory(ui) {
-    ui.confirmClearYesButton.disabled = true;
-    ui.confirmClearNoButton.disabled = true;
-    ui.confirmClearYesButton.textContent = 'Clearing...';
+export async function requestClearHistory(ui) {
+    const confirmed = await ui.confirm({
+        title: "Clear download history?",
+        message: "This removes every entry from the download history. This cannot be undone.",
+        type: "delete",
+    });
+    if (confirmed) await handleClearHistory(ui);
+}
 
+export async function handleClearHistory(ui) {
+    ui.clearHistoryButton.disabled = true;
     try {
         const result = await CivitaiDownloaderAPI.clearHistory();
-        if (result.success) {
-            ui.showToast(result.message || 'History cleared successfully!', 'success');
+        if (result && result.success) {
+            ui.showToast(result.message || "History cleared.", "success");
             ui.statusData.history = [];
-            ui.renderDownloadList(ui.statusData.history, ui.historyListContainer, 'No download history yet.');
-            ui.confirmClearModal.style.display = 'none';
+            ui.lastStatusSerialized = null;
+            ui.renderDownloadList([], ui.historyListContainer, "No download history yet.");
         } else {
-            ui.showToast(`Clear history failed: ${result.details || result.error}`, 'error', 5000);
+            ui.showToast(errorToastText({ message: result?.error || "Unknown error", details: result?.details }, "Clear history failed"), "error", 6000);
         }
     } catch (error) {
-        const message = `Clear history failed: ${error.details || error.message}`;
-        console.error("Clear History UI Error:", error);
-        ui.showToast(message, 'error', 5000);
+        ui.showToast(errorToastText(error, "Clear history failed"), "error", 6000);
     } finally {
-        ui.confirmClearYesButton.disabled = false;
-        ui.confirmClearNoButton.disabled = false;
-        ui.confirmClearYesButton.textContent = 'Confirm Clear';
+        ui.clearHistoryButton.disabled = false;
     }
 }

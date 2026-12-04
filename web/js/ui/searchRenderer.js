@@ -1,189 +1,175 @@
-// Rendering of search results list
+// Rendering of search results. Every value from Civitai is escaped or allowlisted.
 // Usage: renderSearchResults(uiInstance, itemsArray)
 
-const PLACEHOLDER_IMAGE_URL = `/extensions/Civicomfy/images/placeholder.jpeg`;
+import { escapeHtml as esc, escapeAttr as attr, safeUrl, civitaiModelUrl } from "../utils/sanitize.js";
+import { hitNsfwLevel, shouldBlur, nsfwOverlayHtml } from "../utils/nsfw.js";
+import { icon } from "./icons.js";
+
+export const PLACEHOLDER_IMAGE_URL = `/extensions/Civicomfy/images/placeholder.jpeg`;
+const MAX_VISIBLE_VERSIONS = 3;
+const MAX_TAGS = 5;
+
+function toPositiveInt(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function formatCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toLocaleString() : "0";
+}
+
+function formatDate(value) {
+  if (!value) return "N/A";
+  const d = new Date(value);
+  return isNaN(d.getTime()) ? "N/A" : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function tagNames(tags) {
+  if (!Array.isArray(tags)) return [];
+  return tags
+    .map((t) => (typeof t === "string" ? t : t?.name))
+    .filter((t) => typeof t === "string" && t.trim());
+}
+
+function isFutureDate(value) {
+  if (!value) return false;
+  const d = new Date(value);
+  return !isNaN(d.getTime()) && d.getTime() > Date.now();
+}
+
+function versionButtonHtml(modelId, modelType, version) {
+  const versionId = toPositiveInt(version?.id);
+  const versionName = version?.name || "Unknown version";
+  const baseModel = version?.baseModel || "N/A";
+  const disabled = versionId ? "" : "disabled";
+  const title = versionId ? `Fill the Download tab with ${versionName}` : "Version ID missing";
+  return `
+    <button type="button" class="civitai-button primary small civitai-search-download-button"
+            data-model-id="${modelId}" data-version-id="${versionId ?? ""}" data-model-type="${attr(modelType)}"
+            title="${attr(title)}" ${disabled}>
+      <span class="base-model-badge">${esc(baseModel)}</span><span class="civitai-version-name">${esc(versionName)}</span>${icon("download")}
+    </button>`;
+}
+
+function thumbnailHtml(hit, modelName) {
+  const url = safeUrl(hit.thumbnailUrl);
+  const isVideo = (hit.thumbnailType || (Array.isArray(hit.images) ? hit.images[0]?.type : null)) === "video";
+  if (url && isVideo) {
+    return `<video class="civitai-search-thumbnail" src="${attr(url)}" autoplay loop muted playsinline preload="metadata" title="${attr(`Video preview for ${modelName}`)}"></video>`;
+  }
+  return `<img src="${attr(url || PLACEHOLDER_IMAGE_URL)}" alt="${attr(`${modelName} thumbnail`)}" class="civitai-search-thumbnail" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
+}
+
+function renderHit(ui, hit, settings) {
+  const modelId = toPositiveInt(hit?.id);
+  if (!modelId) return null;
+
+  const creator = hit.user?.username || "Unknown creator";
+  const modelName = hit.name || "Untitled model";
+  const modelType = typeof hit.type === "string" && hit.type ? hit.type : "Other";
+  const stats = hit.metrics || {};
+  const tags = tagNames(hit.tags);
+
+  const nsfwLevel = hitNsfwLevel(hit);
+  const revealKey = `m:${modelId}`;
+  const blurrable = shouldBlur(nsfwLevel, settings);
+  const blur = blurrable && !ui.revealedThumbs?.has(revealKey);
+
+  const allVersions = Array.isArray(hit.versions) ? hit.versions : [];
+  const primaryVersion = hit.version || allVersions[0] || {};
+  const primaryVersionId = toPositiveInt(primaryVersion.id);
+
+  const baseModels = [...new Set((allVersions.length ? allVersions : [primaryVersion]).map((v) => v?.baseModel).filter(Boolean))];
+  const baseModelsDisplay = baseModels.length ? baseModels.join(", ") : "N/A";
+  const published = formatDate(hit.publishedAt || hit.lastVersionAt);
+
+  const visibleVersions = [];
+  if (primaryVersionId) visibleVersions.push({ ...primaryVersion, name: primaryVersion.name || "Primary version" });
+  for (const v of allVersions) {
+    if (visibleVersions.length >= MAX_VISIBLE_VERSIONS) break;
+    if (toPositiveInt(v?.id) !== primaryVersionId) visibleVersions.push(v);
+  }
+  const hiddenVersions = allVersions.filter((v) => !visibleVersions.some((vis) => toPositiveInt(vis?.id) === toPositiveInt(v?.id)));
+
+  const versionButtons = visibleVersions.map((v) => versionButtonHtml(modelId, modelType, v)).join("");
+  const moreButton = hiddenVersions.length
+    ? `<button type="button" class="civitai-button secondary small show-all-versions-button" data-model-id="${modelId}" data-total-versions="${allVersions.length}" aria-expanded="false">
+         <span>All versions (${allVersions.length})</span>${icon("chevron-down")}
+       </button>`
+    : "";
+  const hiddenVersionsHtml = hiddenVersions.length
+    ? `<div class="all-versions-container" id="civitai-all-versions-${modelId}" hidden>
+         ${hiddenVersions.map((v) => versionButtonHtml(modelId, modelType, v)).join("")}
+       </div>`
+    : "";
+
+  const viewUrl = safeUrl(hit.civitaiUrl) || civitaiModelUrl(settings.civitaiHost, modelId, primaryVersionId);
+
+  const earlyAccess = isFutureDate(primaryVersion.earlyAccessDeadline || hit.earlyAccessDeadline);
+  const stateBadges = [
+    earlyAccess ? `<span class="civitai-state-badge warning" title="Early access: may need purchase or membership">${icon("clock")}Early access</span>` : "",
+    hit.availability === "Private" ? `<span class="civitai-state-badge">${icon("lock")}Private</span>` : "",
+  ].join("");
+
+  const item = document.createElement("div");
+  item.className = "civitai-search-item";
+  item.dataset.modelId = String(modelId);
+  item.innerHTML = `
+    <div class="civitai-thumbnail-container${blur ? " blurred" : ""}" data-nsfw-level="${nsfwLevel}" data-blurrable="${blurrable ? "1" : "0"}" data-reveal-key="${attr(revealKey)}">
+      ${thumbnailHtml(hit, modelName)}
+      ${blur ? nsfwOverlayHtml(nsfwLevel) : ""}
+      <div class="civitai-type-badge">${esc(modelType)}</div>
+    </div>
+    <div class="civitai-search-info">
+      <h4 title="${attr(modelName)}">${esc(modelName)}</h4>
+      <div class="civitai-search-meta-info">
+        <span title="${attr(`Creator: ${creator}`)}">${icon("user")}${esc(creator)}</span>
+        <span title="${attr(`Base models: ${baseModelsDisplay}`)}">${icon("layers")}${esc(baseModelsDisplay)}</span>
+        <span title="${attr(`Published: ${published}`)}">${icon("calendar")}${esc(published)}</span>
+      </div>
+      <div class="civitai-search-stats">
+        <span title="Downloads">${icon("download")}${formatCount(stats.downloadCount)}</span>
+        <span title="Thumbs up">${icon("thumbs-up")}${formatCount(stats.thumbsUpCount)}</span>
+        <span title="Collected">${icon("bookmark")}${formatCount(stats.collectedCount)}</span>
+        <span title="Buzz tipped">${icon("bolt")}${formatCount(stats.tippedAmountCount)}</span>
+      </div>
+      ${stateBadges ? `<div class="civitai-state-badges">${stateBadges}</div>` : ""}
+      ${tags.length ? `
+      <div class="civitai-search-tags" title="${attr(tags.join(", "))}">
+        ${tags.slice(0, MAX_TAGS).map((t) => `<span class="civitai-search-tag">${esc(t)}</span>`).join("")}
+        ${tags.length > MAX_TAGS ? `<span class="civitai-search-tag">+${tags.length - MAX_TAGS}</span>` : ""}
+      </div>` : ""}
+    </div>
+    <div class="civitai-search-actions">
+      ${viewUrl ? `<a href="${attr(viewUrl)}" target="_blank" rel="noopener noreferrer" class="civitai-button small" title="Open on Civitai"><span>View</span>${icon("external-link")}</a>` : ""}
+      <div class="version-buttons-container">
+        ${versionButtons}
+        ${moreButton}
+      </div>
+      ${hiddenVersionsHtml}
+    </div>
+  `;
+  return item;
+}
 
 export function renderSearchResults(ui, items) {
-  ui.feedback?.ensureFontAwesome();
+  const container = ui.searchResultsContainer;
+  if (!container) return;
 
-  if (!items || items.length === 0) {
-    const queryUsed = ui.searchQueryInput && ui.searchQueryInput.value.trim();
-    const typeFilterUsed = ui.searchTypeSelect && ui.searchTypeSelect.value !== 'any';
-    const baseModelFilterUsed = ui.searchBaseModelSelect && ui.searchBaseModelSelect.value !== 'any';
-    const message = (queryUsed || typeFilterUsed || baseModelFilterUsed)
-      ? 'No models found matching your criteria.'
-      : 'Enter a query or select filters and click Search.';
-    ui.searchResultsContainer.innerHTML = `<p>${message}</p>`;
+  if (!Array.isArray(items) || items.length === 0) {
+    const p = document.createElement("p");
+    p.className = "civitai-empty";
+    p.textContent = "No models found matching your search.";
+    container.replaceChildren(p);
     return;
   }
 
-  const placeholder = PLACEHOLDER_IMAGE_URL;
-  const onErrorScript = `this.onerror=null; this.src='${placeholder}'; this.style.backgroundColor='#444';`;
+  const settings = ui.settings;
   const fragment = document.createDocumentFragment();
-
-  items.forEach(hit => {
-    const modelId = hit.id;
-    if (!modelId) return;
-
-    const creator = hit.user?.username || 'Unknown Creator';
-    const modelName = hit.name || 'Untitled Model';
-    const modelTypeApi = hit.type || 'other';
-    console.log('Model type for badge:', modelTypeApi);
-    const stats = hit.metrics || {};
-    const tags = hit.tags?.map(t => t.name) || [];
-
-    const thumbnailUrl = hit.thumbnailUrl || placeholder;
-    const firstImage = Array.isArray(hit.images) && hit.images.length > 0 ? hit.images[0] : null;
-    const thumbnailType = firstImage?.type;
-    const nsfwLevel = Number(firstImage?.nsfwLevel ?? hit.nsfwLevel ?? 0);
-    const blurMinLevel = Number(ui.settings?.nsfwBlurMinLevel ?? 4);
-    const shouldBlur = ui.settings?.hideMatureInSearch === true && nsfwLevel >= blurMinLevel;
-
-    const allVersions = hit.versions || [];
-    const primaryVersion = hit.version || (allVersions.length > 0 ? allVersions[0] : {});
-    const primaryVersionId = primaryVersion.id;
-    const primaryBaseModel = primaryVersion.baseModel || 'N/A';
-
-    const uniqueBaseModels = allVersions.length > 0
-      ? [...new Set(allVersions.map(v => v.baseModel).filter(Boolean))]
-      : (primaryBaseModel !== 'N/A' ? [primaryBaseModel] : []);
-    const baseModelsDisplay = uniqueBaseModels.length > 0 ? uniqueBaseModels.join(', ') : 'N/A';
-
-    const publishedAt = hit.publishedAt;
-    let lastUpdatedFormatted = 'N/A';
-    if (publishedAt) {
-      try {
-        const date = new Date(publishedAt);
-        lastUpdatedFormatted = date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-      } catch (_) {}
-    }
-
-    const listItem = document.createElement('div');
-    listItem.className = 'civitai-search-item';
-    listItem.dataset.modelId = modelId;
-
-    const MAX_VISIBLE_VERSIONS = 3;
-    let visibleVersions = [];
-    if (primaryVersionId) {
-      visibleVersions.push({ id: primaryVersionId, name: primaryVersion.name || 'Primary Version', baseModel: primaryBaseModel });
-    }
-    allVersions.forEach(v => {
-      if (v.id !== primaryVersionId && visibleVersions.length < MAX_VISIBLE_VERSIONS) visibleVersions.push(v);
-    });
-
-    let versionButtonsHtml = visibleVersions.map(version => {
-      const versionId = version.id;
-      const versionName = version.name || 'Unknown Version';
-      const baseModel = version.baseModel || 'N/A';
-      return `
-        <button class="civitai-button primary small civitai-search-download-button"
-                data-model-id="${modelId}"
-                data-version-id="${versionId || ''}"
-                data-model-type="${modelTypeApi || ''}"
-                ${!versionId ? 'disabled title="Version ID missing, cannot pre-fill"' : 'title="Pre-fill Download Tab"'} >
-          <span class="base-model-badge">${baseModel}</span> ${versionName} <i class="fas fa-download"></i>
-        </button>
-      `;
-    }).join('');
-
-    const hasMoreVersions = allVersions.length > visibleVersions.length;
-    const totalVersionCount = allVersions.length;
-    const moreButtonHtml = hasMoreVersions ? `
-      <button class="civitai-button secondary small show-all-versions-button"
-              data-model-id="${modelId}"
-              data-total-versions="${totalVersionCount}"
-              title="Show all ${totalVersionCount} versions">
-        All versions (${totalVersionCount}) <i class="fas fa-chevron-down"></i>
-      </button>
-    ` : '';
-
-    let allVersionsHtml = '';
-    if (hasMoreVersions) {
-      const hiddenVersions = allVersions.filter(v => !visibleVersions.some(vis => vis.id === v.id));
-      allVersionsHtml = `
-        <div class="all-versions-container" id="all-versions-${modelId}" style="display: none;">
-          ${hiddenVersions.map(version => {
-            const versionId = version.id;
-            const versionName = version.name || 'Unknown Version';
-            const baseModel = version.baseModel || 'N/A';
-            return `
-              <button class="civitai-button primary small civitai-search-download-button"
-                      data-model-id="${modelId}"
-                      data-version-id="${versionId || ''}"
-                      data-model-type="${modelTypeApi || ''}"
-                      ${!versionId ? 'disabled title="Version ID missing, cannot pre-fill"' : 'title="Pre-fill Download Tab"'} >
-                <span class="base-model-badge">${baseModel}</span> ${versionName} <i class="fas fa-download"></i>
-              </button>
-            `;
-          }).join('')}
-        </div>
-      `;
-    }
-
-    let thumbnailHtml = '';
-    const videoTitle = `Video preview for ${modelName}`;
-    const imageAlt = `${modelName} thumbnail`;
-    if (thumbnailUrl && typeof thumbnailUrl === 'string' && thumbnailType === 'video') {
-      thumbnailHtml = `
-        <video class="civitai-search-thumbnail" src="${thumbnailUrl}" autoplay loop muted playsinline
-               title="${videoTitle}"
-               onerror="console.error('Failed to load video preview:', this.src)">
-          Your browser does not support the video tag.
-        </video>
-      `;
-    } else {
-      const effective = thumbnailUrl || placeholder;
-      thumbnailHtml = `
-        <img src="${effective}" alt="${imageAlt}" class="civitai-search-thumbnail" loading="lazy" onerror="${onErrorScript}">
-      `;
-    }
-
-    const overlayHtml = shouldBlur ? `<div class="civitai-nsfw-overlay" title="R-rated: click to reveal">R</div>` : '';
-    const containerClasses = `civitai-thumbnail-container${shouldBlur ? ' blurred' : ''}`;
-
-    listItem.innerHTML = `
-      <div class="${containerClasses}" data-nsfw-level="${nsfwLevel ?? ''}">
-        ${thumbnailHtml}
-        ${overlayHtml}
-        <div class="civitai-type-badge" data-type="${modelTypeApi.toLowerCase()}">${modelTypeApi}</div>
-      </div>
-      <div class="civitai-search-info">
-        <h4>${modelName}</h4>
-        <div class="civitai-search-meta-info">
-          <span title="Creator: ${creator}"><i class="fas fa-user"></i> ${creator}</span>
-          <span title="Base Models: ${baseModelsDisplay}"><i class="fas fa-layer-group"></i> ${baseModelsDisplay}</span>
-          <span title="Published: ${lastUpdatedFormatted}"><i class="fas fa-calendar-alt"></i> ${lastUpdatedFormatted}</span>
-        </div>
-        <div class="civitai-search-stats" title="Stats: Downloads / Rating (Count) / Likes">
-          <span title="Downloads"><i class="fas fa-download"></i> ${stats.downloadCount?.toLocaleString() || 0}</span>
-          <span title="Thumbs"><i class="fas fa-thumbs-up"></i> ${stats.thumbsUpCount?.toLocaleString() || 0}</span>
-          <span title="Collected"><i class="fas fa-archive"></i> ${stats.collectedCount?.toLocaleString() || 0}</span>
-          <span title="Buzz"><i class="fas fa-bolt"></i> ${stats.tippedAmountCount?.toLocaleString() || 0}</span>
-        </div>
-        ${tags.length > 0 ? `
-        <div class="civitai-search-tags" title="${tags.join(', ')}">
-          ${tags.slice(0, 5).map(tag => `<span class="civitai-search-tag">${tag}</span>`).join('')}
-          ${tags.length > 5 ? `<span class="civitai-search-tag">...</span>` : ''}
-        </div>
-        ` : ''}
-      </div>
-      <div class="civitai-search-actions">
-        <a href="https://civitai.com/models/${modelId}${primaryVersionId ? '?modelVersionId='+primaryVersionId : ''}" 
-           target="_blank" rel="noopener noreferrer" class="civitai-button small" 
-           title="Open on Civitai website">
-          View <i class="fas fa-external-link-alt"></i>
-        </a>
-        <div class="version-buttons-container">
-          ${versionButtonsHtml}
-          ${moreButtonHtml}
-        </div>
-        ${allVersionsHtml}
-      </div>
-    `;
-
-    fragment.appendChild(listItem);
-  });
-
-  ui.searchResultsContainer.innerHTML = '';
-  ui.searchResultsContainer.appendChild(fragment);
+  for (const hit of items) {
+    const el = renderHit(ui, hit, settings);
+    if (el) fragment.appendChild(el);
+  }
+  container.replaceChildren(fragment);
 }

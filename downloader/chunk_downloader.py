@@ -1,574 +1,829 @@
 # ================================================
-# File: downloader/chunk_downloader.py 
-# Multi-connection somehow still not working
+# File: downloader/chunk_downloader.py
 # ================================================
+"""Downloads one file, with several connections when the server allows it.
 
-import requests
+How a download runs:
+
+1. Resolve: GET the original URL with ``Range: bytes=0-0``, following redirects by hand.
+   The API key is sent only to Civitai hosts, never to the storage host the download
+   endpoint redirects to (a presigned Cloudflare R2 URL, which rejects HEAD and any
+   extra Authorization header). The same request tells us whether ranges work
+   (206 + Content-Range) and the real file size.
+2. Download into ``<final>.part`` (one connection) or ``<final>.parts/part_N`` (several),
+   checking every segment response is a 206 with the exact Content-Range we asked for.
+   A server that answers 200 to a range request makes us fall back to one connection.
+3. Verify the exact size and, when known, the SHA256, then ``os.replace`` the temp file
+   onto the final path. A failed download never touches an existing final file.
+
+Cancellation (``cancel()``) and internal failures both set ``_stop_event``; only
+``cancel()`` marks the download as cancelled by the user, so real errors keep their message.
+"""
+
+import email.utils
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import shutil
 import threading
 import time
-import shutil
 from pathlib import Path
-import os
-from typing import Optional, Dict, Tuple, Union, TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlsplit
 
-# Import manager type hint without circular dependency during type checking
+import requests
+
 if TYPE_CHECKING:
     from .manager import DownloadManager
 
-# Import config values
-from ..config import DEFAULT_CHUNK_SIZE, DOWNLOAD_TIMEOUT, HEAD_REQUEST_TIMEOUT
+from .. import config as _config
+
+DEFAULT_CHUNK_SIZE = getattr(_config, "DEFAULT_CHUNK_SIZE", 1024 * 1024)
+DOWNLOAD_TIMEOUT = getattr(_config, "DOWNLOAD_TIMEOUT", 60)
+HEAD_REQUEST_TIMEOUT = getattr(_config, "HEAD_REQUEST_TIMEOUT", 25)
+
+logger = logging.getLogger("civicomfy")
+
+# --- Civitai host check (contract: api/civitai.py provides is_civitai_host) ---
+_FALLBACK_CIVITAI_HOSTS = ("civitai.red", "civitai.com", "civitai.green")
+
+
+def _fallback_is_civitai_host(url_or_host: str) -> bool:
+    value = (url_or_host or "").strip().lower()
+    if not value:
+        return False
+    if "://" in value:
+        host = urlsplit(value).hostname or ""
+    else:
+        host = value.split("/")[0].split(":")[0]
+    host = host.rstrip(".")
+    return any(host == h or host.endswith("." + h) for h in _FALLBACK_CIVITAI_HOSTS)
+
+
+try:
+    from ..api.civitai import is_civitai_host  # type: ignore
+except Exception:  # B1's helper not there (yet): use the same rule locally
+    is_civitai_host = _fallback_is_civitai_host
+
+MAX_CONNECTIONS = 16
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNORECASE)
+
+
+def clamp_connections(value) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(MAX_CONNECTIONS, n))
+
+
+def parse_content_range(header: Optional[str]) -> Optional[Tuple[int, int, Optional[int]]]:
+    """'bytes 0-99/1234' -> (0, 99, 1234); total is None for '*'."""
+    if not header:
+        return None
+    m = _CONTENT_RANGE_RE.match(header)
+    if not m:
+        return None
+    total = None if m.group(3) == "*" else int(m.group(3))
+    return int(m.group(1)), int(m.group(2)), total
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(value)
+        return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        return None
+
+
+def _safe_url_for_log(url: str) -> str:
+    """Drops the query string (presigned signatures, tokens) from URLs we log."""
+    try:
+        parts = urlsplit(url)
+        return f"{parts.scheme}://{parts.netloc}{parts.path}"
+    except Exception:
+        return "<url>"
+
+
+class DownloadError(Exception):
+    """A download step failed. ``retryable`` errors may succeed on a later attempt."""
+
+    def __init__(self, message: str, *, retryable: bool = False, status: Optional[int] = None,
+                 retry_after: Optional[float] = None, refresh_url: bool = False):
+        super().__init__(message)
+        self.message = message
+        self.retryable = retryable
+        self.status = status
+        self.retry_after = retry_after
+        self.refresh_url = refresh_url
+
+    def __str__(self):
+        return self.message
+
+
+class _Stopped(Exception):
+    """Internal: the stop event fired (user cancel or another thread failed)."""
+
+
+class _RangeNotHonored(Exception):
+    """Internal: a range request did not get the exact 206 we asked for."""
+
+
+def _response_message(response: requests.Response) -> str:
+    """Short human-readable reason from an error response body (JSON, XML or text)."""
+    try:
+        raw = response.raw.read(4096, decode_content=True) if response.raw is not None else b""
+    except Exception:
+        try:
+            raw = response.content[:4096]
+        except Exception:
+            raw = b""
+    text = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw)
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            parts = []
+            for key in ("message", "error", "reason"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip() and val.strip() not in parts:
+                    parts.append(val.strip())
+            if parts:
+                return " - ".join(parts)[:300]
+    except ValueError:
+        pass
+    m = re.search(r"<Code>(.*?)</Code>", text)
+    if m:
+        msg = re.search(r"<Message>(.*?)</Message>", text)
+        return f"{m.group(1)}: {msg.group(1) if msg else ''}"[:300]
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:300]
+
+
+def classify_http_error(status: int, url: str, body_message: str = "",
+                        retry_after: Optional[float] = None) -> DownloadError:
+    """Maps an HTTP error status to a DownloadError with a message a user can act on."""
+    civitai = is_civitai_host(url)
+    detail = f" ({body_message})" if body_message else ""
+    lower = (body_message or "").lower()
+
+    if status == 401:
+        return DownloadError(
+            "Civitai requires you to be logged in to download this file (or the creator restricted downloads). "
+            "Add a valid Civitai API key in Civicomfy settings." + detail, status=status)
+    if status == 403:
+        if civitai:
+            if "scope" in lower:
+                msg = ("Your Civitai API key does not have the required scope. Create a key with the "
+                       "'ModelsRead' permission in your Civitai account settings.")
+            elif "early access" in lower or "early-access" in lower or "earlyaccess" in lower:
+                msg = "This model version is in Early Access on Civitai and can't be downloaded yet without buying access."
+            elif "scan" in lower:
+                msg = "Civitai blocked this file because it did not pass the safety scan."
+            elif any(k in lower for k in ("no-access", "no access", "purchase", "paid", "buy", "membership")):
+                msg = "This model requires paid access on Civitai (you don't have access with this account)."
+            else:
+                msg = "Civitai denied access to this file (403)."
+            return DownloadError(msg + detail, status=status)
+        # Storage host: usually an expired or invalid presigned link -> get a fresh one.
+        return DownloadError(f"Storage server refused the request (403){detail}; the download link may have expired.",
+                             status=status, retryable=True, refresh_url=True)
+    if status == 404:
+        return DownloadError("File not found (404)." + (" Civitai says: " + body_message if body_message and civitai else ""),
+                             status=status)
+    if status == 410:
+        return DownloadError("This model version has been archived on Civitai and can no longer be downloaded (410).",
+                             status=status)
+    if status == 416:
+        return DownloadError("The server rejected the requested byte range (416).", status=status)
+    if status == 429:
+        return DownloadError("Rate limited by " + ("Civitai" if civitai else "the server") + " (429).",
+                             status=status, retryable=True, retry_after=retry_after)
+    if status == 400 and not civitai:
+        return DownloadError(f"Storage server rejected the request (400){detail}.", status=status,
+                             retryable=True, refresh_url=True)
+    if status == 408 or status >= 500:
+        return DownloadError(f"Server error ({status}){detail}.", status=status, retryable=True, retry_after=retry_after)
+    return DownloadError(f"HTTP error {status}{detail}.", status=status)
+
 
 class ChunkDownloader:
-    """Handles downloading files in chunks using multiple connections or fallback."""
-    # Constants
+    """Downloads one URL to ``output_path`` (multi-connection when possible)."""
+
     STATUS_UPDATE_INTERVAL = 0.5
-    HEAD_REQUEST_TIMEOUT = HEAD_REQUEST_TIMEOUT
-    DOWNLOAD_TIMEOUT = DOWNLOAD_TIMEOUT
-    MIN_SIZE_FOR_MULTI_MB = 100  # Minimum file size for multi-connection download
+    HEAD_REQUEST_TIMEOUT = HEAD_REQUEST_TIMEOUT  # used as the probe timeout
+    DOWNLOAD_TIMEOUT = DOWNLOAD_TIMEOUT          # read timeout for data requests
+    CONNECT_TIMEOUT = 15
+    MIN_SIZE_FOR_MULTI = 32 * 1024 * 1024        # below this a single connection is used
+    MIN_SEGMENT_SIZE = 4 * 1024 * 1024
+    MAX_ATTEMPTS = 6                             # per segment / per single download
+    MAX_URL_REFRESHES = 3
+    MAX_REDIRECTS = 10
+    BACKOFF_BASE = 1.0
+    BACKOFF_CAP = 30.0
+    MAX_RETRY_AFTER = 300.0
 
     def __init__(self, url: str, output_path: str, num_connections: int = 4,
                  chunk_size: int = DEFAULT_CHUNK_SIZE, manager: 'DownloadManager' = None,
                  download_id: str = None, api_key: Optional[str] = None,
-                 known_size: Optional[int] = None):
-        # URLs
+                 known_size: Optional[int] = None, expected_sha256: Optional[str] = None):
+        if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+            raise ValueError("Download URL must be an http(s) URL")
         self.initial_url = url
-        self.url = url
-        
-        # Paths
+        self.url = url  # resolved (possibly presigned) URL
+
         self.output_path = Path(output_path)
-        self.temp_dir = self.output_path.parent / f".{self.output_path.name}.parts_{download_id or int(time.time())}"
-        
-        # Download configuration
-        self.num_connections = max(1, num_connections)
-        self.chunk_size = chunk_size
+        self.temp_file = self.output_path.with_name(self.output_path.name + ".part")
+        self.parts_dir = self.output_path.with_name(self.output_path.name + ".parts")
+        # Kept for callers that used the old attribute name.
+        self.temp_dir = self.parts_dir
+
+        self.num_connections = clamp_connections(num_connections)
+        self.chunk_size = max(64 * 1024, int(chunk_size or DEFAULT_CHUNK_SIZE))
         self.manager = manager
-        self.download_id = download_id
-        self.api_key = api_key
-        self.known_size = known_size if known_size and known_size > 0 else None
-        
-        # Download state
-        self.total_size = self.known_size or 0
+        self.download_id = download_id or "N/A"
+        self.api_key = api_key or None
+        self.size_hint = int(known_size) if isinstance(known_size, (int, float)) and known_size > 0 else None
+        self.expected_sha256 = (expected_sha256 or "").strip().lower() or None
+
+        # State
+        self.total_size = 0           # exact size from the server, 0 = unknown
+        self.supports_ranges = False
         self.downloaded = 0
         self.connection_type = "N/A"
-        self.error = None
-        
-        # Thread management
-        self.threads = []
+        self.error: Optional[str] = None
+        self.sha256: Optional[str] = None
+        self.cancel_reason: Optional[str] = None
+
         self.lock = threading.Lock()
-        self.cancel_event = threading.Event()
-        self.part_files = []
-        
-        # Performance tracking
-        self._start_time = 0
-        self._last_update_time = 0
+        self._resolve_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._user_cancelled = threading.Event()
+        self._responses: set = set()
+        self.threads: List[threading.Thread] = []
+        self._seg_done: List[int] = []
+        self._range_not_honored = False
+        self._url_refreshes = 0
+
+        self._start_time = 0.0
+        self._last_update_time = 0.0
         self._last_downloaded_bytes = 0
-        self._speed = 0
+        self._speed = 0.0
 
-    def _get_request_headers(self, add_range: Optional[str] = None) -> Dict[str, str]:
-        """Constructs request headers with optional auth and range."""
-        headers = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        if add_range:
-            headers['Range'] = add_range
-        return headers
-
+    # ------------------------------------------------------------------ control
     @property
     def is_cancelled(self) -> bool:
-        """Check if download has been cancelled."""
-        return self.cancel_event.is_set()
+        """True only when the user (or shutdown) cancelled the download."""
+        return self._user_cancelled.is_set()
 
-    def cancel(self):
-        """Signal the download to cancel."""
-        if not self.is_cancelled:
-            print(f"[Downloader {self.download_id or 'N/A'}] Cancellation requested by user.")
-            self.cancel_event.set()
-            self.error = "Download cancelled by user"
-            if self.manager and self.download_id:
-                self.manager._update_download_status(self.download_id, status="cancelled", error=self.error)
+    @property
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set()
 
-    def _cleanup_temp(self, success: bool):
-        """Remove temporary directory and potentially the output file."""
-        # Clean up temp directory
-        if self.temp_dir.exists():
-            try:
-                shutil.rmtree(self.temp_dir)
-            except Exception as e:
-                print(f"[Downloader {self.download_id}] Warning: Could not remove temp directory {self.temp_dir}: {e}")
+    def cancel(self, reason: Optional[str] = None):
+        """Cancels the download. Does not overwrite a real error, does not call the manager."""
+        if not self._user_cancelled.is_set():
+            self.cancel_reason = reason or "Cancelled by user"
+            logger.info("[Downloader %s] Cancellation requested.", self.download_id)
+            self._user_cancelled.set()
+        self._stop()
 
-        # Remove output file if download failed
-        if not success and self.output_path.exists():
-            try:
-                self.output_path.unlink()
-                print(f"[Downloader {self.download_id}] Removed incomplete/failed output file: {self.output_path}")
-            except Exception as e:
-                print(f"[Downloader {self.download_id}] Warning: Could not remove incomplete output file {self.output_path}: {e}")
-
-    def _get_range_support_and_url(self) -> Tuple[str, bool]:
-        """Check for range support and get final URL after redirects."""
-        final_url = self.initial_url
-        supports_ranges = False
-        
-        try:
-            request_headers = self._get_request_headers()
-            
-            print(f"[Downloader {self.download_id}] Checking range support/redirects for: {self.initial_url} (Timeout: {self.HEAD_REQUEST_TIMEOUT}s)")
-            response = requests.head(
-                self.initial_url,
-                allow_redirects=True,
-                timeout=self.HEAD_REQUEST_TIMEOUT,
-                headers=request_headers
-            )
-            response.raise_for_status()
-
-            # Update URL after redirects
-            final_url = response.url
-            self.url = final_url
-
-            # Check range support
-            accept_ranges = response.headers.get('accept-ranges', 'none').lower()
-            supports_ranges = accept_ranges == 'bytes'
-
-            # Get file size if not already known
-            if self.total_size <= 0:
-                head_size = int(response.headers.get('Content-Length', 0))
-                if head_size > 0:
-                    self.total_size = head_size
-                    print(f"[Downloader {self.download_id}] Got file size from HEAD: {self.total_size} bytes")
-            
-            print(f"[Downloader {self.download_id}] HEAD Check OK - Final URL: {final_url}, Range Support: {supports_ranges}")
-            return final_url, supports_ranges
-            
-        except requests.exceptions.Timeout:
-            print(f"[Downloader {self.download_id}] Warning: HEAD request timed out. Proceeding with Single connection.")
-            return self.initial_url, False
-            
-        except requests.exceptions.RequestException as e:
-            http_error_details = ""
-            if hasattr(e, 'response') and e.response is not None:
-                status_code = e.response.status_code
-                http_error_details = f" (Status Code: {status_code})"
-            print(f"[Downloader {self.download_id}] Warning: HEAD request failed{http_error_details}. Proceeding with Single connection.")
-            return self.initial_url, False
-            
-        except Exception as e:
-            print(f"[Downloader {self.download_id}] Warning: Unexpected error during HEAD request: {e}. Proceeding with Single connection.")
-            return self.initial_url, False
-
-    def _update_progress(self, chunk_len: int):
-        """Thread-safe update of download progress and speed calculation."""
+    def _stop(self):
+        self._stop_event.set()
         with self.lock:
-            self.downloaded += chunk_len
-            current_time = time.monotonic()
-            time_diff = current_time - self._last_update_time
-
-            # Update speed and notify manager periodically
-            if time_diff >= self.STATUS_UPDATE_INTERVAL or self.downloaded == self.total_size:
-                progress = min((self.downloaded / self.total_size) * 100, 100.0) if self.total_size > 0 else 0
-
-                # Calculate speed
-                if time_diff > 0:
-                    bytes_diff = self.downloaded - self._last_downloaded_bytes
-                    self._speed = bytes_diff / time_diff
-
-                self._last_update_time = current_time
-                self._last_downloaded_bytes = self.downloaded
-
-                if self.manager and self.download_id:
-                    self.manager._update_download_status(
-                        self.download_id,
-                        progress=progress,
-                        speed=self._speed,
-                        status="downloading"
-                    )
-
-    def download_segment(self, segment_index: int, start_byte: int, end_byte: int):
-        """Downloads a specific segment of the file."""
-        part_file_path = self.temp_dir / f"part_{segment_index}"
-        request_headers = self._get_request_headers(add_range=f'bytes={start_byte}-{end_byte}')
-        retries = 3
-        
-        for current_try in range(retries):
-            if self.is_cancelled:
-                print(f"[Downloader {self.download_id}] Segment {segment_index} cancelled before request (Try {current_try+1}).")
-                # Ensure error is set if not already
-                if not self.error: self.error = "Cancelled during segment download"
-                return 
-                
-            response = None
+            responses = list(self._responses)
+        for resp in responses:  # unblock threads waiting on a socket read
             try:
-                response = requests.get(self.url, headers=request_headers, stream=True, timeout=self.DOWNLOAD_TIMEOUT)
-                response.raise_for_status()
+                resp.close()
+            except Exception:
+                pass
 
-                bytes_written_this_segment = 0
-                with open(part_file_path, 'wb') as f:
-                    for chunk in response.iter_content(self.chunk_size):
-                        if self.is_cancelled:
-                            print(f"[Downloader {self.download_id}] Segment {segment_index} cancelled mid-stream.")
-                            # Ensure error is set if not already
-                            if not self.error: self.error = "Cancelled during segment download"
-                            
-                            
-                        if chunk:
-                            bytes_written = f.write(chunk)
-                            bytes_written_this_segment += bytes_written
-                            self._update_progress(bytes_written)
+    def _fail(self, message: str):
+        """Records the first real error and stops every other thread."""
+        with self.lock:
+            if self.error is None:
+                self.error = message
+        logger.warning("[Downloader %s] %s", self.download_id, message)
+        self._stop()
 
-                # Verify segment size
-                expected_size = (end_byte - start_byte) + 1
-                if bytes_written_this_segment != expected_size:
-                    if response:
-                        response.close()
-                    raise ValueError(f"Size mismatch. Expected {expected_size}, got {bytes_written_this_segment}")
+    def _check_stop(self):
+        if self._stop_event.is_set():
+            raise _Stopped()
 
-                return  # Success
+    def _backoff(self, attempt: int, retry_after: Optional[float] = None) -> bool:
+        """Waits before the next attempt. Returns False if stopped while waiting."""
+        if retry_after is not None:
+            delay = min(self.MAX_RETRY_AFTER, max(1.0, retry_after))
+        else:
+            delay = min(self.BACKOFF_CAP, self.BACKOFF_BASE * (2 ** max(0, attempt - 1)))
+        return not self._stop_event.wait(delay)
 
-            
-            except (requests.exceptions.RequestException, ValueError) as e:
-                # Handle HTTP status codes
-                status_code = None
-                error_msg_detail = f"{e}"
-                
-                if isinstance(e, requests.exceptions.RequestException) and hasattr(e, 'response') and e.response is not None:
-                    status_code = e.response.status_code
-                    if status_code == 401: 
-                        error_msg_detail += " (Unauthorized)"
-                    elif status_code == 403: 
-                        error_msg_detail += " (Forbidden)"
-                    elif status_code == 416:
-                        error_msg_detail += " (Range Not Satisfiable)"
-                        self.error = f"Segment {segment_index} failed: {error_msg_detail}"
-                        self.cancel()
-                        return
+    # ------------------------------------------------------------------ HTTP
+    def _headers_for(self, url: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {"Accept-Encoding": "identity"}
+        if extra:
+            headers.update(extra)
+        if self.api_key and is_civitai_host(url):
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
-                print(f"[Downloader {self.download_id}] Warning: Segment {segment_index} failed (Try {current_try+1}/{retries}): {error_msg_detail}")
-                
-                if current_try >= retries - 1:  # Last attempt failed
-                    self.error = f"Segment {segment_index} failed after {retries} attempts: {error_msg_detail}"
-                    self.cancel()
-                    return
-                    
-                # Exponential backoff before retry
-                time.sleep(min(2 ** current_try, 10))
-                
-            except Exception as e:
-                self.error = f"Segment {segment_index} critical error: {e}"
-                print(f"[Downloader {self.download_id}] Error: {self.error}")
-                self.cancel()
+    def _open(self, url: str, extra_headers: Optional[Dict[str, str]] = None,
+              read_timeout: Optional[float] = None) -> Tuple[requests.Response, str]:
+        """GET following redirects by hand so Authorization only goes to Civitai hosts."""
+        current = url
+        timeout = (self.CONNECT_TIMEOUT, read_timeout or self.DOWNLOAD_TIMEOUT)
+        for _ in range(self.MAX_REDIRECTS + 1):
+            self._check_stop()
+            resp = requests.get(current, headers=self._headers_for(current, extra_headers),
+                                stream=True, allow_redirects=False, timeout=timeout)
+            if resp.status_code in _REDIRECT_CODES and resp.headers.get("Location"):
+                nxt = urljoin(current, resp.headers["Location"])
+                resp.close()
+                if not nxt.lower().startswith(("http://", "https://")):
+                    raise DownloadError("Download redirected to an unsupported URL scheme.")
+                current = nxt
+                continue
+            return resp, current
+        raise DownloadError("Too many redirects while resolving the download URL.")
+
+    def _raise_for_status(self, resp: requests.Response, url: str):
+        if resp.status_code < 400:
+            return
+        message = _response_message(resp)
+        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+        raise classify_http_error(resp.status_code, url, message, retry_after)
+
+    def _track(self, resp: requests.Response):
+        with self.lock:
+            self._responses.add(resp)
+
+    def _untrack(self, resp: requests.Response):
+        with self.lock:
+            self._responses.discard(resp)
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ progress
+    def _report(self, **fields):
+        if self.manager is not None and self.download_id:
+            try:
+                self.manager._update_download_status(self.download_id, **fields)
+            except Exception as e:  # never let UI bookkeeping kill a download
+                logger.debug("[Downloader %s] status update failed: %s", self.download_id, e)
+
+    def _add_progress(self, n: int, force: bool = False):
+        report = None
+        with self.lock:
+            self.downloaded += n
+            now = time.monotonic()
+            dt = now - self._last_update_time
+            if force or dt >= self.STATUS_UPDATE_INTERVAL:
+                if dt > 0:
+                    self._speed = max(0.0, (self.downloaded - self._last_downloaded_bytes) / dt)
+                self._last_update_time = now
+                self._last_downloaded_bytes = self.downloaded
+                size = self.total_size or self.size_hint or 0
+                progress = min(99.9, self.downloaded * 100.0 / size) if size > 0 else 0.0
+                report = (progress, self._speed)
+        if report is not None:
+            self._report(progress=report[0], speed=report[1])
+
+    def _reset_progress(self, value: int = 0):
+        with self.lock:
+            self.downloaded = value
+            self._last_downloaded_bytes = value
+            self._last_update_time = time.monotonic()
+
+    # ------------------------------------------------------------------ resolve / probe
+    def _resolve_and_probe(self):
+        """Resolves redirects once and learns range support + exact size."""
+        attempt = 0
+        while True:
+            self._check_stop()
+            attempt += 1
+            try:
+                resp, final = self._open(self.initial_url, {"Range": "bytes=0-0"},
+                                         read_timeout=self.HEAD_REQUEST_TIMEOUT)
+                try:
+                    self._raise_for_status(resp, final)
+                    self.url = final
+                    if resp.status_code == 206:
+                        cr = parse_content_range(resp.headers.get("Content-Range"))
+                        if cr and cr[0] == 0 and cr[2]:
+                            self.supports_ranges = True
+                            self.total_size = cr[2]
+                        else:
+                            self.supports_ranges = False
+                            self.total_size = 0
+                    else:
+                        self.supports_ranges = False
+                        try:
+                            self.total_size = max(0, int(resp.headers.get("Content-Length", 0)))
+                        except ValueError:
+                            self.total_size = 0
+                finally:
+                    resp.close()
+                logger.info("[Downloader %s] Resolved %s -> %s (ranges: %s, size: %s)", self.download_id,
+                            _safe_url_for_log(self.initial_url), _safe_url_for_log(self.url),
+                            self.supports_ranges, self.total_size or "unknown")
+                if self.total_size:
+                    self._report(total_size=self.total_size)
                 return
-                
+            except DownloadError as e:
+                if not e.retryable or attempt >= self.MAX_ATTEMPTS:
+                    raise
+                logger.warning("[Downloader %s] Resolve attempt %d failed: %s", self.download_id, attempt, e)
+                if not self._backoff(attempt, e.retry_after):
+                    raise _Stopped()
+            except requests.RequestException as e:
+                if self.is_stopped:
+                    raise _Stopped()
+                if attempt >= self.MAX_ATTEMPTS:
+                    raise DownloadError(f"Could not reach the download server: {type(e).__name__}: {e}")
+                logger.warning("[Downloader %s] Resolve attempt %d failed: %s", self.download_id, attempt, type(e).__name__)
+                if not self._backoff(attempt):
+                    raise _Stopped()
+
+    def _refresh_url(self, stale_url: str):
+        """Gets a fresh presigned URL (they expire) unless another thread already did."""
+        with self._resolve_lock:
+            if self.url != stale_url:
+                return
+            if self.url == self.initial_url or self._url_refreshes >= self.MAX_URL_REFRESHES:
+                return
+            self._url_refreshes += 1
+            try:
+                resp, final = self._open(self.initial_url, {"Range": "bytes=0-0"}, read_timeout=self.HEAD_REQUEST_TIMEOUT)
+            except requests.RequestException as e:
+                logger.warning("[Downloader %s] Could not refresh the download URL: %s", self.download_id, type(e).__name__)
+                return
+            try:
+                self._raise_for_status(resp, final)
+                if resp.status_code == 206:
+                    cr = parse_content_range(resp.headers.get("Content-Range"))
+                    if self.total_size and cr and cr[2] and cr[2] != self.total_size:
+                        raise DownloadError("The remote file changed size during the download.")
+                self.url = final
+                logger.info("[Downloader %s] Refreshed download URL.", self.download_id)
             finally:
-                if response:
-                    response.close()
+                resp.close()
 
-    def merge_parts(self) -> bool:
-        """Merges all downloaded part files into the final output file."""
-        print(f"[Downloader {self.download_id}] Merging {len(self.part_files)} parts for {self.output_path.name}...")
-        
-        # Check if we have parts to merge
-        if not self.part_files:
-            if self.is_cancelled:
-                self.error = self.error or "Cancelled before any parts downloaded."
-            elif not self.error:
-                self.error = "No part files were created to merge."
-            print(f"[Downloader {self.download_id}] Error during merge: {self.error}")
-            return False
-            
-        try:
-            # Sort part files numerically
-            sorted_part_files = sorted(self.part_files, key=lambda p: int(p.name.split('_')[-1]))
-
-            with open(self.output_path, 'wb') as outfile:
-                for part_file in sorted_part_files:
-                    # Check if part exists
-                    if not part_file.exists():
-                        if self.is_cancelled:
-                            self.error = self.error or "Cancelled during download, a part file is missing."
-                        elif not self.error:
-                            self.error = f"Merge failed, required part file is missing: {part_file}."
-                        print(f"[Downloader {self.download_id}] Warning: Aborting merge. Missing part: {part_file.name}.")
-                        return False
-
-                    # Copy part data to output file
-                    try:
-                        with open(part_file, 'rb') as infile:
-                            shutil.copyfileobj(infile, outfile, length=1024*1024*2)  # 2MB buffer
-                    except Exception as copy_e:
-                        self.error = f"Error copying data from part {part_file.name} during merge: {copy_e}"
-                        print(f"[Downloader {self.download_id}] Error: {self.error}")
-                        return False
-
-            print(f"[Downloader {self.download_id}] Merging complete.")
-            
-            # Verify final file size
-            final_size = self.output_path.stat().st_size
-            if self.total_size > 0 and abs(final_size - self.total_size) > 1:
-                self.error = f"Merged size ({final_size}) differs significantly from expected ({self.total_size}). File may be corrupt."
-                print(f"[Downloader {self.download_id}] Error: {self.error}")
-                return False
-            elif self.total_size > 0 and final_size != self.total_size:
-                print(f"[Downloader {self.download_id}] Warning: Final merged size ({final_size}) differs slightly from expected ({self.total_size}).")
-
-            return True
-
-        except Exception as e:
-            self.error = f"Failed to merge parts: {e}"
-            print(f"[Downloader {self.download_id}] Error: {self.error}")
-            return False
-
-    def fallback_download(self) -> bool:
-        """Fallback to standard single-connection download."""
-        self.connection_type = "Single"
-        if self.manager and self.download_id:
-            self.manager._update_download_status(self.download_id, connection_type=self.connection_type, status="downloading")
-
-        print(f"[Downloader {self.download_id}] Using standard single-connection download for {self.output_path.name}...")
-        
-        self._start_time = self._start_time or time.monotonic()
-        self._last_update_time = self._start_time
-        self._last_downloaded_bytes = 0
-        self.downloaded = 0
-        
-        response = None
-        
-        try:
-            request_headers = self._get_request_headers()
-            response = requests.get(self.url, stream=True, timeout=self.DOWNLOAD_TIMEOUT, 
-                                    allow_redirects=True, headers=request_headers)
-            response.raise_for_status()
-
-            # Update URL after potential redirects
-            final_get_url = response.url
-            if final_get_url != self.url:
-                print(f"[Downloader {self.download_id}] URL redirected during GET to: {final_get_url}")
-                self.url = final_get_url
-
-            # Get/confirm file size
-            if self.total_size <= 0:
-                get_size = int(response.headers.get('Content-Length', 0))
-                if get_size > 0:
-                    self.total_size = get_size
-                    print(f"[Downloader {self.download_id}] Obtained file size via fallback GET: {self.total_size}")
-                else:
-                    print(f"[Downloader {self.download_id}] Warning: File size unknown. Progress may be inaccurate.")
-
-            # Ensure output directory exists
-            self.output_path.parent.mkdir(parents=True, exist_ok=True)
-
-            with open(self.output_path, 'wb') as f:
-                for chunk in response.iter_content(self.chunk_size):
-                    if self.is_cancelled:
-                        print(f"[Downloader {self.download_id}] Fallback download cancelled.")
-                        return False
-                    if chunk:
-                        bytes_written = f.write(chunk)
-                        self._update_progress(bytes_written)
-
-                    
-
-            # Verify download size if known
-            if self.total_size > 0 and self.downloaded != self.total_size and not self.error:
-                print(f"[Downloader {self.download_id}] Warning: Size mismatch. Expected {self.total_size}, got {self.downloaded}.")
-
-            print(f"[Downloader {self.download_id}] Fallback download completed.")
-            return not self.error
-
-        except requests.exceptions.RequestException as e:
-            error_msg_detail = f"{e}"
-            if hasattr(e, 'response') and e.response is not None:
-                status_code = e.response.status_code
-                if status_code == 401: 
-                    error_msg_detail += " (Unauthorized - Check API Key?)"
-                elif status_code == 403: 
-                    error_msg_detail += " (Forbidden - Permissions Issue?)"
-            
-            if not self.error:
-                self.error = f"Fallback download failed: {error_msg_detail}"
-            print(f"[Downloader {self.download_id}] Error during fallback download: {self.error}")
-            return False
-            
-        except Exception as e:
-            if not self.error:
-                self.error = f"Fallback download failed: {e}"
-            print(f"[Downloader {self.download_id}] Error during fallback download: {self.error}")
-            return False
-            
-        finally:
-            if response:
-                response.close()
-
+    # ------------------------------------------------------------------ main
     def download(self) -> bool:
-        """Main download method that chooses between multi-connection or fallback approach."""
+        """Runs the download. Returns True only when the verified file is in place."""
         self._start_time = time.monotonic()
-        self.downloaded = 0
-        self.error = None
-        self.threads = []
-        self.part_files = []
+        self._last_update_time = self._start_time
         success = False
-
-        # Clean up any existing temp directory
-        if self.temp_dir.exists():
-            print(f"[Downloader {self.download_id}] Warning: Removing leftover temp directory: {self.temp_dir}")
-            self._cleanup_temp(success=False)
-
-        # Check range support and get final URL
-        final_url, supports_ranges = self._get_range_support_and_url()
-        
-        # Decide on download strategy
-        use_multi_connection = False
-        if supports_ranges and self.num_connections > 1 and self.total_size > 0:
-            if self.total_size > self.MIN_SIZE_FOR_MULTI_MB * 1024 * 1024:
-                use_multi_connection = True
-            else:
-                print(f"[Downloader {self.download_id}] File size ({self.total_size / (1024*1024):.2f} MB) below threshold for multi-connection.")
-        
-        expected_final_size = self.total_size
-
         try:
-            if use_multi_connection:
-                # Multi-connection download approach
-                success = self._do_multi_connection_download()
+            self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            self._cleanup_temp()  # stale temp from an earlier, interrupted run of the same target
+            self._resolve_and_probe()
+
+            use_multi = (self.supports_ranges and self.num_connections > 1
+                         and self.total_size >= self.MIN_SIZE_FOR_MULTI)
+            if use_multi:
+                try:
+                    self._download_multi()
+                except _RangeNotHonored:
+                    if self.is_cancelled:
+                        raise _Stopped()
+                    logger.warning("[Downloader %s] Server did not honour range requests; "
+                                   "falling back to a single connection.", self.download_id)
+                    self._cleanup_temp()
+                    self._stop_event.clear()
+                    if self.is_cancelled:  # cancel() sets this before the stop event
+                        raise _Stopped()
+                    self.supports_ranges = False
+                    self._reset_progress(0)
+                    self._download_single()
             else:
-                # Single connection fallback
-                reason = "Range requests not supported" if not supports_ranges else \
-                         "Single connection requested" if self.num_connections <= 1 else \
-                         "File size unknown or too small"
-                print(f"[Downloader {self.download_id}] ({reason}). Using fallback single-connection download.")
-                success = self.fallback_download()
-                expected_final_size = self.total_size
-                
-                if not success and not self.error:
-                    self.error = "Single connection download failed."
+                if self.num_connections > 1:
+                    why = ("server does not support ranges" if not self.supports_ranges else
+                           "file size unknown" if not self.total_size else "small file")
+                    logger.info("[Downloader %s] Using one connection (%s).", self.download_id, why)
+                self._download_single()
 
-        except KeyboardInterrupt:
-            print(f"[Downloader {self.download_id}] Interrupted! Signalling cancellation.")
-            self.cancel()
-            if not self.error: 
-                self.error = "Download interrupted by user."
-            success = False
-            
+            self._finalize()
+            success = True
+            return True
+        except _Stopped:
+            if not self.error and not self.is_cancelled:
+                self.error = "Download stopped."
+            return False
+        except DownloadError as e:
+            with self.lock:
+                if self.error is None:
+                    self.error = str(e)
+            logger.warning("[Downloader %s] Failed: %s", self.download_id, self.error)
+            return False
         except Exception as e:
-            import traceback
-            print(f"--- Critical Error in Download {self.download_id} ('{self.output_path.name}') ---")
-            traceback.print_exc()
-            print("--- End Error ---")
-            
-            if not self.error:
-                self.error = f"Unexpected download error: {str(e)}"
-            
-            success = False
-            if not self.is_cancelled: 
-                self.cancel()
-
+            logger.exception("[Downloader %s] Unexpected error", self.download_id)
+            with self.lock:
+                if self.error is None:
+                    self.error = f"Unexpected download error: {type(e).__name__}: {e}"
+            return False
         finally:
-            # Cleanup and final status update
-            self._cleanup_temp(success=success and not self.is_cancelled and not self.error)
+            if not success:
+                self._stop()
+            self._join_threads()
+            if not success:
+                self._cleanup_temp()
+            self._speed = 0.0
 
-            if self.manager and self.download_id:
-                final_status = "completed" if success else ("cancelled" if self.is_cancelled else "failed")
-                final_progress = 100.0 if success else ((self.downloaded / self.total_size * 100) if self.total_size > 0 else 0)
-                
-                self.manager._update_download_status(
-                    self.download_id,
-                    status=final_status,
-                    progress=min(100.0, final_progress),
-                    speed=0,
-                    error=self.error,
-                    connection_type=self.connection_type
-                )
+    def _join_threads(self):
+        for t in self.threads:
+            if t.is_alive() and t is not threading.current_thread():
+                t.join()
 
-        return success and not self.error and not self.is_cancelled
-
-    def _do_multi_connection_download(self) -> bool:
-        """Handle multi-connection download process."""
-        self.connection_type = f"Multi ({self.num_connections})"
-        if self.manager and self.download_id:
-            self.manager._update_download_status(self.download_id, connection_type=self.connection_type, status="downloading")
-
-        print(f"[Downloader {self.download_id}] Starting multi-connection download for {self.output_path.name} "
-              f"({self.total_size / (1024 * 1024):.2f} MB) using {self.num_connections} connections.")
-
-        # Create temp directory
+    def _cleanup_temp(self):
+        """Removes our temp artifacts. Never touches the final output file."""
         try:
-            if self.temp_dir.exists(): 
-                shutil.rmtree(self.temp_dir)
-            self.temp_dir.mkdir(parents=True)
-        except Exception as e:
-            self.error = f"Failed to create temp directory: {e}"
-            print(f"[Downloader {self.download_id}] Error: {self.error}")
-            return False
+            if self.temp_file.is_file():
+                self.temp_file.unlink()
+        except OSError as e:
+            logger.warning("[Downloader %s] Could not remove %s: %s", self.download_id, self.temp_file, e)
+        try:
+            if self.parts_dir.is_dir():
+                shutil.rmtree(self.parts_dir)
+        except OSError as e:
+            logger.warning("[Downloader %s] Could not remove %s: %s", self.download_id, self.parts_dir, e)
 
-        # Calculate segments
-        segment_size = self.total_size // self.num_connections
-        
-        # Handle small files with many connections
-        if segment_size == 0 and self.total_size > 0:
-            segment_size = self.total_size // min(self.num_connections, self.total_size) if self.total_size >= self.num_connections else self.total_size
-            if segment_size == 0:
-                segment_size = self.total_size
-                self.num_connections = 1
-                print(f"[Downloader {self.download_id}] Warning: Forcing single connection for very small file.")
-                return self.fallback_download()
+    def _finalize(self):
+        """Exact size + SHA256 check, then atomically move the temp file into place."""
+        if not self.temp_file.is_file():
+            raise DownloadError("Downloaded data is missing (temp file not found).")
+        actual = self.temp_file.stat().st_size
+        if self.total_size and actual != self.total_size:
+            raise DownloadError(f"Size mismatch: expected {self.total_size} bytes, got {actual}.")
+        if actual == 0:
+            raise DownloadError("The server returned an empty file.")
+        if not self.total_size and self.size_hint and abs(actual - self.size_hint) > max(1024 * 1024, self.size_hint * 0.05):
+            logger.warning("[Downloader %s] Size %d differs from Civitai's estimate %d.", self.download_id, actual, self.size_hint)
+        if self.expected_sha256:
+            if not self.sha256:
+                self.sha256 = self._hash_file(self.temp_file)
+            if self.sha256.lower() != self.expected_sha256:
+                raise DownloadError(
+                    f"SHA256 mismatch: expected {self.expected_sha256[:16]}..., got {self.sha256[:16]}... "
+                    "The downloaded file was discarded.")
+        self._check_stop()
+        os.replace(self.temp_file, self.output_path)
+        self._report(progress=100.0, speed=0.0)
+        logger.info("[Downloader %s] Saved %s (%d bytes%s).", self.download_id, self.output_path.name, actual,
+                    ", SHA256 verified" if self.expected_sha256 else "")
 
-        # Create segments
+    def _hash_file(self, path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                self._check_stop()
+                h.update(block)
+        return h.hexdigest()
+
+    # ------------------------------------------------------------------ single connection
+    def _download_single(self):
+        self.connection_type = "Single"
+        self._report(connection_type=self.connection_type)
+        hasher = hashlib.sha256()
+        written = 0
+        attempt = 0
+        open(self.temp_file, "wb").close()
+
+        while True:
+            self._check_stop()
+            attempt += 1
+            extra = {}
+            resume = written > 0 and self.supports_ranges and self.total_size > 0
+            if resume:
+                extra["Range"] = f"bytes={written}-"
+            elif written > 0:  # cannot resume: start over
+                written = 0
+                hasher = hashlib.sha256()
+                open(self.temp_file, "wb").close()
+                self._reset_progress(0)
+            url_used = self.url
+            resp = None
+            try:
+                resp, final = self._open(url_used, extra)
+                self._track(resp)
+                self._raise_for_status(resp, final)
+                if resume:
+                    cr = parse_content_range(resp.headers.get("Content-Range")) if resp.status_code == 206 else None
+                    if not cr or cr[0] != written:
+                        # Server sent the whole file (or something else): restart from zero.
+                        written = 0
+                        hasher = hashlib.sha256()
+                        open(self.temp_file, "wb").close()
+                        self._reset_progress(0)
+                        if resp.status_code != 200:
+                            raise DownloadError("Server sent an unexpected range while resuming.", retryable=True)
+                elif not self.total_size and resp.status_code == 200:
+                    try:
+                        self.total_size = max(0, int(resp.headers.get("Content-Length", 0)))
+                    except ValueError:
+                        self.total_size = 0
+                    if self.total_size:
+                        self._report(total_size=self.total_size)
+
+                with open(self.temp_file, "ab") as f:
+                    for chunk in resp.iter_content(self.chunk_size):
+                        self._check_stop()
+                        if not chunk:
+                            continue
+                        if self.total_size and written + len(chunk) > self.total_size:
+                            raise DownloadError(f"Server sent more data than expected ({self.total_size} bytes).")
+                        f.write(chunk)
+                        hasher.update(chunk)
+                        written += len(chunk)
+                        self._add_progress(len(chunk))
+                if self.total_size and written < self.total_size:
+                    raise DownloadError(f"Connection closed early ({written} of {self.total_size} bytes).", retryable=True)
+                self.sha256 = hasher.hexdigest()
+                return
+            except _Stopped:
+                raise
+            except DownloadError as e:
+                if self.is_stopped:
+                    raise _Stopped()
+                if not e.retryable or attempt >= self.MAX_ATTEMPTS:
+                    raise
+                logger.warning("[Downloader %s] Attempt %d failed: %s", self.download_id, attempt, e)
+                if e.refresh_url:
+                    self._refresh_url(url_used)
+                if not self._backoff(attempt, e.retry_after):
+                    raise _Stopped()
+            except (requests.RequestException, ConnectionError, TimeoutError) as e:
+                if self.is_stopped:
+                    raise _Stopped()
+                if attempt >= self.MAX_ATTEMPTS:
+                    raise DownloadError(f"Network error after {attempt} attempts: {type(e).__name__}: {e}")
+                logger.warning("[Downloader %s] Attempt %d network error: %s", self.download_id, attempt, type(e).__name__)
+                if not self._backoff(attempt):
+                    raise _Stopped()
+            except Exception:
+                if self.is_stopped:
+                    raise _Stopped()
+                raise
+            finally:
+                if resp is not None:
+                    self._untrack(resp)
+
+    # ------------------------------------------------------------------ multi connection
+    def _download_multi(self):
+        n = self.num_connections
+        n = max(1, min(n, math.ceil(self.total_size / self.MIN_SEGMENT_SIZE)))
+        self.connection_type = f"Multi ({n})"
+        self._report(connection_type=self.connection_type)
+        logger.info("[Downloader %s] Multi-connection download of %s (%.1f MB, %d connections).",
+                    self.download_id, self.output_path.name, self.total_size / (1024 * 1024), n)
+
+        self.parts_dir.mkdir(parents=True, exist_ok=True)
+        seg_size = math.ceil(self.total_size / n)
         segments = []
-        current_byte = 0
-        for i in range(self.num_connections):
-            if current_byte >= self.total_size: 
+        for i in range(n):
+            start = i * seg_size
+            end = min(self.total_size, start + seg_size) - 1
+            if start > end:
                 break
-                
-            start_byte = current_byte
-            end_byte = min(current_byte + segment_size - 1, self.total_size - 1)
-            
-            # Ensure last segment goes to the end
-            if i == self.num_connections - 1:
-                end_byte = self.total_size - 1
+            segments.append((i, start, end))
+        self._seg_done = [0] * len(segments)
+        self._range_not_honored = False
 
-            # Ensure segment is valid
-            if start_byte <= end_byte < self.total_size:
-                segments.append((i, start_byte, end_byte))
-                self.part_files.append(self.temp_dir / f"part_{i}")
-            else:
-                print(f"[Downloader {self.download_id}] Warning: Skipping invalid segment {i}, start={start_byte}, end={end_byte}")
-            
-            current_byte = end_byte + 1
+        self.threads = []
+        try:
+            for index, start, end in segments:
+                t = threading.Thread(target=self._segment_worker, args=(index, start, end),
+                                     name=f"civicomfy-{self.download_id}-seg{index}", daemon=True)
+                self.threads.append(t)
+                t.start()
+        finally:
+            self._join_threads()  # every thread is finished before we look at the parts
 
-        if not segments:
-            self.error = f"No valid download segments calculated (Total Size: {self.total_size})."
-            print(f"[Downloader {self.download_id}] Error: {self.error}")
-            return False
+        if self._range_not_honored and not self.error:
+            raise _RangeNotHonored()
+        if self.error:
+            raise DownloadError(self.error)
+        self._check_stop()
 
-        # Start download threads
         for index, start, end in segments:
-            if self.is_cancelled: 
-                break
-            thread = threading.Thread(target=self.download_segment, args=(index, start, end), daemon=True)
-            self.threads.append(thread)
-            thread.start()
+            if self._seg_done[index] != end - start + 1:
+                raise DownloadError(f"Segment {index} is incomplete ({self._seg_done[index]} of {end - start + 1} bytes).")
+        self._merge(segments)
 
-        # Wait for threads to complete
-        active_threads = list(self.threads)
-        while active_threads and not self.is_cancelled:
-            joined_threads = []
-            for t in active_threads:
-                t.join(timeout=0.2)
-                if not t.is_alive():
-                    joined_threads.append(t)
-            
-            active_threads = [t for t in active_threads if t not in joined_threads]
+    def _segment_worker(self, index: int, start: int, end: int):
+        part = self.parts_dir / f"part_{index}"
+        expected = end - start + 1
+        attempt = 0
+        try:
+            while True:
+                if self.is_stopped:
+                    return
+                done = self._seg_done[index]
+                if done >= expected:
+                    return
+                # Keep the file in step with the counter (resume point).
+                if part.exists() and part.stat().st_size != done:
+                    with open(part, "r+b") as f:
+                        f.truncate(done)
+                attempt += 1
+                url_used = self.url
+                resp = None
+                try:
+                    resp, final = self._open(url_used, {"Range": f"bytes={start + done}-{end}"})
+                    self._track(resp)
+                    self._raise_for_status(resp, final)
+                    if resp.status_code != 206:
+                        raise _RangeNotHonored()
+                    cr = parse_content_range(resp.headers.get("Content-Range"))
+                    if not cr or cr[0] != start + done or cr[1] != end:
+                        raise _RangeNotHonored()
+                    if cr[2] is not None and cr[2] != self.total_size:
+                        raise DownloadError("The remote file changed size during the download.")
+                    with open(part, "ab") as f:
+                        for chunk in resp.iter_content(self.chunk_size):
+                            if self.is_stopped:
+                                return
+                            if not chunk:
+                                continue
+                            remaining = expected - self._seg_done[index]
+                            if len(chunk) > remaining:
+                                chunk = chunk[:remaining]
+                            f.write(chunk)
+                            self._seg_done[index] += len(chunk)
+                            self._add_progress(len(chunk))
+                            if self._seg_done[index] >= expected:
+                                break
+                    if self._seg_done[index] < expected:
+                        raise DownloadError(
+                            f"connection closed early ({self._seg_done[index]} of {expected} bytes)", retryable=True)
+                    return
+                except _RangeNotHonored:
+                    if not self.is_stopped:
+                        with self.lock:
+                            self._range_not_honored = True
+                        self._stop()
+                    return
+                except DownloadError as e:
+                    if self.is_stopped:
+                        return
+                    if not e.retryable or attempt >= self.MAX_ATTEMPTS:
+                        self._fail(f"Segment {index} failed: {e}" if e.retryable else str(e))
+                        return
+                    logger.warning("[Downloader %s] Segment %d attempt %d failed: %s (resuming at %d/%d)",
+                                   self.download_id, index, attempt, e, self._seg_done[index], expected)
+                    if e.refresh_url:
+                        try:
+                            self._refresh_url(url_used)
+                        except DownloadError as re_err:
+                            if not re_err.retryable:
+                                self._fail(str(re_err))
+                                return
+                    if not self._backoff(attempt, e.retry_after):
+                        return
+                except (requests.RequestException, ConnectionError, TimeoutError) as e:
+                    if self.is_stopped:
+                        return
+                    if attempt >= self.MAX_ATTEMPTS:
+                        self._fail(f"Segment {index} failed after {attempt} attempts: {type(e).__name__}: {e}")
+                        return
+                    logger.warning("[Downloader %s] Segment %d attempt %d network error: %s (resuming at %d/%d)",
+                                   self.download_id, index, attempt, type(e).__name__, self._seg_done[index], expected)
+                    if not self._backoff(attempt):
+                        return
+                finally:
+                    if resp is not None:
+                        self._untrack(resp)
+        except _Stopped:
+            return
+        except Exception as e:
+            if not self.is_stopped:
+                logger.exception("[Downloader %s] Segment %d crashed", self.download_id, index)
+                self._fail(f"Segment {index} error: {type(e).__name__}: {e}")
 
-        # Handle download completion
-        if self.is_cancelled:
-            print(f"[Downloader {self.download_id}] Download stopped (cancelled).")
-            self.error = self.error or "Download cancelled."
-            return False
-        elif self.error:
-            print(f"[Downloader {self.download_id}] Download stopped (error): {self.error}")
-            return False
-        elif self.total_size > 0 and self.downloaded != self.total_size:
-            self.error = f"Multi-download size mismatch. Expected {self.total_size}, got {self.downloaded}."
-            print(f"[Downloader {self.download_id}] Error: {self.error}")
-            return False
-
-        # Merge parts
-        return self.merge_parts()
+    def _merge(self, segments):
+        """Concatenates the parts into the temp file, hashing the merged stream."""
+        hasher = hashlib.sha256()
+        with open(self.temp_file, "wb") as out:
+            for index, _start, _end in segments:
+                with open(self.parts_dir / f"part_{index}", "rb") as part:
+                    for block in iter(lambda: part.read(4 * 1024 * 1024), b""):
+                        self._check_stop()
+                        out.write(block)
+                        hasher.update(block)
+        self.sha256 = hasher.hexdigest()
+        shutil.rmtree(self.parts_dir, ignore_errors=True)
