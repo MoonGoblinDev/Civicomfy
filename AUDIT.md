@@ -46,7 +46,9 @@ Still open (round 2):
   - "Qwen 3" is API-only: it holds only the Qwen Image API model plus workflows and tools.
   - FIBO 2: Qwen3-VL 4B is its text encoder. Qwen3-VL 8B is optional, because the `*_pe` templates load it only
     for the prompt enhancer.
-- [ ] Re-run `tools/build_catalog.py` when ComfyUI's templates or Civitai's base models change; it fails loudly on gaps.
+- [x] Catalog freshness: `.github/workflows/catalog-refresh.yml` rebuilds the catalog monthly. It opens a PR
+      (summarised by `tools/catalog_diff.py`) when something changed, or an issue when new models need mapping.
+      Tokenless rebuilds keep previously verified hashes.
 
 ## Status after the overhaul (2026-12-04)
 
@@ -71,8 +73,8 @@ Still open:
 - [ ] README screenshots are from 2025.
 - [x] `tests/` is tracked now. The catalog tests run with plain Python; the path-safety tests run when
       `COMFYUI_PATH` points at a ComfyUI checkout and are skipped otherwise.
-- [ ] With `--listen`, every ComfyUI route (Civicomfy's included) is unauthenticated on the network. That is
-      inherent to ComfyUI; the routes are now restricted to model folders.
+- [x] With `--listen`, every ComfyUI route (Civicomfy's included) is unauthenticated on the network. That is
+      inherent to ComfyUI; the routes are now restricted to model folders, and the README has a security note.
 
 Sources: a full read of the code, live checks against Civitai's endpoints (2026-12-04), Civitai's and ComfyUI's
 GitHub source and docs, and a local ComfyUI install. The items marked **verified** were checked by hand against the code or a live

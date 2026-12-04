@@ -83,6 +83,22 @@ python tools/build_catalog.py
 ```
 
 The build fails if any Civitai base model, template model family or template model file is left unmapped.
+Set `HF_TOKEN` to re-verify files in gated Hugging Face repos (the token's account must have accepted their
+licenses); without it, hashes verified by earlier builds are kept as long as the file size hasn't changed.
+To see what a rebuild changed:
+
+```bash
+python tools/catalog_diff.py old_catalog.json companions/catalog.json
+```
+
+A GitHub Action ([`.github/workflows/catalog-refresh.yml`](.github/workflows/catalog-refresh.yml)) rebuilds the
+catalog on the 1st of every month (or on demand from the Actions tab):
+
+- If ComfyUI or Civitai added something the catalog already knows how to map, it opens a pull request with a
+  summary of the changes.
+- If a new model needs mapping, it opens an issue listing what to add to `tools/build_catalog.py`.
+- Merging doesn't publish a release; bump the version in `pyproject.toml` for that.
+- An optional `HF_TOKEN` repository secret lets it re-verify gated files.
 
 ## Screenshots
 <img width="911" alt="Screenshot 2025-04-08 at 11 24 40" src="https://github.com/user-attachments/assets/b9be0c32-729d-490e-be61-2dc072cd9b15" />
@@ -97,6 +113,12 @@ The build fails if any Civitai base model, template model family or template mod
 
 - ComfyUI with the current frontend (the menu button uses the frontend's extension API; older frontends get a fallback button).
 - Python 3.10+.
+
+## Security note
+
+Civicomfy's routes, like all of ComfyUI's, have no login: only start ComfyUI with `--listen` on a network you
+trust, and never expose it directly to the internet. Anyone who can reach it can download models into your
+model folders.
 
 ## Contributing
 

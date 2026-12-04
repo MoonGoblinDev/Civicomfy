@@ -1212,6 +1212,24 @@ def load_index(templates_dir):
 # ----------------------------------------------------------------------------------------------
 # build
 # ----------------------------------------------------------------------------------------------
+def _previous_hf_hashes(path):
+    """{(repo, path): {"size", "sha256"}} for Hugging Face variants of an existing catalog.json (or {})."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    comps = old.get("components") or {}
+    out = {}
+    for comp in (comps.values() if isinstance(comps, dict) else comps):
+        for v in comp.get("variants") or []:
+            src = v.get("source") or {}
+            if src.get("type") == "hf" and v.get("sha256"):
+                out[(src.get("repo"), src.get("path"))] = {"size": v.get("size"), "sha256": v["sha256"],
+                                                           "sha256_from": v.get("sha256_from")}
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--templates-dir", default=None, help="comfyui_workflow_templates_json/templates folder")
@@ -1476,6 +1494,23 @@ def main(argv=None):
                         v["sha256"] = x["sha256"]
                         v["sha256_from"] = "civitai"
                         break
+
+    # gated HF variants still without a hash (no token, or the license isn't accepted): keep the hash a previous
+    # build verified for the same repo, path and size, so a tokenless rebuild (e.g. the scheduled CI job) never
+    # drops verified hashes. A changed size means the file changed: then the hash is dropped and a warning shows.
+    previous = _previous_hf_hashes(args.out)
+    for comp in components_out.values():
+        for v in comp["variants"]:
+            src = v["source"]
+            if src["type"] != "hf" or v.get("sha256"):
+                continue
+            prev = previous.get((src["repo"], src["path"]))
+            if prev and prev.get("sha256") and (not v.get("size") or prev.get("size") == v.get("size")):
+                # carried over unchanged (including its provenance) so repeated tokenless runs produce no diff
+                v["sha256"] = prev["sha256"]
+                v["size"] = v.get("size") or prev.get("size")
+                if prev.get("sha256_from"):
+                    v["sha256_from"] = prev["sha256_from"]
 
     # variant ids
     all_ids = set()
