@@ -146,6 +146,47 @@ FORMAT_DEFAULT_EXTENSIONS = {
     "core ml": ".zip",
 }
 
+# Civitai ModelFileType (files[].type, GET /api/v1/enums) -> ComfyUI folder.
+# None = not a model file we place automatically (the caller / user decides).
+# "Model" / "Pruned Model" are resolved per base model (catalog family main_folder) by the caller.
+# "Upscaler" is split into upscale_models / latent_upscale_models by file name (see helpers).
+FILE_TYPE_FOLDERS = {
+    "Text Encoder": "text_encoders",
+    "TextEncoder": "text_encoders",
+    "VAE": "vae",
+    "Diffusion Model": "diffusion_models",
+    "UNet": "diffusion_models",
+    "CLIPVision": "clip_vision",
+    "Vision Encoder": "clip_vision",
+    "Upscaler": "upscale_models",
+    "Enhancement LoRA": "loras",
+    "ControlNet": "controlnet",
+    "Negative": "embeddings",
+    "Config": None,
+    "Workflow": None,
+    "Training Data": None,
+    "Archive": None,
+    "Other": None,
+}
+
+# Legacy folder names ComfyUI still reads (both directions are searched by find_installed).
+LEGACY_FOLDER_ALIASES = {
+    "unet": "diffusion_models",
+    "diffusion_models": "unet",
+    "clip": "text_encoders",
+    "text_encoders": "clip",
+}
+
+# find_installed: bounded recursive search of every allowed root of a folder.
+FIND_INSTALLED_MAX_DEPTH = 6
+FIND_INSTALLED_MAX_ENTRIES = 50000  # files + dirs visited per root
+FIND_INSTALLED_CACHE_SECONDS = 10  # per-root directory index reuse (one request checks ~20 files)
+
+# Multi-file downloads / companions
+MAX_FILES_PER_REQUEST = 64
+HEADER_INSPECT_MAX_BYTES = 32 * 1024 * 1024  # largest safetensors JSON header we read (ranged GET)
+HEADER_INSPECT_TIMEOUT = (10, 30)  # (connect, read) seconds
+
 # --- Filename Suffixes ---
 METADATA_SUFFIX = ".cminfo.json"
 PREVIEW_SUFFIX = ".preview.jpeg"

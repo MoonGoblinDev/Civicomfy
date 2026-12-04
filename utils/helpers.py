@@ -16,6 +16,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import urllib.parse
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -34,6 +36,11 @@ from ..config import (
     FORMAT_DEFAULT_EXTENSIONS,
     CUSTOM_ROOTS_FILE,
     ROOT_SETTINGS_FILE,
+    FILE_TYPE_FOLDERS,
+    LEGACY_FOLDER_ALIASES,
+    FIND_INSTALLED_MAX_DEPTH,
+    FIND_INSTALLED_MAX_ENTRIES,
+    FIND_INSTALLED_CACHE_SECONDS,
 )
 
 logger = logging.getLogger("civicomfy")
@@ -779,3 +786,271 @@ def select_primary_file(files: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
         )
 
     return sorted(candidates, key=sort_key)[0]
+
+
+# =====================================================================
+# Folder suggestion for a file (multi-file versions, Hugging Face repos)
+# =====================================================================
+
+# Civitai file types that are never model files we place automatically.
+_NON_MODEL_FILE_TYPES = {"config", "workflow", "training data", "archive"}
+# Civitai file types that are "the model itself": the caller decides (catalog main_folder / model type).
+_MAIN_FILE_TYPES = {"model", "pruned model"}
+
+_RE_LORA = re.compile(r"(?<![a-z])(lora|lycoris|locon|dora)(?![a-z])|(?<![a-z])rank[_-]?\d+(?![a-z])")
+_RE_VAE = re.compile(r"(?<![a-z])vae(?![a-z])")
+_RE_TAESD = re.compile(r"(?<![a-z])tae(sd|sdxl|sd3|f1|f2|w|hv|ltx|qwen)?(?![a-z])|^taesd|^taef1")
+_RE_CLIP_VISION = re.compile(r"clip[_-]?vision|sigclip|siglip|(?<![a-z])vision[_-]?encoder")
+_RE_TEXT_ENCODER = re.compile(
+    r"umt5|(?<![a-z])t5[_-]?(xxl|xl|base|large|v1)|(?<![a-z])t5xxl|clip[_-]?[lg](?![a-z0-9])|"
+    r"(?<![a-z])clip[_-]?[lg][_-]|qwen[_-]?\d+(\.\d+)?[_-]?vl|qwen\d*(\.\d+)?vl|qwen[_-]?\d+(\.\d+)?[_-]\d+(\.\d+)?b|"
+    r"qwen[_-]?\d+(\.\d+)?[_-]?\d*(\.\d+)?b(?![a-z])|gemma|llava|mistral|byt5|llama|(?<![a-z])phi[_-]?\d|"
+    r"text[_-]?encoder|(?<![a-z])mt5|(?<![a-z])glm[_-]?\d|(?<![a-z])ministral"
+)
+_RE_UPSCALE = re.compile(r"upscal|upsampl|^[1-8]x|esrgan|swinir|ultrasharp|nmkd|siax|remacri|"
+                         r"(?<![a-z])(hat|dat)[_-]")
+_RE_PROMPT_LLM = re.compile(r"prompt[_-]?(upsampl|enhanc|rewrit|expan)")
+_RE_LATENT_UPSCALE = re.compile(r"latent|spatial|temporal|(?<![a-z])ltx|hunyuanvideo|hunyuan_video|wan")
+_RE_CONTROLNET = re.compile(r"control[_-]?net|t2i[_-]?adapter")
+_RE_MODEL_PATCH = re.compile(r"diffsynth|fun[_-]?control[_-]?net|(?<![a-z])lllite|model[_-]?patch")
+_RE_AUDIO_ENCODER = re.compile(r"wav2vec|whisper|(?<![a-z])hubert|audio[_-]?encoder")
+
+
+def _known_folder(name: Optional[str], folders: Iterable[str]) -> Optional[str]:
+    """`name` (or its legacy alias target) if it is a known download folder, else None."""
+    if not name:
+        return None
+    folders = list(folders)
+    candidates = [name, _LEGACY_DIR_NAMES.get(name, name)]
+    for cand in candidates:
+        if cand in folders:
+            return cand
+        low = cand.lower()
+        for f in folders:
+            if f.lower() == low:
+                return f
+    return None
+
+
+def _catalog_main_folder(base_model: Optional[str]) -> Optional[str]:
+    if not base_model:
+        return None
+    try:
+        from ..companions.catalog import get_family  # optional (agent K's package)
+    except Exception:
+        return None
+    try:
+        fam = get_family(base_model)
+    except Exception:
+        return None
+    if isinstance(fam, dict) and isinstance(fam.get("main_folder"), str):
+        return fam["main_folder"]
+    return None
+
+
+def _upscaler_folder(lower_name: str, folders: Iterable[str]) -> Optional[str]:
+    if _RE_LATENT_UPSCALE.search(lower_name):
+        return _known_folder("latent_upscale_models", folders) or _known_folder("upscale_models", folders)
+    return _known_folder("upscale_models", folders)
+
+
+def suggest_folder_for_path(path: str, file_type: Optional[str] = None, base_model: Optional[str] = None,
+                            known_folders: Optional[Iterable[str]] = None) -> Optional[str]:
+    """Best ComfyUI folder for a file, or None when we can't tell (the user picks).
+
+    Order: a folder in the path (ComfyUI repackaged repos: split_files/<folder>/<file>, newer repos
+    <folder>/<file>); the Civitai file type; the file name (vae, text encoders, clip vision, LoRA, upscalers,
+    controlnet, audio encoders). Only returns folders from get_model_folders() (pass `known_folders` to
+    reuse one listing for many files)."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    folders = list(known_folders) if known_folders is not None else get_model_folders()
+    norm_path = path.replace("\\", "/").split("?", 1)[0].strip("/")
+    parts = [p for p in norm_path.split("/") if p]
+    if not parts:
+        return None
+    name = parts[-1]
+    lower = name.lower()
+    stem = os.path.splitext(lower)[0]
+
+    # 1. Folder in the path, nearest to the file first (split_files/<folder>/<file>).
+    if "split_files" in parts[:-1]:
+        i = parts.index("split_files")
+        if i + 1 < len(parts) - 1:
+            hit = _known_folder(parts[i + 1], folders)
+            if hit:
+                return hit
+    for comp in reversed(parts[:-1]):
+        hit = _known_folder(comp, folders)
+        if hit and hit not in ("diffusers",):
+            return hit
+
+    # 2. Civitai file type.
+    ftype = str(file_type or "").strip()
+    ftype_low = ftype.lower()
+    if ftype_low in _NON_MODEL_FILE_TYPES:
+        return None
+    if ftype_low == "upscaler":
+        return _upscaler_folder(stem, folders)
+    if ftype:
+        mapped = next((v for k, v in FILE_TYPE_FOLDERS.items() if k.lower() == ftype_low), "__missing__")
+        if mapped not in ("__missing__", None):
+            return _known_folder(mapped, folders)
+    if ftype_low in _MAIN_FILE_TYPES:
+        main = _catalog_main_folder(base_model)
+        return _known_folder(main, folders) if main else None
+
+    # 3. File name heuristics.
+    if _RE_LORA.search(stem):
+        return _known_folder("loras", folders)
+    if _RE_TAESD.search(stem):
+        return _known_folder("vae_approx", folders) or _known_folder("vae", folders)
+    if _RE_VAE.search(stem) or stem == "ae":
+        return _known_folder("vae", folders)
+    if _RE_CLIP_VISION.search(stem):
+        return _known_folder("clip_vision", folders)
+    if _RE_AUDIO_ENCODER.search(stem):
+        return _known_folder("audio_encoders", folders)
+    if _RE_PROMPT_LLM.search(stem):
+        return _known_folder("text_encoders", folders)
+    if _RE_UPSCALE.search(stem):
+        return _upscaler_folder(stem, folders)
+    if _RE_TEXT_ENCODER.search(stem):
+        return _known_folder("text_encoders", folders)
+    if _RE_MODEL_PATCH.search(stem):
+        return _known_folder("model_patches", folders) or _known_folder("controlnet", folders)
+    if _RE_CONTROLNET.search(stem):
+        return _known_folder("controlnet", folders)
+    if lower.endswith(".gguf"):
+        return _known_folder("diffusion_models", folders)
+    return None
+
+
+# =====================================================================
+# Installed-file lookup
+# =====================================================================
+
+_index_lock = threading.Lock()
+_index_cache: Dict[str, Tuple[float, Dict[str, str], Dict[str, str]]] = {}
+
+
+def _index_root(root: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """({basename: path}, {lowercased basename: path}) of the files under root (bounded walk, cached briefly).
+    Skips hidden dirs and symlinked dirs that leave the root; first match (shallowest, sorted) wins."""
+    key = _norm(root)
+    now = time.monotonic()
+    with _index_lock:
+        hit = _index_cache.get(key)
+        if hit and now - hit[0] < FIND_INSTALLED_CACHE_SECONDS:
+            return hit[1], hit[2]
+    exact: Dict[str, str] = {}
+    folded: Dict[str, str] = {}
+    visited = 0
+    if os.path.isdir(root):
+        root_depth = root.rstrip(os.sep).count(os.sep)
+        for current, dirs, files in os.walk(root, followlinks=True):
+            depth = current.rstrip(os.sep).count(os.sep) - root_depth
+            for f in sorted(files):
+                if f.startswith(".") or f.endswith((".part", ".tmp")):
+                    continue
+                full = os.path.join(current, f)
+                exact.setdefault(f, full)
+                folded.setdefault(f.lower(), full)
+            visited += len(files) + len(dirs)
+            if visited >= FIND_INSTALLED_MAX_ENTRIES:
+                logger.debug("[Civicomfy] find_installed: stopped indexing %s after %d entries", root, visited)
+                break
+            keep = []
+            for d in sorted(dirs):
+                if d.startswith("."):
+                    continue
+                keep.append(d)  # read-only: symlinked dirs (external drives) are followed, depth-bounded
+            dirs[:] = keep if depth + 1 < FIND_INSTALLED_MAX_DEPTH else []
+    with _index_lock:
+        _index_cache[key] = (now, exact, folded)
+        if len(_index_cache) > 256:
+            for k in sorted(_index_cache, key=lambda k: _index_cache[k][0])[:128]:
+                _index_cache.pop(k, None)
+    return exact, folded
+
+
+def clear_installed_cache() -> None:
+    """Forget cached directory listings (e.g. after a download finished)."""
+    with _index_lock:
+        _index_cache.clear()
+        _roots_cache.clear()
+
+
+_roots_cache: Dict[str, Tuple[float, Optional[List[str]]]] = {}
+
+
+def _cached_search_roots(folder: str) -> Optional[List[str]]:
+    """Resolved folder -> search roots, cached briefly (resolving folders/roots is the slow part)."""
+    now = time.monotonic()
+    with _index_lock:
+        hit = _roots_cache.get(folder)
+        if hit and now - hit[0] < FIND_INSTALLED_CACHE_SECONDS:
+            return hit[1]
+    resolved = resolve_model_type_folder(folder)
+    if not resolved and folder in LEGACY_FOLDER_ALIASES:
+        resolved = folder
+    roots = _search_roots(resolved) if resolved else None
+    with _index_lock:
+        if len(_roots_cache) > 256:
+            _roots_cache.clear()
+        _roots_cache[folder] = (now, roots)
+    return roots
+
+
+def _search_roots(folder: str) -> List[str]:
+    """Allowed roots of `folder` plus the roots of its legacy alias (unet <-> diffusion_models,
+    clip <-> text_encoders) and <models_dir>/<alias>."""
+    names = [folder]
+    alias = LEGACY_FOLDER_ALIASES.get(folder)
+    if alias:
+        names.append(alias)
+    roots: List[str] = []
+    for name in names:
+        if _is_safe_folder_name(name):
+            roots.extend(get_allowed_roots(name))
+            roots.append(os.path.join(_models_dir(), name))
+    out, seen = [], set()
+    for r in roots:
+        n = _norm(r)
+        if n not in seen and os.path.isdir(r):
+            seen.add(n)
+            out.append(os.path.abspath(r))
+    return out
+
+
+def find_installed(folder: str, filename: str) -> Optional[str]:
+    """Path of `filename` if it already exists under any allowed root of `folder` (or of its legacy alias
+    folder), searched recursively (bounded depth / entries; listings cached for a few seconds so checking
+    ~20 files per request is cheap). Exact name first, then case-insensitive. None if not found."""
+    if not isinstance(filename, str) or not filename.strip():
+        return None
+    name = os.path.basename(filename.replace("\\", "/").strip())
+    if not name or name in (".", ".."):
+        return None
+    if not isinstance(folder, str) or not folder.strip():
+        return None
+    roots = _cached_search_roots(folder.strip())
+    if roots is None:
+        return None
+    indexes = [_index_root(r) for r in roots]
+    for exact, _folded in indexes:
+        if name in exact:
+            return exact[name]
+    low = name.lower()
+    for _exact, folded in indexes:
+        if low in folded:
+            return folded[low]
+    return None
+
+
+def gguf_support_installed() -> bool:
+    """True when ComfyUI-GGUF (or a fork) is loaded: it registers the "unet_gguf" folder."""
+    try:
+        return "unet_gguf" in (getattr(folder_paths, "folder_names_and_paths", {}) or {})
+    except Exception:
+        return False

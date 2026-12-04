@@ -44,6 +44,11 @@ function renderItem(ui, item, settings) {
   const blurrable = shouldBlur(nsfwLevel, settings);
   const blur = blurrable && !ui.revealedThumbs?.has(revealKey);
   const connectionType = item.connection_type ? String(item.connection_type) : "";
+  const isHf = item.source === "huggingface" || item.source === "hf";
+  const sourceBadge = isHf
+    ? `<span class="civitai-source-badge hf" title="Hugging Face">${icon("hf")}Hugging Face</span>`
+    : `<span class="civitai-source-badge civitai" title="Civitai">Civitai</span>`;
+  const hfRepo = isHf && item.hf_repo ? String(item.hf_repo) : "";
 
   const timeParts = [];
   if (item.added_time) timeParts.push(`Added: ${formatTime(item.added_time)}`);
@@ -77,14 +82,17 @@ function renderItem(ui, item, settings) {
   const el = document.createElement("div");
   el.className = `civitai-download-item status-${status.replace(/[^a-z_-]/gi, "")}`;
   el.dataset.id = id;
-  el.innerHTML = `
-    <div class="civitai-thumbnail-container civitai-status-thumb${blur ? " blurred" : ""}" data-nsfw-level="${nsfwLevel}" data-blurrable="${blurrable ? "1" : "0"}" data-reveal-key="${attr(revealKey)}">
+  const thumbHtml = isHf
+    ? `<div class="civitai-hf-avatar status" aria-hidden="true">${icon("hf")}</div>`
+    : `<div class="civitai-thumbnail-container civitai-status-thumb${blur ? " blurred" : ""}" data-nsfw-level="${nsfwLevel}" data-blurrable="${blurrable ? "1" : "0"}" data-reveal-key="${attr(revealKey)}">
       <img src="${attr(thumbnail)}" alt="" class="civitai-download-thumbnail" loading="lazy" decoding="async" referrerpolicy="no-referrer">
       ${blur ? nsfwOverlayHtml(nsfwLevel) : ""}
-    </div>
+    </div>`;
+  el.innerHTML = `
+    ${thumbHtml}
     <div class="civitai-download-info">
-      <strong title="${attr(modelName)}">${esc(modelName)}</strong>
-      <p>Ver: ${esc(versionName)}</p>
+      <div class="civitai-download-title">${sourceBadge}<strong title="${attr(hfRepo || modelName)}">${esc(hfRepo || modelName)}</strong></div>
+      <p>${isHf ? "Rev" : "Ver"}: ${esc(versionName)}</p>
       <p class="filename" title="${attr(`Filename: ${filename}`)}">${esc(filename)}</p>
       ${size > 0 ? `<p>Size: ${esc(ui.formatBytes(size))}</p>` : ""}
       ${item.file_format ? `<p>Format: ${esc(item.file_format)}</p>` : ""}

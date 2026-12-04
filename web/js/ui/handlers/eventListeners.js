@@ -78,6 +78,7 @@ export function setupEventListeners(ui) {
     ui.handleDownloadSubmit();
   });
   ui.downloadModelTypeSelect.addEventListener("change", () => {
+    ui.companionPanel?.setPrimaryFolder(ui.downloadModelTypeSelect.value);
     ui.loadAndPopulateSubdirs(ui.downloadModelTypeSelect.value);
   });
   ui.modelUrlInput.addEventListener("input", () => ui.debounceFetchDownloadPreview());
@@ -119,6 +120,13 @@ export function setupEventListeners(ui) {
     }
   });
 
+  // --- Search source switch (radio group: arrow keys work natively) ---
+  for (const radio of ui.searchSourceRadios) {
+    radio.addEventListener("change", () => {
+      if (radio.checked) ui.setSearchSource(radio.value);
+    });
+  }
+
   // --- Search ---
   ui.searchForm.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -127,6 +135,12 @@ export function setupEventListeners(ui) {
   });
 
   ui.searchResultsContainer.addEventListener("click", (event) => {
+    const browseButton = event.target.closest(".civitai-hf-browse");
+    if (browseButton) {
+      event.preventDefault();
+      ui.openHfBrowserFromSearch(Number(browseButton.dataset.index));
+      return;
+    }
     const downloadButton = event.target.closest(".civitai-search-download-button");
     if (downloadButton) {
       event.preventDefault();

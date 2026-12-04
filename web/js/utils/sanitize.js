@@ -24,6 +24,13 @@ function isCivitaiHostname(hostname) {
   return CIVITAI_HOSTS.some((base) => h === base || h.endsWith("." + base));
 }
 
+// Hugging Face pages (exact hosts only: no CDN / xethub subdomains).
+const HF_HOSTS = new Set(["huggingface.co", "www.huggingface.co", "hf.co"]);
+
+export function isHfHostname(hostname) {
+  return HF_HOSTS.has(String(hostname || "").toLowerCase());
+}
+
 const LOCAL_EXTENSION_PREFIX = "/extensions/Civicomfy/";
 
 function parseHttpsUrl(url, base) {
@@ -51,15 +58,45 @@ function isSafeLocalPath(url) {
 }
 
 /**
- * Returns the URL if it is an https: URL on a Civitai host (or a relative path under
- * /extensions/Civicomfy/ when allowLocal is set), else the fallback (default null).
- * Use it for thumbnails, previews and "View on Civitai" links.
+ * Returns the URL if it is an https: URL on a Civitai or Hugging Face host (or a relative path
+ * under /extensions/Civicomfy/ when allowLocal is set), else the fallback (default null).
+ * Use it for thumbnails, previews and "View on Civitai / Hugging Face" links.
  */
 export function safeUrl(url, { allowLocal = false, fallback = null } = {}) {
   if (allowLocal && isSafeLocalPath(url)) return url;
   const parsed = parseHttpsUrl(url);
-  if (!parsed || !isCivitaiHostname(parsed.hostname)) return fallback;
+  if (!parsed || !(isCivitaiHostname(parsed.hostname) || isHfHostname(parsed.hostname))) return fallback;
   return parsed.href;
+}
+
+// Hugging Face repo ids: "owner/name" with the characters the Hub allows.
+const HF_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+
+/** True for a well-formed "owner/name" Hugging Face repo id. */
+export function isValidHfRepoId(repo) {
+  return typeof repo === "string" && HF_REPO_RE.test(repo) && !repo.includes("..");
+}
+
+function encodePath(path) {
+  return String(path || "")
+    .split("/")
+    .filter((p) => p && p !== "." && p !== "..")
+    .map(encodeURIComponent)
+    .join("/");
+}
+
+/**
+ * Build a https://huggingface.co link for a repo (optionally a file or folder in it).
+ * Returns null for a malformed repo id. kind: "file" -> /blob/, "folder" -> /tree/.
+ */
+export function hfRepoUrl(repo, { revision = "main", path = "", kind = "repo" } = {}) {
+  if (!isValidHfRepoId(repo)) return null;
+  const base = `https://huggingface.co/${repo.split("/").map(encodeURIComponent).join("/")}`;
+  const rev = encodeURIComponent(String(revision || "main"));
+  const p = encodePath(path);
+  if (kind === "file" && p) return `${base}/blob/${rev}/${p}`;
+  if (kind === "folder" && p) return `${base}/tree/${rev}/${p}`;
+  return base;
 }
 
 /** Normalise the configured host: one of SELECTABLE_CIVITAI_HOSTS, else the default. */

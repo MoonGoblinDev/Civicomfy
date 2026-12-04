@@ -91,7 +91,7 @@ export function renderDownloadPreview(ui, data) {
           <dt>Model size</dt><dd>${esc(fileInfo.model_size || "N/A")}</dd>
         </dl>
         ${fileOptions ? `
-          <div class="civitai-form-group">
+          <div class="civitai-form-group civitai-file-select-group">
             <label for="civitai-file-select">Choose file (optional)</label>
             <select id="civitai-file-select" class="civitai-select">
               <option value="">Auto (primary / best)</option>
@@ -101,6 +101,7 @@ export function renderDownloadPreview(ui, data) {
         ${civitaiLink ? `<a href="${attr(civitaiLink)}" target="_blank" rel="noopener noreferrer" class="civitai-button small civitai-view-link" title="Open on Civitai"><span>View on Civitai</span>${icon("external-link")}</a>` : ""}
       </div>
     </div>
+    <div class="civitai-companions-area" data-role="companions"></div>
     <div class="civitai-description-block">
       <h5>Model description</h5>
       <div class="model-description-content" data-role="model-description"></div>

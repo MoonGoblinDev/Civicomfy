@@ -7,7 +7,7 @@ import logging
 from aiohttp import web
 
 import server  # ComfyUI server instance
-from ..utils import resolve_civitai_api_key
+from ..utils import resolve_civitai_api_key, resolve_hf_token
 from ...downloader.manager import manager as download_manager
 
 logger = logging.getLogger("civicomfy")
@@ -31,7 +31,9 @@ def _requested_host(data: dict):
 
 @prompt_server.routes.post("/civitai/retry")
 async def route_retry_download(request):
-    """Retries a failed/cancelled download. Body: {download_id, api_key?, civitai_host?}."""
+    """Retries a failed/cancelled download. Body: {download_id, api_key?, civitai_host?, hf_token?}.
+    The manager keeps each credential only for the source that needs it (Civitai key for Civitai
+    downloads, HF token for Hugging Face downloads)."""
     if not download_manager:
         return web.json_response({"error": "Download Manager not initialized"}, status=500)
     try:
@@ -48,9 +50,10 @@ async def route_retry_download(request):
                                  status=400)
     try:
         api_key = resolve_civitai_api_key(data)
+        hf_token = resolve_hf_token(data)
         host = _requested_host(data)
         result = await asyncio.to_thread(download_manager.retry_download, download_id.strip(),
-                                         api_key=api_key, civitai_host=host)
+                                         api_key=api_key, civitai_host=host, hf_token=hf_token)
     except Exception as e:
         logger.exception("Error retrying download %s", download_id)
         return web.json_response({"error": "Internal Server Error", "details": f"An unexpected error occurred: {e}"},

@@ -7,6 +7,7 @@ import { hasOption } from "../../utils/dom.js";
 export function applySettings(ui) {
     const s = readSettings();
     if (ui.settingsApiKeyInput) ui.settingsApiKeyInput.value = s.apiKey;
+    if (ui.settingsHfTokenInput) ui.settingsHfTokenInput.value = s.hfToken;
     if (ui.settingsHostSelect) ui.settingsHostSelect.value = s.civitaiHost;
     if (ui.settingsConnectionsInput) ui.settingsConnectionsInput.value = String(s.numConnections);
     if (ui.settingsDefaultTypeSelect) {
@@ -53,6 +54,7 @@ export async function handleSettingsSave(ui) {
     try {
         const values = {
             apiKey: ui.settingsApiKeyInput.value.trim(),
+            hfToken: ui.settingsHfTokenInput ? ui.settingsHfTokenInput.value.trim() : ui.settings.hfToken,
             civitaiHost: ui.settingsHostSelect.value,
             numConnections,
             autoOpenStatusTab: ui.settingsAutoOpenCheckbox.checked,

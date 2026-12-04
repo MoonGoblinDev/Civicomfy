@@ -8,6 +8,13 @@ const SORT_OPTIONS = [
   "Most Collected", "Most Buzz", "Newest",
 ];
 
+const HF_TASKS = [
+  ["", "Any task"], ["text-to-image", "Text to image"], ["text-to-video", "Text to video"],
+  ["image-to-video", "Image to video"], ["image-to-image", "Image to image"],
+];
+const HF_LIBRARIES = [["", "Any library"], ["diffusers", "diffusers"], ["gguf", "GGUF"], ["diffusion-single-file", "Single-file diffusion"]];
+const HF_SORTS = [["downloads", "Most downloads"], ["likes", "Most likes"], ["trending", "Trending"], ["updated", "Recently updated"]];
+
 export function modalTemplate() {
   return `
     <div class="civitai-downloader-modal-content" role="dialog" aria-modal="true" aria-labelledby="civitai-modal-title">
@@ -29,11 +36,11 @@ export function modalTemplate() {
               No Civitai API key set. Many downloads need one: add it in the Settings tab.
             </p>
             <div class="civitai-form-group">
-              <label for="civitai-model-url">Model URL or ID</label>
-              <input type="text" id="civitai-model-url" class="civitai-input" placeholder="e.g. https://civitai.red/models/12345 or 12345" autocomplete="off" spellcheck="false" required>
-              <p class="civitai-hint">civitai.com and civitai.red links both work. Add <code>?modelVersionId=…</code> or use the Version ID field to pick a version.</p>
+              <label for="civitai-model-url">Civitai or Hugging Face link</label>
+              <input type="text" id="civitai-model-url" class="civitai-input" placeholder="e.g. https://civitai.red/models/12345, 12345, or https://huggingface.co/owner/repo" autocomplete="off" spellcheck="false" required>
+              <p class="civitai-hint">Civitai: civitai.com / civitai.red links or a model ID (add <code>?modelVersionId=…</code> or use the Version ID field). Hugging Face: a repo, folder or file link, or <code>owner/repo[/path]</code>.</p>
             </div>
-            <div class="civitai-form-row">
+            <div class="civitai-form-row" id="civitai-civitai-fields">
               <div class="civitai-form-group">
                 <label for="civitai-model-type">Save to folder</label>
                 <div class="civitai-input-with-button">
@@ -57,8 +64,8 @@ export function modalTemplate() {
               </div>
             </div>
             <div class="civitai-form-row">
-              <div class="civitai-form-group">
-                <label for="civitai-custom-filename">Custom filename (optional)</label>
+              <div class="civitai-form-group" id="civitai-custom-filename-group">
+                <label for="civitai-custom-filename">Custom filename (optional, main file only)</label>
                 <input type="text" id="civitai-custom-filename" class="civitai-input" placeholder="Leave blank to keep the original name" autocomplete="off" spellcheck="false">
               </div>
               <div class="civitai-form-group">
@@ -71,7 +78,7 @@ export function modalTemplate() {
               <label for="civitai-force-redownload">Force re-download (if the file exists)</label>
             </div>
             <div id="civitai-download-preview-area" class="civitai-download-preview-area" aria-live="polite"></div>
-            <div class="civitai-submit-row">
+            <div class="civitai-submit-row" id="civitai-submit-row">
               <button type="submit" id="civitai-download-submit" class="civitai-button primary">${icon("download")}<span>Start Download</span></button>
               <p id="civitai-download-blocked-reason" class="civitai-blocked-reason" hidden></p>
             </div>
@@ -80,22 +87,36 @@ export function modalTemplate() {
 
         <div id="civitai-tab-search" class="civitai-downloader-tab-content" role="tabpanel">
           <form id="civitai-search-form" novalidate>
+            <div class="civitai-segmented" role="radiogroup" aria-label="Search source">
+              <label class="civitai-segment"><input type="radio" name="civitai-search-source" value="civitai" checked><span>Civitai</span></label>
+              <label class="civitai-segment"><input type="radio" name="civitai-search-source" value="huggingface">${icon("hf")}<span>Hugging Face</span></label>
+            </div>
             <div class="civitai-search-controls">
               <input type="search" id="civitai-search-query" class="civitai-input" placeholder="Search Civitai…" aria-label="Search query" autocomplete="off">
-              <select id="civitai-search-type" class="civitai-select" aria-label="Model type">
+              <select id="civitai-search-type" class="civitai-select civitai-only" aria-label="Model type">
                 <option value="any">Any type</option>
               </select>
-              <select id="civitai-search-base-model" class="civitai-select" aria-label="Base model">
+              <select id="civitai-search-base-model" class="civitai-select civitai-only" aria-label="Base model">
                 <option value="any">Any base model</option>
               </select>
-              <select id="civitai-search-sort" class="civitai-select" aria-label="Sort order">
+              <select id="civitai-search-sort" class="civitai-select civitai-only" aria-label="Sort order">
                 ${SORT_OPTIONS.map((s) => `<option value="${s}">${s}</option>`).join("")}
+              </select>
+              <select id="civitai-hf-task" class="civitai-select hf-only" aria-label="Task" hidden>
+                ${HF_TASKS.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}
+              </select>
+              <select id="civitai-hf-library" class="civitai-select hf-only" aria-label="Library" hidden>
+                ${HF_LIBRARIES.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}
+              </select>
+              <select id="civitai-hf-sort" class="civitai-select hf-only" aria-label="Sort order" hidden>
+                ${HF_SORTS.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}
               </select>
               <button type="submit" id="civitai-search-submit" class="civitai-button primary">${icon("search")}<span>Search</span></button>
             </div>
           </form>
           <div id="civitai-search-results" class="civitai-search-results" aria-live="polite"></div>
           <div id="civitai-search-pagination" class="civitai-pagination"></div>
+          <div id="civitai-hf-browser-panel" class="civitai-hf-browser-panel" hidden></div>
         </div>
 
         <div id="civitai-tab-status" class="civitai-downloader-tab-content" role="tabpanel">
@@ -135,6 +156,14 @@ export function modalTemplate() {
                     <option value="civitai.red">civitai.red (all content)</option>
                     <option value="civitai.com">civitai.com (SFW only)</option>
                   </select>
+                </div>
+              </div>
+              <div class="civitai-settings-section">
+                <h4>Hugging Face</h4>
+                <div class="civitai-form-group">
+                  <label for="civitai-settings-hf-token">Hugging Face token (optional)</label>
+                  <input type="password" id="civitai-settings-hf-token" class="civitai-input" placeholder="hf_…" autocomplete="new-password" spellcheck="false">
+                  <p class="civitai-hint">Needed for gated or private repos. A <strong>Read</strong> token is enough: create one at <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener noreferrer">huggingface.co/settings/tokens</a>. Gated repos also need their license accepted on the repo's page on huggingface.co. Leave blank to use the server's <code>HF_TOKEN</code> or <code>huggingface-cli login</code>. Only ever sent to huggingface.co.</p>
                 </div>
               </div>
               <div class="civitai-settings-section">

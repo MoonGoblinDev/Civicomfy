@@ -1,7 +1,9 @@
 import { Feedback } from "./feedback.js";
 import { setupEventListeners } from "./handlers/eventListeners.js";
 import { handleDownloadSubmit, fetchAndDisplayDownloadPreview, debounceFetchDownloadPreview } from "./handlers/downloadHandler.js";
-import { handleSearchSubmit } from "./handlers/searchHandler.js";
+import { handleSearchSubmit, setSearchSource, openHfBrowserFromSearch, closeHfBrowser } from "./handlers/searchHandler.js";
+import { setDownloadMode, refreshSubmitButton } from "./handlers/downloadHandler.js";
+import { renderHfSearchResults, renderHfPagination } from "./hfSearchRenderer.js";
 import {
     handleSettingsSave,
     applySettings,
@@ -50,7 +52,7 @@ const TYPE_LABELS = {
     AestheticGradient: "Aesthetic Gradient",
 };
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], summary, button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export class CivitaiDownloaderUI {
     constructor() {
@@ -72,6 +74,12 @@ export class CivitaiDownloaderUI {
         this.externalDialogOpen = false;
         this.fallbackConfirmResolve = null;
         this.previouslyFocused = null;
+        this.downloadMode = "empty";
+        this.downloadWidget = null;   // HfFileCard / HfFileBrowser in the Download tab
+        this.companionPanel = null;   // CivitaiCompanionsPanel when /civicomfy/companions answered
+        this.searchSource = "civitai";
+        this.searchBrowser = null;
+        this.hfSearchItems = [];
 
         this.buildModalHTML();
         this.cacheDOMElements();
@@ -114,6 +122,9 @@ export class CivitaiDownloaderUI {
         this.downloadSubmitButton = q("#civitai-download-submit");
         this.downloadBlockedReasonEl = q("#civitai-download-blocked-reason");
         this.noApiKeyHint = q("#civitai-no-api-key-hint");
+        this.civitaiFieldsRow = q("#civitai-civitai-fields");
+        this.customFilenameGroup = q("#civitai-custom-filename-group");
+        this.submitRow = q("#civitai-submit-row");
 
         // Search tab
         this.searchForm = q("#civitai-search-form");
@@ -124,6 +135,11 @@ export class CivitaiDownloaderUI {
         this.searchSubmitButton = q("#civitai-search-submit");
         this.searchResultsContainer = q("#civitai-search-results");
         this.searchPaginationContainer = q("#civitai-search-pagination");
+        this.searchSourceRadios = Array.from(this.modal.querySelectorAll('input[name="civitai-search-source"]'));
+        this.hfTaskSelect = q("#civitai-hf-task");
+        this.hfLibrarySelect = q("#civitai-hf-library");
+        this.hfSortSelect = q("#civitai-hf-sort");
+        this.hfBrowserPanel = q("#civitai-hf-browser-panel");
 
         // Status tab
         this.statusContent = q("#civitai-status-content");
@@ -140,6 +156,7 @@ export class CivitaiDownloaderUI {
         // Settings tab
         this.settingsForm = q("#civitai-settings-form");
         this.settingsApiKeyInput = q("#civitai-settings-api-key");
+        this.settingsHfTokenInput = q("#civitai-settings-hf-token");
         this.settingsHostSelect = q("#civitai-settings-host");
         this.settingsGlobalRootInput = q("#civitai-settings-global-root");
         this.settingsSetGlobalRootButton = q("#civitai-settings-set-global-root");
@@ -173,6 +190,7 @@ export class CivitaiDownloaderUI {
     async initializeUI() {
         await Promise.all([this.populateModelTypes(), this.populateBaseModels(), this.loadGlobalRootSetting()]);
         this.applySettings();
+        this.setSearchSource(this.settings.searchSource, { persist: false });
         await this.setDownloadFolder(this.preferredDefaultFolder(), { force: true });
     }
 
@@ -234,6 +252,7 @@ export class CivitaiDownloaderUI {
         if (!select || !folder || !hasOption(select, folder)) return;
         if (select.value !== folder || force) {
             select.value = folder;
+            this.companionPanel?.setPrimaryFolder(folder);
             await this.loadAndPopulateSubdirs(folder);
             if (this.subdirSelect) this.subdirSelect.value = "";
         }
@@ -302,7 +321,7 @@ export class CivitaiDownloaderUI {
 
     setDownloadBlocked(reason) {
         this.downloadBlockedReason = reason || null;
-        this.downloadSubmitButton.disabled = !!reason;
+        this.downloadSubmitButton.disabled = !!reason || (!!this.companionPanel && this.companionPanel.summary().count === 0);
         this.downloadSubmitButton.title = reason || "";
         if (this.downloadBlockedReasonEl) {
             this.downloadBlockedReasonEl.textContent = reason || "";
@@ -372,6 +391,12 @@ export class CivitaiDownloaderUI {
         this.stopStatusUpdates();
         const prev = this.previouslyFocused;
         this.previouslyFocused = null;
+        this.downloadMode = "empty";
+        this.downloadWidget = null;   // HfFileCard / HfFileBrowser in the Download tab
+        this.companionPanel = null;   // CivitaiCompanionsPanel when /civicomfy/companions answered
+        this.searchSource = "civitai";
+        this.searchBrowser = null;
+        this.hfSearchItems = [];
         if (prev && prev !== document.body && typeof prev.focus === "function" && document.contains(prev)) {
             try { prev.focus(); } catch (_) { /* ignore */ }
         }
@@ -477,6 +502,8 @@ export class CivitaiDownloaderUI {
     renderDownloadList = (items, container, emptyMessage) => renderDownloadList(this, items, container, emptyMessage);
     renderSearchResults = (items) => renderSearchResults(this, items);
     renderDownloadPreview = (data) => renderDownloadPreview(this, data);
+    renderHfSearchResults = (items) => renderHfSearchResults(this, items);
+    renderHfPagination = (metadata) => renderHfPagination(this, metadata);
 
     renderSearchPagination(metadata) {
         const container = this.searchPaginationContainer;
@@ -537,6 +564,11 @@ export class CivitaiDownloaderUI {
     handleClearGlobalRoot = () => handleClearGlobalRoot(this);
     handleDownloadSubmit = () => handleDownloadSubmit(this);
     handleSearchSubmit = () => handleSearchSubmit(this);
+    setSearchSource = (source, opts) => setSearchSource(this, source, opts);
+    openHfBrowserFromSearch = (index) => openHfBrowserFromSearch(this, index);
+    closeHfBrowser = () => closeHfBrowser(this);
+    setDownloadMode = (mode) => setDownloadMode(this, mode);
+    refreshSubmitButton = () => refreshSubmitButton(this);
     fetchAndDisplayDownloadPreview = () => fetchAndDisplayDownloadPreview(this);
     debounceFetchDownloadPreview = (delay) => debounceFetchDownloadPreview(this, delay);
     startStatusUpdates = () => startStatusUpdates(this);

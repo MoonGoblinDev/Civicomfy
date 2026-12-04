@@ -6,10 +6,13 @@
 How a download runs:
 
 1. Resolve: GET the original URL with ``Range: bytes=0-0``, following redirects by hand.
-   The API key is sent only to Civitai hosts, never to the storage host the download
-   endpoint redirects to (a presigned Cloudflare R2 URL, which rejects HEAD and any
-   extra Authorization header). The same request tells us whether ranges work
-   (206 + Content-Range) and the real file size.
+   Credentials are decided per hop: the Civitai API key goes only to Civitai hosts
+   (``is_civitai_host``), the Hugging Face token only to huggingface.co (``is_hf_host``).
+   Neither is ever sent to the storage host the download endpoint redirects to (a presigned
+   Cloudflare R2 URL for Civitai, which rejects HEAD and any extra Authorization header; a
+   signed ``*.cdn.hf.co`` / xethub URL for Hugging Face). The same request tells us whether
+   ranges work (206 + Content-Range) and the real file size. Signed URLs expire; a 403/400
+   from the storage host re-resolves the stable original URL (``_refresh_url``).
 2. Download into ``<final>.part`` (one connection) or ``<final>.parts/part_N`` (several),
    checking every segment response is a 206 with the exact Content-Range we asked for.
    A server that answers 200 to a range request makes us fall back to one connection.
@@ -67,6 +70,19 @@ try:
     from ..api.civitai import is_civitai_host  # type: ignore
 except Exception:  # B1's helper not there (yet): use the same rule locally
     is_civitai_host = _fallback_is_civitai_host
+
+# --- Hugging Face host check + error mapping (api/huggingface.py) ---
+# Tests patch the module-level names (cd.is_hf_host = ...) like is_civitai_host.
+try:
+    from ..api.huggingface import classify_hf_error, is_hf_host, parse_hf_url  # type: ignore
+except Exception:  # pragma: no cover - keep Civitai downloads working without the HF module
+    classify_hf_error = None
+    parse_hf_url = None
+
+    def is_hf_host(url_or_host: str) -> bool:
+        value = (url_or_host or "").strip().lower()
+        host = (urlsplit(value).hostname or "") if "://" in value else value.split("/")[0].split(":")[0]
+        return host.rstrip(".") in ("huggingface.co", "www.huggingface.co", "hf.co")
 
 MAX_CONNECTIONS = 16
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
@@ -173,9 +189,34 @@ def _response_message(response: requests.Response) -> str:
     return text[:300]
 
 
+def _classify_hf_http_error(status: int, url: str, body_message: str, retry_after: Optional[float],
+                            error_code: Optional[str], has_hf_token: bool) -> DownloadError:
+    """Errors from huggingface.co itself (resolve endpoint): gated, license, not found, rate limit."""
+    repo = revision = path = None
+    try:
+        parsed = parse_hf_url(url) if parse_hf_url else None
+        if parsed:
+            repo, revision, path = parsed["repo"], parsed["revision"], parsed["path"]
+    except Exception:
+        pass
+    if classify_hf_error is not None:
+        err = classify_hf_error(status, error_code, body_message, repo=repo, revision=revision, path=path,
+                                has_token=has_hf_token,
+                                retry_after=int(retry_after) if retry_after is not None else None)
+        message = err.message
+    else:
+        message = f"Hugging Face error {status}" + (f" ({body_message})" if body_message else "") + "."
+    retryable = status in (408, 429) or status >= 500
+    return DownloadError(message, status=status, retryable=retryable,
+                         retry_after=retry_after if retryable else None)
+
+
 def classify_http_error(status: int, url: str, body_message: str = "",
-                        retry_after: Optional[float] = None) -> DownloadError:
+                        retry_after: Optional[float] = None, error_code: Optional[str] = None,
+                        has_hf_token: bool = False) -> DownloadError:
     """Maps an HTTP error status to a DownloadError with a message a user can act on."""
+    if is_hf_host(url) and status in (400, 401, 403, 404, 410, 429):
+        return _classify_hf_http_error(status, url, body_message, retry_after, error_code, has_hf_token)
     civitai = is_civitai_host(url)
     detail = f" ({body_message})" if body_message else ""
     lower = (body_message or "").lower()
@@ -239,7 +280,8 @@ class ChunkDownloader:
     def __init__(self, url: str, output_path: str, num_connections: int = 4,
                  chunk_size: int = DEFAULT_CHUNK_SIZE, manager: 'DownloadManager' = None,
                  download_id: str = None, api_key: Optional[str] = None,
-                 known_size: Optional[int] = None, expected_sha256: Optional[str] = None):
+                 known_size: Optional[int] = None, expected_sha256: Optional[str] = None,
+                 hf_token: Optional[str] = None):
         if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
             raise ValueError("Download URL must be an http(s) URL")
         self.initial_url = url
@@ -255,7 +297,8 @@ class ChunkDownloader:
         self.chunk_size = max(64 * 1024, int(chunk_size or DEFAULT_CHUNK_SIZE))
         self.manager = manager
         self.download_id = download_id or "N/A"
-        self.api_key = api_key or None
+        self.api_key = api_key or None    # sent only to is_civitai_host() URLs
+        self.hf_token = hf_token or None  # sent only to is_hf_host() URLs
         self.size_hint = int(known_size) if isinstance(known_size, (int, float)) and known_size > 0 else None
         self.expected_sha256 = (expected_sha256 or "").strip().lower() or None
 
@@ -336,13 +379,16 @@ class ChunkDownloader:
         headers = {"Accept-Encoding": "identity"}
         if extra:
             headers.update(extra)
+        # Decided per URL (every redirect hop): each credential only to its own service.
         if self.api_key and is_civitai_host(url):
             headers["Authorization"] = f"Bearer {self.api_key}"
+        elif self.hf_token and is_hf_host(url):
+            headers["Authorization"] = f"Bearer {self.hf_token}"
         return headers
 
     def _open(self, url: str, extra_headers: Optional[Dict[str, str]] = None,
               read_timeout: Optional[float] = None) -> Tuple[requests.Response, str]:
-        """GET following redirects by hand so Authorization only goes to Civitai hosts."""
+        """GET following redirects by hand so Authorization only goes to Civitai / HF hosts."""
         current = url
         timeout = (self.CONNECT_TIMEOUT, read_timeout or self.DOWNLOAD_TIMEOUT)
         for _ in range(self.MAX_REDIRECTS + 1):
@@ -362,9 +408,11 @@ class ChunkDownloader:
     def _raise_for_status(self, resp: requests.Response, url: str):
         if resp.status_code < 400:
             return
-        message = _response_message(resp)
+        message = resp.headers.get("X-Error-Message") if is_hf_host(url) else None
+        message = message or _response_message(resp)
         retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-        raise classify_http_error(resp.status_code, url, message, retry_after)
+        raise classify_http_error(resp.status_code, url, message, retry_after,
+                                  error_code=resp.headers.get("X-Error-Code"), has_hf_token=bool(self.hf_token))
 
     def _track(self, resp: requests.Response):
         with self.lock:
@@ -573,7 +621,7 @@ class ChunkDownloader:
         if actual == 0:
             raise DownloadError("The server returned an empty file.")
         if not self.total_size and self.size_hint and abs(actual - self.size_hint) > max(1024 * 1024, self.size_hint * 0.05):
-            logger.warning("[Downloader %s] Size %d differs from Civitai's estimate %d.", self.download_id, actual, self.size_hint)
+            logger.warning("[Downloader %s] Size %d differs from the expected size %d.", self.download_id, actual, self.size_hint)
         if self.expected_sha256:
             if not self.sha256:
                 self.sha256 = self._hash_file(self.temp_file)

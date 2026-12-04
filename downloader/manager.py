@@ -8,8 +8,14 @@ No method calls another lock-taking method while holding it (the lock is an RLoc
 as a safety net). Network I/O, file I/O (history file, metadata, previews) and calls into
 a ChunkDownloader always happen outside the lock.
 
-The Civitai API key lives only in memory (``self._api_keys``); it is never written to
-download_history.json, never logged and never returned by ``get_status``.
+The Civitai API key and the Hugging Face token live only in memory (``self._api_keys`` /
+``self._hf_tokens``); they are never written to download_history.json, never logged and never
+returned by ``get_status``.
+
+Sources: ``download_info["source"]`` is "civitai" (default) or "huggingface". Hugging Face
+downloads carry ``hf_repo`` / ``hf_revision`` / ``hf_path`` and their ``url`` is the stable
+resolve URL (https://huggingface.co/{repo}/resolve/{rev}/{path}); the downloader re-resolves it
+to a fresh signed CDN URL on every attempt and retry.
 """
 import datetime
 import json
@@ -60,7 +66,7 @@ MAX_PREVIEW_BYTES = 20 * 1024 * 1024
 
 # Never sent to the UI by /civitai/status.
 _UI_EXCLUDED_KEYS = frozenset({
-    "downloader_instance", "api_key", "civitai_model_info", "civitai_version_info", "civitai_primary_file",
+    "downloader_instance", "api_key", "hf_token", "civitai_model_info", "civitai_version_info", "civitai_primary_file",
     "url", "output_path", "custom_filename", "model_url_or_id", "cancel_requested", "cancel_reason",
 })
 
@@ -74,7 +80,12 @@ HISTORY_RECORD_KEYS = (
     "url", "output_path", "num_connections", "model_url_or_id", "model_version_id", "model_type",
     "custom_filename", "force_redownload", "civitai_model_id", "civitai_version_id", "civitai_file_id",
     "civitai_host", "expected_sha256", "sha256",
+    "source", "hf_repo", "hf_revision", "hf_path",
 )
+# Secrets that must never reach the history file, the log or the UI.
+_SECRET_KEYS = ("api_key", "hf_token")
+SOURCE_CIVITAI = "civitai"
+SOURCE_HF = "huggingface"
 
 # Keys of a history record that a retry copies into the new queue entry.
 _RETRY_KEYS = (
@@ -84,6 +95,7 @@ _RETRY_KEYS = (
     "file_format", "file_precision", "file_model_size",
     "civitai_model_id", "civitai_version_id", "civitai_file_id", "civitai_host",
     "civitai_model_info", "civitai_version_info", "civitai_primary_file",
+    "source", "hf_repo", "hf_revision", "hf_path",
 )
 
 _RETRY_HOSTS = ("civitai.red", "civitai.com")
@@ -112,6 +124,24 @@ def _strip_token(url: Optional[str]) -> Optional[str]:
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
     except Exception:
         return url
+
+
+def _is_hf_url(url: Any) -> bool:
+    try:
+        from ..api.huggingface import is_hf_host  # type: ignore
+    except Exception:
+        return False
+    return isinstance(url, str) and is_hf_host(url)
+
+
+def _normalize_source(value: Any, url: Any = None) -> str:
+    """'civitai' | 'huggingface'. Unknown/missing: inferred from the URL (huggingface.co -> HF)."""
+    v = value.strip().lower() if isinstance(value, str) else ""
+    if v in ("huggingface", "hf", "hugging_face", "hugging face"):
+        return SOURCE_HF
+    if v == SOURCE_CIVITAI:
+        return SOURCE_CIVITAI
+    return SOURCE_HF if _is_hf_url(url) else SOURCE_CIVITAI
 
 
 def _normalize_sha256(value: Any) -> Optional[str]:
@@ -155,8 +185,12 @@ def _slim_primary_file(info: Any) -> Dict[str, Any]:
 
 def _make_history_record(info: Dict[str, Any]) -> Dict[str, Any]:
     """Slim, JSON-safe copy of a download entry for history (no API key, no descriptions)."""
-    record = {k: info.get(k) for k in HISTORY_RECORD_KEYS if k in info}
+    record = {k: info.get(k) for k in HISTORY_RECORD_KEYS if k in info}  # whitelist: no secrets
     record["url"] = _strip_token(record.get("url"))
+    record["source"] = _normalize_source(info.get("source"), info.get("url"))
+    if record["source"] != SOURCE_HF:
+        for key in ("hf_repo", "hf_revision", "hf_path"):
+            record.pop(key, None)
     record["civitai_model_info"] = _slim_model_info(info.get("civitai_model_info"))
     record["civitai_version_info"] = _slim_version_info(info.get("civitai_version_info"))
     record["civitai_primary_file"] = _slim_primary_file(info.get("civitai_primary_file"))
@@ -190,7 +224,8 @@ class DownloadManager:
         self.running: bool = True
         self.history_file = history_file or HISTORY_FILE_PATH
 
-        self._api_keys: Dict[str, str] = {}               # download_id -> key, memory only
+        self._api_keys: Dict[str, str] = {}               # download_id -> Civitai key, memory only
+        self._hf_tokens: Dict[str, str] = {}              # download_id -> HF token, memory only
         self._in_flight: Dict[str, Dict[str, Any]] = {}   # download_id -> {"record", "temp_paths"}
         self._wake = threading.Event()
         self._history_write_lock = threading.Lock()
@@ -224,17 +259,21 @@ class DownloadManager:
 
             {"success": False, "error": "<message>", "error_code": "invalid", "status_code": 400}
 
-        ``download_info`` keys used: url (Civitai download URL), output_path, num_connections
-        (clamped to 1-16), known_size (bytes, a hint only), api_key (kept in memory only),
-        expected_sha256, civitai_host, plus the display / metadata keys DownloadModel sends
-        (filename, model_name, version_name, thumbnail, thumbnail_nsfw_level, model_type,
-        file_*, civitai_model_id/version_id/file_id, civitai_model_info/version_info/primary_file).
+        ``download_info`` keys used: url (Civitai download URL or Hugging Face resolve URL),
+        output_path, num_connections (clamped to 1-16), known_size (bytes, a hint only),
+        api_key (Civitai, kept in memory only), expected_sha256, civitai_host, plus the display /
+        metadata keys DownloadModel sends (filename, model_name, version_name, thumbnail,
+        thumbnail_nsfw_level, model_type, file_*, civitai_model_id/version_id/file_id,
+        civitai_model_info/version_info/primary_file).
+        Hugging Face: source ("civitai" default | "huggingface"; inferred from a huggingface.co
+        url when missing), hf_token (kept in memory only), hf_repo, hf_revision, hf_path.
         The caller's dict is not modified.
         """
         if not isinstance(download_info, dict):
             return {"success": False, "error": "Invalid download request.", "error_code": "invalid", "status_code": 400}
         info = dict(download_info)
         api_key = info.pop("api_key", None)
+        hf_token = info.pop("hf_token", None)
         url = info.get("url")
         output_path = info.get("output_path")
         if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
@@ -246,7 +285,7 @@ class DownloadManager:
             conflict = self._find_conflict_locked(output_path)
             if conflict:
                 return self._duplicate_result(conflict, output_path)
-            download_id = self._enqueue_locked(info, api_key)
+            download_id = self._enqueue_locked(info, api_key, hf_token)
         self._wake.set()
         logger.info("Queued %s (id %s).", info.get("filename") or os.path.basename(output_path), download_id)
         return {"success": True, "download_id": download_id, "status": "queued"}
@@ -280,7 +319,8 @@ class DownloadManager:
                 return dl_id
         return None
 
-    def _enqueue_locked(self, info: Dict[str, Any], api_key: Optional[str]) -> str:
+    def _enqueue_locked(self, info: Dict[str, Any], api_key: Optional[str],
+                        hf_token: Optional[str] = None) -> str:
         download_id = f"dl_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         try:
             num = int(info.get("num_connections") or DEFAULT_CONNECTIONS)
@@ -305,11 +345,24 @@ class DownloadManager:
             "cancel_requested": False,
         })
         info.setdefault("force_redownload", False)
+        for key in _SECRET_KEYS:
+            info.pop(key, None)
+        source = _normalize_source(info.get("source"), info.get("url"))
+        info["source"] = source
+        if source == SOURCE_HF:
+            for key in ("hf_repo", "hf_revision", "hf_path"):
+                info.setdefault(key, None)
+        else:
+            info["hf_repo"] = None
         for key in ("civitai_model_info", "civitai_version_info", "civitai_primary_file"):
             if not isinstance(info.get(key), dict):
                 info[key] = {}
-        if isinstance(api_key, str) and api_key.strip():
+        # Each credential is kept only for the source that needs it (the downloader also
+        # checks the host of every request before sending either).
+        if source == SOURCE_CIVITAI and isinstance(api_key, str) and api_key.strip():
             self._api_keys[download_id] = api_key.strip()
+        if source == SOURCE_HF and isinstance(hf_token, str) and hf_token.strip():
+            self._hf_tokens[download_id] = hf_token.strip()
         self.queue.append(info)
         return download_id
 
@@ -359,6 +412,8 @@ class DownloadManager:
                        for item in self.history[:DOWNLOAD_HISTORY_LIMIT]]
         # Records from older versions point at multi-MB originals; the UI re-renders every poll.
         for item in (*queue, *active, *history):
+            item.setdefault("source", SOURCE_CIVITAI)
+            item.setdefault("hf_repo", None)
             thumb = item.get("thumbnail")
             if isinstance(thumb, str) and "original=true" in thumb:
                 item["thumbnail"] = resize_cdn_url(thumb, width=PREVIEW_WIDTH, poster="anim=false" in thumb)
@@ -419,7 +474,7 @@ class DownloadManager:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
             model_info = item.get("civitai_model_info")
-            if "api_key" in item or (isinstance(model_info, dict) and "description" in model_info):
+            if any(k in item for k in _SECRET_KEYS) or (isinstance(model_info, dict) and "description" in model_info):
                 needs_rewrite = True
             history.append(_make_history_record(item))
 
@@ -473,6 +528,7 @@ class DownloadManager:
             self.history = self.history[:DOWNLOAD_HISTORY_LIMIT]
             for old in dropped:
                 self._api_keys.pop(old.get("id"), None)
+                self._hf_tokens.pop(old.get("id"), None)
         self._mark_dirty_locked()
 
     def _flush_history(self) -> bool:
@@ -512,6 +568,7 @@ class DownloadManager:
                 dl_id = rec.get("id")
                 if dl_id not in self.active_downloads and not any(q.get("id") == dl_id for q in self.queue):
                     self._api_keys.pop(dl_id, None)
+                    self._hf_tokens.pop(dl_id, None)
             self.history = []
             self._mark_dirty_locked()
         if not self._flush_history():
@@ -558,6 +615,7 @@ class DownloadManager:
         try:
             with self.lock:
                 api_key = self._api_keys.get(download_id)
+                hf_token = self._hf_tokens.get(download_id)
             downloader = ChunkDownloader(
                 url=download_info["url"],
                 output_path=download_info["output_path"],
@@ -567,6 +625,7 @@ class DownloadManager:
                 api_key=api_key,
                 known_size=download_info.get("known_size"),
                 expected_sha256=download_info.get("expected_sha256"),
+                hf_token=hf_token,
             )
             with self.lock:
                 cancelled_early = bool(download_info.get("cancel_requested"))
@@ -592,7 +651,12 @@ class DownloadManager:
         finally:
             self._finish_download(download_id, final_status, error_msg, downloader)
 
-        if final_status == "completed":
+        if final_status == "completed" and download_info.get("source") == SOURCE_HF:
+            try:
+                self._save_hf_metadata(download_info)
+            except Exception as e:
+                logger.warning("Could not save metadata for %s: %s", download_id, e)
+        elif final_status == "completed":
             try:
                 self._save_civitai_metadata(download_info)
             except Exception as e:
@@ -638,7 +702,7 @@ class DownloadManager:
 
     # ------------------------------------------------------------------ retry
     def retry_download(self, download_id: str, api_key: Optional[str] = None,
-                       civitai_host: Optional[str] = None) -> Dict[str, Any]:
+                       civitai_host: Optional[str] = None, hf_token: Optional[str] = None) -> Dict[str, Any]:
         """Re-queues a failed/cancelled download from history. Always returns a dict:
 
         {"success": True, "message": str, "new_download_id": str, "download_id": str}
@@ -647,6 +711,8 @@ class DownloadManager:
         The download URL is re-resolved by the new attempt (presigned links expire).
         ``api_key`` falls back to the key the original download used, if still in memory.
         ``civitai_host`` ("civitai.red"/"civitai.com") rewrites the host of a Civitai download URL.
+        Hugging Face downloads reuse their stable resolve URL (never rewritten); ``hf_token`` falls
+        back to the token the original download used, if still in memory.
         """
         with self.lock:
             original = next((h for h in self.history if h.get("id") == download_id), None)
@@ -661,7 +727,9 @@ class DownloadManager:
 
             new_info = {k: original.get(k) for k in _RETRY_KEYS if k in original}
             new_info["force_redownload"] = True
-            if civitai_host in _RETRY_HOSTS:
+            source = _normalize_source(original.get("source"), original.get("url"))
+            new_info["source"] = source
+            if source == SOURCE_CIVITAI and civitai_host in _RETRY_HOSTS:
                 new_info["url"] = self._rewrite_civitai_host(new_info["url"], civitai_host)
                 new_info["civitai_host"] = civitai_host
 
@@ -670,9 +738,11 @@ class DownloadManager:
                 return self._duplicate_result(conflict, new_info["output_path"])
 
             key = api_key if isinstance(api_key, str) and api_key.strip() else self._api_keys.get(download_id)
+            token = hf_token if isinstance(hf_token, str) and hf_token.strip() else self._hf_tokens.get(download_id)
             self.history = [h for h in self.history if h.get("id") != download_id]
             self._api_keys.pop(download_id, None)
-            new_id = self._enqueue_locked(new_info, key)
+            self._hf_tokens.pop(download_id, None)
+            new_id = self._enqueue_locked(new_info, key, token)
             self._mark_dirty_locked()
         self._flush_history()
         self._wake.set()
@@ -756,6 +826,42 @@ class DownloadManager:
                 json.dump(metadata, f, indent=2, ensure_ascii=False, default=str)
             os.replace(tmp, meta_path)
             logger.debug("Saved metadata %s", meta_path)
+        except Exception as e:
+            logger.warning("Error saving metadata file %s: %s", meta_path, e)
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+    def _save_hf_metadata(self, download_info: Dict[str, Any]):
+        """Writes <model>.cminfo.json for a Hugging Face download (no token, no signed URL)."""
+        output_path = download_info.get("output_path")
+        if not output_path:
+            return
+        meta_path = os.path.splitext(output_path)[0] + METADATA_SUFFIX
+        repo = download_info.get("hf_repo")
+        sha = _normalize_sha256(download_info.get("sha256")) or _normalize_sha256(download_info.get("expected_sha256"))
+        metadata = {
+            "Source": "huggingface",
+            "Repo": repo,
+            "Revision": download_info.get("hf_revision"),
+            "Path": download_info.get("hf_path"),
+            "RepoUrl": f"https://huggingface.co/{repo}" if isinstance(repo, str) and repo else None,
+            "ModelName": download_info.get("model_name") or repo,
+            "VersionName": download_info.get("version_name"),
+            "ModelType": download_info.get("model_type"),
+            "FileName": download_info.get("filename") or os.path.basename(output_path),
+            "Hashes": {"SHA256": sha.upper()} if sha else {},
+            "SHA256Verified": bool(download_info.get("expected_sha256")),
+            "ImportedAt": _now_iso(),
+            "DownloadUrlUsed": _strip_token(download_info.get("url")),
+        }
+        tmp = meta_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=2, ensure_ascii=False, default=str)
+            os.replace(tmp, meta_path)
         except Exception as e:
             logger.warning("Error saving metadata file %s: %s", meta_path, e)
             try:

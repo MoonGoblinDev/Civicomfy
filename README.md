@@ -1,13 +1,21 @@
-# Civicomfy - Civitai Model Downloader for ComfyUI
+# Civicomfy - Civitai and Hugging Face Model Downloader for ComfyUI
 
-Civicomfy seamlessly integrates Civitai's vast model repository directly into ComfyUI, allowing you to search, download, and organize AI models without leaving your workflow.
+Civicomfy brings Civitai and Hugging Face into ComfyUI: search, download, and organize models without leaving your workflow,
+and get every file a model needs to run (text encoders, VAEs, CLIP Vision, upscalers, speed LoRAs) in one go.
 
 ## Features
 
-- **Integrated Model Search**: Search Civitai's extensive library directly from ComfyUI
-- **One-Click Downloads**: Download models with associated metadata and thumbnails
-- **Automatic Organization**: Models are automatically saved to their appropriate directories
-- **Clean UI**: Clean, intuitive interface that complements ComfyUI's aesthetic
+- **Civitai and Hugging Face search**: search either source from ComfyUI; browse any Hugging Face repo's files.
+- **Everything a model needs**: a built-in catalog knows what each model family needs in ComfyUI
+  (Wan 2.x, LTX-2.x, Hunyuan Video, Flux.1/2/3, Qwen Image, Z-Image, Chroma, HiDream, MiniMax H3, MOSS, Krea 2,
+  Anima, ERNIE, audio and 3D families and more). It covers every Civitai base model and every model family in
+  ComfyUI's own workflow templates, and offers the missing pieces with the files you already have marked as installed.
+- **Whole-version downloads**: every file a Civitai version ships (model, VAE, text encoder, upscaler, LoRA) goes to
+  the right ComfyUI folder. Wan 2.2 high/low-noise pairs are offered together.
+- **Right folder, verified file**: diffusion models, checkpoints, text encoders, VAEs and the rest land in ComfyUI's
+  folders (all-in-one checkpoints are told apart from bare diffusion models by reading the file header), and every
+  download is checked against its SHA256 hash.
+- **Fast, resumable downloads**: multi-connection downloads with retry, queue and history.
 
 ## Installation
 
@@ -30,9 +38,16 @@ ComfyUI Manager
 
 1. Start ComfyUI with Civicomfy installed.
 2. Open Civicomfy from the **Civicomfy** button in the top action bar, or from **Menu → Extensions → Civicomfy**.
-3. Search Civitai (filter by type and base model), or paste a model / version link on the Download tab.
-4. Pick a version: Civicomfy fills in the download form and chooses the matching model folder.
-5. Downloads are checked against Civitai's SHA256 hash and appear in ComfyUI's model lists when done.
+3. Search Civitai or Hugging Face, or paste a link on the Download tab: a Civitai model / version link, or a
+   Hugging Face repo, folder or file link (`https://huggingface.co/owner/repo/...`, or just `owner/repo`).
+4. Pick what to download:
+   - **Civitai**: the preview lists *Files in this version* and *Needed to run* (the companion files the model's family
+     needs, with a choice of precision). Required files you don't have yet are pre-selected.
+   - **Hugging Face**: the file browser suggests a folder for every file; selecting a model also shows *Needed to run*,
+     and ticks companions that live in the same repo.
+5. **Download selected** queues every file into its folder. Downloads are checked against their SHA256 hash and appear in
+   ComfyUI's model lists when done. GGUF files need the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) custom node;
+   Civicomfy warns when it isn't installed.
 
 ## Configuration
 
@@ -42,6 +57,10 @@ All settings live in ComfyUI's settings panel under **Civicomfy** (also editable
   Create one at [civitai.com/user/account](https://civitai.com/user/account) with the **Models: Read** (`ModelsRead`) scope or full access.
   You can also set `CIVITAI_API_KEY` in the server environment (useful for RunPod and other cloud setups).
   The key is never written to Civicomfy's history file or logs, and it is only sent to Civitai itself.
+- **Hugging Face token** (optional): needed for gated or private repos (for example FLUX.1-dev). A "Read" token from
+  [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) is enough; for gated repos also accept the
+  license on the repo's page. You can instead set `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) on the server, or log in with
+  `huggingface-cli login`. The token is only ever sent to huggingface.co. Mirrors set through `HF_ENDPOINT` are not used.
 - **Civitai site**: `civitai.red` (default, all content) or `civitai.com` (SFW site). Links from civitai.com, civitai.red and civitai.green all work.
   The server-side default can be set with `CIVITAI_HOST`.
 - **Connections per file**: 1–16 parallel connections for large files (default 4).
@@ -52,6 +71,18 @@ All settings live in ComfyUI's settings panel under **Civicomfy** (also editable
 
 Downloads only go into ComfyUI model folders (or your configured roots), and only model file types
 (`.safetensors`, `.ckpt`, `.pt`, `.pth`, `.bin`, `.gguf`, `.onnx`, `.sft`, `.zip`, and a few config formats) are allowed.
+
+## Companion catalog
+
+The catalog lives in `companions/catalog.json` and is generated by `tools/build_catalog.py` from ComfyUI's workflow
+templates, Civitai's base model list and live checks of every file (size and SHA256). To refresh it after a ComfyUI or
+Civitai update:
+
+```bash
+python tools/build_catalog.py
+```
+
+The build fails if any Civitai base model, template model family or template model file is left unmapped.
 
 ## Screenshots
 <img width="911" alt="Screenshot 2025-04-08 at 11 24 40" src="https://github.com/user-attachments/assets/b9be0c32-729d-490e-be61-2dc072cd9b15" />

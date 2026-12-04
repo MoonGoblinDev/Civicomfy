@@ -76,7 +76,15 @@ export async function handleCancelDownload(ui, downloadId) {
     }
 }
 
+function sourceOf(ui, downloadId) {
+    const d = ui.statusData || {};
+    const all = [...(d.active || []), ...(d.queue || []), ...(d.history || [])];
+    const item = all.find((i) => i && String(i.id) === String(downloadId));
+    return item && (item.source === "huggingface" || item.source === "hf") ? "hf" : "civitai";
+}
+
 export async function handleRetryDownload(ui, downloadId, button) {
+    const source = sourceOf(ui, downloadId);
     button.disabled = true;
     setButtonContent(button, "spinner");
     button.title = "Retrying…";
@@ -90,17 +98,18 @@ export async function handleRetryDownload(ui, downloadId, button) {
         const result = await CivitaiDownloaderAPI.retryDownload(downloadId, {
             api_key: settings.apiKey,
             civitai_host: settings.civitaiHost,
+            hf_token: settings.hfToken,
         });
         if (result && result.success) {
             ui.showToast(result.message || "Retry queued.", "success");
             if (settings.autoOpenStatusTab) ui.switchTab("status");
             ui.updateStatus(true);
         } else {
-            ui.showToast(errorToastText({ message: result?.error || "Unknown error", details: result?.details }, "Retry failed"), "error", 6000);
+            ui.showToast(errorToastText({ message: result?.error || "Unknown error", details: result?.details }, "Retry failed", { source }), "error", 6000);
             restore();
         }
     } catch (error) {
-        ui.showToast(errorToastText(error, "Retry failed"), "error", 6000);
+        ui.showToast(errorToastText(error, "Retry failed", { source }), "error", 6000);
         restore();
     }
 }

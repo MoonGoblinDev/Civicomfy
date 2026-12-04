@@ -14,7 +14,11 @@ export const SETTING_IDS = Object.freeze({
   hideMature: "Civicomfy.HideMature",
   nsfwBlurMinLevel: "Civicomfy.NsfwBlurMinLevel",
   searchLimit: "Civicomfy.SearchLimit",
+  hfToken: "Civicomfy.HfToken",
+  searchSource: "Civicomfy.SearchSource",
 });
+
+export const SEARCH_SOURCES = Object.freeze(["civitai", "huggingface"]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   apiKey: "",
@@ -25,6 +29,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   hideMature: true,
   nsfwBlurMinLevel: 4,
   searchLimit: 20,
+  hfToken: "",
+  searchSource: "civitai",
 });
 
 export const MAX_CONNECTIONS = 16;
@@ -32,6 +38,17 @@ export const MAX_CONNECTIONS = 16;
 // Declarations for app.registerExtension({ settings }).
 // Listed in reverse display order (ComfyUI shows later entries first within a section).
 export const SETTINGS_DEFINITIONS = [
+  {
+    id: SETTING_IDS.searchSource,
+    category: ["Civicomfy", "Search", "Source"],
+    name: "Search source (remembers the last one used)",
+    type: "combo",
+    defaultValue: DEFAULT_SETTINGS.searchSource,
+    options: [
+      { text: "Civitai", value: "civitai" },
+      { text: "Hugging Face", value: "huggingface" },
+    ],
+  },
   {
     id: SETTING_IDS.searchLimit,
     category: ["Civicomfy", "Search", "Results per page"],
@@ -101,6 +118,14 @@ export const SETTINGS_DEFINITIONS = [
     type: "hidden",
     defaultValue: DEFAULT_SETTINGS.apiKey,
   },
+  {
+    // Hidden like the Civitai key; edited in the Civicomfy Settings tab with a password field.
+    id: SETTING_IDS.hfToken,
+    category: ["Civicomfy", "Hugging Face", "Token"],
+    name: "Hugging Face access token",
+    type: "hidden",
+    defaultValue: DEFAULT_SETTINGS.hfToken,
+  },
 ];
 
 // --- Store access (new API, legacy API, then localStorage) ---
@@ -151,7 +176,10 @@ function normalize(key, value) {
   if (value === undefined || value === null) return def;
   switch (key) {
     case "apiKey":
+    case "hfToken":
       return typeof value === "string" ? value.trim() : def;
+    case "searchSource":
+      return SEARCH_SOURCES.includes(value) ? value : def;
     case "civitaiHost":
       return normalizeCivitaiHost(value);
     case "numConnections":

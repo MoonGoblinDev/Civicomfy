@@ -1,7 +1,7 @@
 [project]
 name = "civicomfy"
-description = "Civicomfy seamlessly integrates Civitai's vast model repository directly into ComfyUI, allowing you to search, download, and organize AI models without leaving your workflow."
-version = "1.2.0"
+description = "Search and download models from Civitai and Hugging Face inside ComfyUI, with every companion file a model needs (text encoders, VAEs, and more) sorted into the right folders."
+version = "1.3.0"
 license = {file = "LICENSE"}
 readme = "README.md"
 requires-python = ">=3.10"

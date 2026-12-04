@@ -73,6 +73,70 @@ def resolve_civitai_api_key(payload: Optional[Dict[str, Any]] = None) -> Optiona
     return None
 
 
+_HF_TOKEN_MAX_BYTES = 4096
+
+
+def _clean_hf_token(value: Any) -> Optional[str]:
+    """A usable token string, or None. Rejects anything that can't go into an HTTP header."""
+    if not isinstance(value, str):
+        return None
+    token = value.strip()
+    if not token or len(token) > 1024 or any(ord(c) < 33 or ord(c) > 126 for c in token):
+        return None
+    return token
+
+
+def _hf_token_file_candidates() -> List[str]:
+    """Where `huggingface-cli login` / `hf auth login` store the token (huggingface_hub rules)."""
+    paths: List[str] = []
+    explicit = os.getenv("HF_TOKEN_PATH", "").strip()
+    if explicit:
+        paths.append(os.path.expanduser(explicit))
+    hf_home = os.getenv("HF_HOME", "").strip()
+    if hf_home:
+        paths.append(os.path.join(os.path.expanduser(hf_home), "token"))
+    else:
+        xdg = os.getenv("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            paths.append(os.path.join(os.path.expanduser(xdg), "huggingface", "token"))
+        paths.append(os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "token"))
+    return paths
+
+
+def _read_hf_token_file() -> Optional[str]:
+    for path in _hf_token_file_candidates():
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                token = _clean_hf_token(fh.read(_HF_TOKEN_MAX_BYTES))
+            if token:
+                return token
+        except OSError as e:  # unreadable: try the next place, never fail the request
+            log.debug("Could not read the Hugging Face token file (%s).", type(e).__name__)
+    return None
+
+
+def resolve_hf_token(payload: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """
+    Resolve the Hugging Face token (never logged):
+    1) payload `hf_token`
+    2) `HF_TOKEN` environment variable
+    3) `HUGGING_FACE_HUB_TOKEN` environment variable
+    4) the token file written by `huggingface-cli login` ($HF_TOKEN_PATH, else $HF_HOME/token,
+       else $XDG_CACHE_HOME/huggingface/token / ~/.cache/huggingface/token)
+    """
+    if isinstance(payload, dict):
+        token = _clean_hf_token(payload.get("hf_token"))
+        if token:
+            return token
+    for env_name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        token = _clean_hf_token(os.getenv(env_name, ""))
+        if token:
+            return token
+    return _read_hf_token_file()
+
+
 def resolve_civitai_host(payload: Optional[Dict[str, Any]] = None) -> str:
     """
     Resolve the Civitai host to use:

@@ -876,6 +876,425 @@ body.civitai-modal-open {
     gap: 10px;
 }
 
+/* ===== Round 2: Hugging Face, multi-file downloads, companions ===== */
+.civitai-downloader-modal [hidden] {
+    display: none !important;
+}
+.civitai-visually-hidden {
+    position: absolute !important;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}
+
+/* Search source switch */
+.civitai-segmented {
+    display: inline-flex;
+    border: 1px solid var(--cv-border);
+    border-radius: 8px;
+    overflow: hidden;
+    margin-bottom: 12px;
+}
+.civitai-segment {
+    position: relative;
+    display: inline-flex;
+}
+.civitai-segment input {
+    position: absolute;
+    opacity: 0;
+    inset: 0;
+    margin: 0;
+    cursor: pointer;
+}
+.civitai-segment span,
+.civitai-segment .civitai-icon {
+    pointer-events: none;
+}
+.civitai-segment {
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    background-color: var(--cv-input-bg);
+    color: var(--cv-input-fg);
+    cursor: pointer;
+    font-size: 0.95em;
+}
+.civitai-segment + .civitai-segment {
+    border-left: 1px solid var(--cv-border);
+}
+.civitai-segment:has(input:checked) {
+    background-color: var(--cv-accent);
+    color: var(--cv-accent-fg);
+    font-weight: 600;
+}
+.civitai-segment:has(input:focus-visible) {
+    outline: 2px solid var(--cv-accent);
+    outline-offset: 2px;
+}
+
+/* HF avatar (used instead of thumbnails) */
+.civitai-hf-avatar {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 40px;
+    height: 40px;
+    border-radius: 8px;
+    background-color: var(--comfy-input-bg, rgba(127, 127, 127, 0.12));
+    font-size: 24px;
+}
+.civitai-hf-avatar .civitai-icon-hf {
+    width: 78%;
+    height: 78%;
+}
+.civitai-icon-hf {
+    width: 1.15em;
+    height: 1.15em;
+    object-fit: contain;
+    vertical-align: -0.2em;
+}
+.civitai-hf-avatar.large {
+    width: 72px;
+    height: 72px;
+    font-size: 44px;
+}
+.civitai-hf-avatar.status {
+    width: 72px;
+    height: 72px;
+    font-size: 40px;
+}
+
+/* Chips and badges */
+.civitai-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.78em;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background-color: var(--cv-tag-bg);
+    color: var(--cv-fg);
+    white-space: nowrap;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+}
+.civitai-chip.primary { background-color: color-mix(in srgb, var(--cv-accent) 25%, transparent); }
+.civitai-chip.required { background-color: color-mix(in srgb, var(--cv-warning) 25%, transparent); }
+.civitai-chip.optional { color: var(--cv-muted); }
+.civitai-chip.ok { background-color: color-mix(in srgb, var(--cv-success) 25%, transparent); }
+.civitai-chip.missing { background-color: color-mix(in srgb, var(--cv-danger) 20%, transparent); }
+.civitai-source-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.72em;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+}
+.civitai-source-badge.hf { background-color: #ffd21e; color: #1f2328; }
+.civitai-source-badge.civitai { background-color: color-mix(in srgb, var(--cv-accent) 25%, transparent); color: var(--cv-fg); }
+.civitai-download-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.civitai-download-title strong {
+    min-width: 0;
+}
+
+/* HF browser / card */
+.civitai-hf-back {
+    margin-bottom: 12px;
+}
+.civitai-hf-header {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    margin-bottom: 12px;
+}
+.civitai-hf-header-info {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.civitai-hf-header-info h4 {
+    margin: 0;
+    font-size: 1.1em;
+    word-break: break-all;
+}
+.civitai-hf-toolbar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-bottom: 10px;
+}
+.civitai-hf-toolbar .civitai-input {
+    flex: 1 1 220px;
+    width: auto;
+}
+.civitai-file-groups {
+    border: 1px solid var(--cv-border);
+    border-radius: 8px;
+    max-height: 380px;
+    overflow: auto;
+    background-color: var(--cv-input-bg);
+}
+.civitai-file-group + .civitai-file-group {
+    border-top: 1px solid var(--cv-border);
+}
+.civitai-file-group summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 10px;
+    cursor: pointer;
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+    background-color: var(--cv-input-bg);
+    z-index: 1;
+}
+.civitai-file-group-name {
+    word-break: break-all;
+}
+.civitai-file-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto minmax(130px, 170px) 64px;
+    gap: 8px;
+    align-items: center;
+    padding: 4px 10px 4px 24px;
+    font-size: 0.9em;
+}
+.civitai-file-row:hover {
+    background-color: var(--cv-hover);
+}
+.civitai-file-row.is-disabled {
+    color: var(--cv-muted);
+}
+.civitai-file-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    cursor: pointer;
+}
+.civitai-file-name span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.civitai-file-size {
+    color: var(--cv-muted);
+    white-space: nowrap;
+    text-align: right;
+}
+.civitai-file-row .civitai-select,
+.civitai-pick-control .civitai-select {
+    min-height: 28px;
+    padding: 3px 6px;
+    font-size: 0.9em;
+}
+.civitai-file-na {
+    font-size: 0.85em;
+}
+.civitai-file-status {
+    font-size: 0.8em;
+    font-weight: 600;
+    text-align: right;
+}
+.civitai-file-status.ok { color: var(--cv-success); }
+.civitai-file-status.info { color: var(--cv-muted); }
+.civitai-file-status.error { color: var(--cv-danger); }
+.civitai-hf-actions {
+    position: sticky;
+    bottom: -18px;
+    padding: 10px 0;
+    background-color: var(--cv-bg);
+    z-index: 2;
+}
+.civitai-hf-card .civitai-file-info {
+    margin-bottom: 12px;
+}
+.civitai-hf-card-folder {
+    max-width: 320px;
+}
+
+/* Companions / version files */
+.civitai-companions-area:empty {
+    display: none;
+}
+.civitai-companion-panel,
+.civitai-hf-companions:not(:empty) {
+    margin-top: 14px;
+}
+.civitai-section-title {
+    margin: 14px 0 8px;
+    font-size: 0.95em;
+}
+.civitai-pick-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.civitai-pick-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) minmax(150px, 260px);
+    gap: 10px;
+    align-items: start;
+    padding: 8px 10px;
+    border: 1px solid var(--cv-border);
+    border-radius: 8px;
+    background-color: var(--cv-input-bg);
+}
+.civitai-pick-row > .civitai-checkbox {
+    margin-top: 3px;
+}
+.civitai-pick-row.is-installed {
+    opacity: 0.85;
+}
+.civitai-pick-row.is-disabled {
+    opacity: 0.6;
+}
+.civitai-pick-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.civitai-pick-label {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+}
+.civitai-pick-label strong {
+    word-break: break-all;
+}
+.civitai-pick-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    font-size: 0.85em;
+    color: var(--cv-muted);
+}
+.civitai-pick-meta span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.civitai-pick-main .civitai-hint {
+    margin-top: 2px;
+}
+.civitai-variant-single {
+    font-size: 0.85em;
+    color: var(--cv-muted);
+    word-break: break-all;
+}
+.civitai-family-line,
+.civitai-main-kind {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 6px;
+}
+.civitai-main-kind.needs {
+    padding: 6px 10px;
+    border-radius: 6px;
+    background-color: color-mix(in srgb, var(--cv-accent) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--cv-accent) 40%, transparent);
+}
+.civitai-family-note {
+    margin: 0 0 8px !important;
+}
+.civitai-warning-list {
+    list-style: none;
+    margin: 6px 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.civitai-warning-list li {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--cv-warning) 55%, transparent);
+    background-color: color-mix(in srgb, var(--cv-warning) 12%, transparent);
+    word-break: break-word;
+}
+.civitai-warning-list .civitai-icon {
+    margin-top: 2px;
+    color: var(--cv-warning);
+}
+.civitai-pair-offer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px dashed var(--cv-border);
+    border-radius: 8px;
+}
+.civitai-pair-offer label {
+    cursor: pointer;
+}
+.civitai-pair-status {
+    font-size: 0.85em;
+}
+
+/* Per-item download results */
+.civitai-result-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.civitai-result {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+    align-items: center;
+    font-size: 0.88em;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background-color: var(--cv-input-bg);
+}
+.civitai-result-status {
+    font-weight: 600;
+    white-space: nowrap;
+}
+.civitai-result-label,
+.civitai-result-detail {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.civitai-result-detail {
+    color: var(--cv-muted);
+}
+.civitai-result.ok .civitai-icon,
+.civitai-result.ok .civitai-result-status { color: var(--cv-success); }
+.civitai-result.error .civitai-icon,
+.civitai-result.error .civitai-result-status { color: var(--cv-danger); }
+
 @media (max-width: 640px) {
     .civitai-search-item,
     .civitai-download-item {
@@ -888,5 +1307,18 @@ body.civitai-modal-open {
     }
     .civitai-downloader-tab span:not(.civitai-count-badge):not(#civitai-active-count) {
         display: none;
+    }
+    .civitai-file-row {
+        grid-template-columns: auto minmax(0, 1fr) auto;
+    }
+    .civitai-file-row .civitai-select,
+    .civitai-file-row .civitai-file-na {
+        grid-column: 2 / 4;
+    }
+    .civitai-pick-row {
+        grid-template-columns: auto minmax(0, 1fr);
+    }
+    .civitai-pick-control {
+        grid-column: 2;
     }
 }

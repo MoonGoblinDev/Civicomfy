@@ -112,9 +112,42 @@ export class CivitaiDownloaderAPI {
     return this._request("/civitai/global_root/clear", postJson({}));
   }
 
-  /** Retry a failed/cancelled download; the API key is re-sent because history never stores it. */
-  static retryDownload(downloadId, { api_key = "", civitai_host = "" } = {}) {
-    return this._request("/civitai/retry", postJson({ download_id: downloadId, api_key, civitai_host }));
+  /** Retry a failed/cancelled download; the API key / HF token are re-sent because history never stores them. */
+  static retryDownload(downloadId, { api_key = "", civitai_host = "", hf_token = "" } = {}) {
+    return this._request("/civitai/retry", postJson({ download_id: downloadId, api_key, civitai_host, hf_token }));
+  }
+
+  // --- Hugging Face (contract C2) ---
+
+  /** params: {query, sort, limit, page, pipeline_tag?, library?, hf_token} -> {items, metadata:{currentPage,pageSize,hasMore}} */
+  static hfSearch(params) {
+    return this._request("/civicomfy/hf/search", postJson(params));
+  }
+
+  /** params: {repo | url, revision?, path_prefix?, hf_token} -> {repo, revision, url, gated, private, ..., files:[...]} */
+  static hfRepo(params) {
+    return this._request("/civicomfy/hf/repo", postJson(params));
+  }
+
+  /** params: {url | (repo, revision, path), hf_token} -> {repo, revision, path, filename, size, sha256, url, suggested_folder, allowed} */
+  static hfFile(params) {
+    return this._request("/civicomfy/hf/file", postJson(params));
+  }
+
+  // --- Multi-file downloads and companions (contracts C6, C7) ---
+
+  /**
+   * Civitai: {model_url_or_id, model_version_id?, file_id?, api_key, civitai_host, hf_token}
+   * Hugging Face: {source: "hf", repo, revision, paths: [...], hf_token}
+   * -> {family, base_model, version_files, companions, pair, main_kind, warnings}
+   */
+  static companions(params) {
+    return this._request("/civicomfy/companions", postJson(params));
+  }
+
+  /** params: {items:[...], api_key?, hf_token?, civitai_host?, num_connections?, force_redownload?} -> {results:[...]} */
+  static downloadFiles(params) {
+    return this._request("/civicomfy/download_files", postJson(params));
   }
 
   static openPath(downloadId) {

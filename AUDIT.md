@@ -1,5 +1,42 @@
 # Civicomfy — update & audit checklist (2026-12-04)
 
+## Round 2: Hugging Face + companion models (2026-12-04)
+
+Added:
+- **Hugging Face**: search, repo/folder/file links, a file browser with a suggested folder per file, an HF token
+  (setting, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, or the `huggingface-cli login` token file), clear messages for
+  gated repos, and follow-through on renamed repos. The token only goes to huggingface.co.
+- **Companion catalog** (`companions/`, built by `tools/build_catalog.py`): covers all 123 Civitai base models
+  (family / self-contained / API-only / unsupported), all 101 ComfyUI template families with local weights, and
+  all 380 template model files. 128 families and 189 components. Hugging Face variants carry a verified size and
+  SHA256, and Civitai mirror versions are offered as alternatives.
+- **`POST /civicomfy/companions`** returns, for a Civitai version or for Hugging Face files:
+  - the version's own files with target folders;
+  - the files the family needs, with whether each is installed;
+  - the Wan 2.2 high/low pair;
+  - whether the main file is a full checkpoint or a bare diffusion model (from the safetensors header);
+  - warnings (GGUF, no files, early access).
+- **`POST /civicomfy/download_files`**: one request queues many files from Civitai, Hugging Face or the catalog,
+  each into its own validated folder. Raw URLs are refused.
+
+Verified in a real ComfyUI 0.47 run:
+- HF search and repo browsing (old repo names are followed);
+- the gated-repo message;
+- companions for Z-Image Turbo, Krea 2, the Wan 2.2 pair, LTX 2.5 and the GGUF warnings;
+- a real HF download (SHA256 checked);
+- a catalog companion queued from HF and cancelled cleanly;
+- the HF token kept out of history and logs;
+- the official Hugging Face logo in the UI.
+
+Still open (round 2):
+- [ ] Four catalog variants live in gated repos (Flux.3 Klein prompt upsampler, LTX-2.5 Gemma encoder and both LTX-2.5
+      VAEs). They have a size but no SHA256, so those downloads skip hash verification and need an HF token with
+      the license accepted.
+- [ ] `flux2-vae.safetensors` exists in two slightly different builds. Either one counts as installed.
+- [ ] Judgement calls in the catalog: "Qwen 2" maps to Qwen Image 2.1; Flux.3 and Qwen 3 are API-only; both FIBO 2
+      text encoders are marked required.
+- [ ] Re-run `tools/build_catalog.py` when ComfyUI's templates or Civitai's base models change; it fails loudly on gaps.
+
 ## Status after the overhaul (2026-12-04)
 
 Everything in P0–P6 below has been worked through except the items listed under "Still open".
