@@ -1,0 +1,135 @@
+{
+ "1": {
+  "_meta": {
+   "title": "Checkpoint"
+  },
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "model.safetensors"
+  }
+ },
+ "10": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "9",
+    0
+   ]
+  }
+ },
+ "2": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "3": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "text": "worst quality, low quality, blurry"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Source image"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "source.png"
+  }
+ },
+ "5": {
+  "class_type": "ImageScale",
+  "inputs": {
+   "crop": "center",
+   "height": 1024,
+   "image": [
+    "4",
+    0
+   ],
+   "upscale_method": "lanczos",
+   "width": 1024
+  }
+ },
+ "6": {
+  "class_type": "VAEEncode",
+  "inputs": {
+   "pixels": [
+    "5",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "7": {
+  "class_type": "RepeatLatentBatch",
+  "inputs": {
+   "amount": 2,
+   "samples": [
+    "6",
+    0
+   ]
+  }
+ },
+ "8": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 7.0,
+   "denoise": 0.7,
+   "latent_image": [
+    "7",
+    0
+   ],
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "positive": [
+    "2",
+    0
+   ],
+   "sampler_name": "euler_ancestral",
+   "scheduler": "normal",
+   "seed": 1234,
+   "steps": 25
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ }
+}

@@ -9,6 +9,7 @@ from aiohttp import web
 
 import server  # ComfyUI server instance
 from ..utils import (
+    bind_request,
     get_request_json,
     http_error_response,
     json_error,
@@ -58,6 +59,7 @@ def _parse_nsfw(value):
 
 @prompt_server.routes.post("/civitai/search")
 async def route_search_models(request):
+    bind_request(request)
     """Search Civitai models through the Meilisearch proxy at https://{host}/api/search/multi-search."""
     try:
         data = await get_request_json(request)

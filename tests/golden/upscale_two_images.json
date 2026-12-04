@@ -1,0 +1,81 @@
+{
+ "1": {
+  "_meta": {
+   "title": "Upscale model"
+  },
+  "class_type": "UpscaleModelLoader",
+  "inputs": {
+   "model_name": "RealESRGAN_x4plus.safetensors"
+  }
+ },
+ "2": {
+  "_meta": {
+   "title": "Image 1"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "Civicomfy/create_00001_.png [output]"
+  }
+ },
+ "3": {
+  "class_type": "ImageUpscaleWithModel",
+  "inputs": {
+   "image": [
+    "2",
+    0
+   ],
+   "upscale_model": [
+    "1",
+    0
+   ]
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Save upscaled 1"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/upscale",
+   "images": [
+    "3",
+    0
+   ]
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Image 2"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "source.png"
+  }
+ },
+ "6": {
+  "class_type": "ImageUpscaleWithModel",
+  "inputs": {
+   "image": [
+    "5",
+    0
+   ],
+   "upscale_model": [
+    "1",
+    0
+   ]
+  }
+ },
+ "7": {
+  "_meta": {
+   "title": "Save upscaled 2"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/upscale",
+   "images": [
+    "6",
+    0
+   ]
+  }
+ }
+}

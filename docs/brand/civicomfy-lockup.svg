@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 96" width="420" height="96" role="img" aria-label="Civicomfy">
+  <style>
+    .word { font-family: 'Space Grotesk', 'Inter', 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 62px; letter-spacing: -2.6px; fill: #0e1014; }
+    @media (prefers-color-scheme: dark) { .word { fill: #e8eaef; } }
+  </style>
+  <g transform="translate(4 8)">
+    <rect width="80" height="80" rx="20" fill="#2f6bf0"/>
+    <g transform="scale(1.25)">
+      <path d="M42.6 21.4A15 15 0 1 0 42.6 42.6" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round"/>
+      <path d="M32 24v12M27 31.5l5 5 5-5" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="42.6" cy="42.6" r="6" fill="#fff"/>
+      <circle cx="42.6" cy="42.6" r="2.4" fill="#2f6bf0"/>
+    </g>
+  </g>
+  <text class="word" x="104" y="69">civicomfy</text>
+</svg>

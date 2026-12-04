@@ -26,6 +26,7 @@ from aiohttp import web
 
 import server  # ComfyUI server instance
 from ..utils import (
+    bind_request,
     CivitaiLookupError,
     get_request_json,
     resolve_civitai_api_key,
@@ -599,6 +600,7 @@ def _all_failed_response(results: List[Dict[str, Any]]):
 
 @prompt_server.routes.post("/civicomfy/workflow/inspect")
 async def route_workflow_inspect(request):
+    bind_request(request)
     try:
         try:
             data = await get_request_json(request)
@@ -760,6 +762,7 @@ def save_workflows(request, um, entries: List[Tuple[str, Dict[str, Any]]], subdi
 
 @prompt_server.routes.post("/civicomfy/workflow/save")
 async def route_workflow_save(request):
+    bind_request(request)
     try:
         try:
             data = await get_request_json(request)
@@ -830,6 +833,7 @@ async def route_workflow_save(request):
 # ---------------------------------------------------------------------------
 @prompt_server.routes.post("/civicomfy/workflow/content")
 async def route_workflow_content(request):
+    bind_request(request)
     try:
         try:
             data = await get_request_json(request)

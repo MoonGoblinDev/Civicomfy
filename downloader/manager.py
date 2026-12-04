@@ -57,9 +57,13 @@ except ImportError:
     COMFY_PATHS_AVAILABLE = False
 
 HISTORY_FILE_PATH = os.path.join(PLUGIN_ROOT, "download_history.json")
+WS_EVENT = "civicomfy.download"
+EMIT_INTERVAL = 0.5            # seconds between progress events per download
+MAX_AUTO_RETRIES = 3           # automatic retries after a 429 with Retry-After
 HISTORY_FILE_FORMAT = 2
 MAX_CONNECTIONS = 16
 ACTIVE_STATUSES = ("starting", "downloading")
+QUEUED_STATUSES = ("queued", "waiting")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 PREVIEW_WIDTH = 450
 MAX_PREVIEW_BYTES = 20 * 1024 * 1024
@@ -68,6 +72,7 @@ MAX_PREVIEW_BYTES = 20 * 1024 * 1024
 _UI_EXCLUDED_KEYS = frozenset({
     "downloader_instance", "api_key", "hf_token", "civitai_model_info", "civitai_version_info", "civitai_primary_file",
     "url", "output_path", "custom_filename", "model_url_or_id", "cancel_requested", "cancel_reason",
+    "pause_requested", "not_before", "resume",
 })
 
 # Keys copied into a history record (plus slimmed civitai_* dicts, see _make_history_record).
@@ -81,6 +86,7 @@ HISTORY_RECORD_KEYS = (
     "custom_filename", "force_redownload", "civitai_model_id", "civitai_version_id", "civitai_file_id",
     "civitai_host", "expected_sha256", "sha256",
     "source", "hf_repo", "hf_revision", "hf_path",
+    "group", "error_code", "fix", "action", "retry_at", "deadline", "civitai_page_url", "auto_retries",
 )
 # Secrets that must never reach the history file, the log or the UI.
 _SECRET_KEYS = ("api_key", "hf_token")
@@ -95,11 +101,25 @@ _RETRY_KEYS = (
     "file_format", "file_precision", "file_model_size",
     "civitai_model_id", "civitai_version_id", "civitai_file_id", "civitai_host",
     "civitai_model_info", "civitai_version_info", "civitai_primary_file",
-    "source", "hf_repo", "hf_revision", "hf_path",
+    "source", "hf_repo", "hf_revision", "hf_path", "group", "civitai_page_url",
 )
 
 _RETRY_HOSTS = ("civitai.red", "civitai.com")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _make_paused_record(info: Dict[str, Any]) -> Dict[str, Any]:
+    """Like a history record, but keeps the paused status and what a resume needs (never secrets)."""
+    record = {k: info.get(k) for k in HISTORY_RECORD_KEYS if k in info}
+    record["url"] = _strip_token(record.get("url"))
+    record["source"] = _normalize_source(info.get("source"), info.get("url"))
+    record["civitai_model_info"] = _slim_model_info(info.get("civitai_model_info"))
+    record["civitai_version_info"] = _slim_version_info(info.get("civitai_version_info"))
+    record["civitai_primary_file"] = _slim_primary_file(info.get("civitai_primary_file"))
+    record["status"] = "paused"
+    record["speed"] = 0
+    record["resume"] = True
+    return record
 
 
 class DuplicateDownloadError(ValueError):
@@ -211,6 +231,57 @@ def _make_history_record(info: Dict[str, Any]) -> Dict[str, Any]:
     return record
 
 
+def _send_event(data: Dict[str, Any]) -> None:
+    """Push one civicomfy.download websocket event (thread-safe; a no-op outside ComfyUI)."""
+    try:
+        from server import PromptServer  # type: ignore
+        inst = getattr(PromptServer, "instance", None)
+        if inst is not None and getattr(inst, "loop", None) is not None:
+            inst.send_sync(WS_EVENT, data)
+    except Exception as e:  # never let UI bookkeeping break a download
+        logger.debug("Could not send %s: %s", WS_EVENT, e)
+
+
+def _host_kind(url: Any) -> str:
+    if _is_hf_url(url):
+        return "hf"
+    try:
+        from ..api.civitai import is_civitai_host
+        return "civitai" if isinstance(url, str) and is_civitai_host(url) else "storage"
+    except Exception:
+        return "civitai"
+
+
+def _eta(info: Dict[str, Any]) -> Optional[float]:
+    size = info.get("known_size") or info.get("file_size")
+    speed = info.get("speed") or 0
+    progress = info.get("progress") or 0
+    if not size or not speed or speed <= 0:
+        return None
+    return max(0.0, size * (1 - float(progress) / 100.0) / float(speed))
+
+
+def disk_usage() -> Optional[Dict[str, Any]]:
+    """Free space on the drive models go to (the global root when set, else ComfyUI's models dir)."""
+    path = None
+    try:
+        from ..server.routes.GetModelDirs import get_global_default_root  # type: ignore
+        root = get_global_default_root()
+        if isinstance(root, str) and root.strip() and os.path.isdir(root.strip()):
+            path = root.strip()
+    except Exception:
+        path = None
+    if path is None and folder_paths is not None:
+        path = getattr(folder_paths, "models_dir", None)
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        usage = shutil.disk_usage(path)
+        return {"path": path, "free": usage.free, "total": usage.total}
+    except OSError:
+        return None
+
+
 class DownloadManager:
     """Manages a queue of downloads, running them concurrently and saving metadata."""
 
@@ -219,6 +290,9 @@ class DownloadManager:
         self.queue: List[Dict[str, Any]] = []
         self.active_downloads: Dict[str, Dict[str, Any]] = {}
         self.history: List[Dict[str, Any]] = []
+        self.paused: Dict[str, Dict[str, Any]] = {}       # download_id -> info, kept with its partial data
+        self._groups: Dict[str, Dict[str, Any]] = {}      # group -> {"ids": [..], "callbacks": [..], "done": bool}
+        self._last_emit: Dict[str, float] = {}
         self.lock = threading.RLock()
         self.max_concurrent: int = max(1, int(max_concurrent or 1))
         self.running: bool = True
@@ -286,9 +360,11 @@ class DownloadManager:
             if conflict:
                 return self._duplicate_result(conflict, output_path)
             download_id = self._enqueue_locked(info, api_key, hf_token)
+            event = self._event_locked(info)
         self._wake.set()
+        _send_event(event)
         logger.info("Queued %s (id %s).", info.get("filename") or os.path.basename(output_path), download_id)
-        return {"success": True, "download_id": download_id, "status": "queued"}
+        return {"success": True, "download_id": download_id, "status": "queued", "group": info.get("group")}
 
     def add_to_queue(self, download_info: Dict[str, Any]) -> str:
         """Backward-compatible wrapper: returns the new id, raises DuplicateDownloadError/ValueError."""
@@ -311,6 +387,9 @@ class DownloadManager:
 
     def _find_conflict_locked(self, output_path: str) -> Optional[str]:
         key = _target_key(output_path)
+        for dl_id, item in self.paused.items():
+            if item.get("output_path") and _target_key(item["output_path"]) == key:
+                return dl_id
         for item in self.queue:
             if item.get("output_path") and _target_key(item["output_path"]) == key:
                 return item.get("id")
@@ -363,6 +442,14 @@ class DownloadManager:
             self._api_keys[download_id] = api_key.strip()
         if source == SOURCE_HF and isinstance(hf_token, str) and hf_token.strip():
             self._hf_tokens[download_id] = hf_token.strip()
+        group = info.get("group")
+        if isinstance(group, str) and group.strip():
+            info["group"] = group.strip()[:120]
+            g = self._groups.setdefault(info["group"], {"ids": [], "callbacks": [], "done": False})
+            g["ids"].append(download_id)
+            g["done"] = False
+        else:
+            info["group"] = None
         self.queue.append(info)
         return download_id
 
@@ -373,14 +460,29 @@ class DownloadManager:
         downloader = None
         found = False
         removed_from_queue = False
+        paused_info = None
+        event = None
         with self.lock:
+            if download_id in self.paused:
+                paused_info = self.paused.pop(download_id)
+                paused_info["status"] = "cancelled"
+                paused_info["error"] = reason
+                paused_info["end_time"] = _now_iso()
+                paused_info["error_code"] = "cancelled"
+                self._add_to_history_locked(paused_info)
+                event = self._event_locked(paused_info)
+                found = removed_from_queue = True
             for i, item in enumerate(self.queue):
+                if found:
+                    break
                 if item.get("id") == download_id:
                     info = self.queue.pop(i)
                     info["status"] = "cancelled"
                     info["error"] = reason
+                    info["error_code"] = "cancelled"
                     info["end_time"] = _now_iso()
                     self._add_to_history_locked(info)
+                    event = self._event_locked(info)
                     found = removed_from_queue = True
                     break
             if not found and download_id in self.active_downloads:
@@ -389,9 +491,14 @@ class DownloadManager:
                 info["cancel_reason"] = reason
                 downloader = info.get("downloader_instance")
                 found = True
+        if paused_info is not None:
+            self._remove_partial(paused_info.get("output_path"))
         if removed_from_queue:
             self._flush_history()
             self._wake.set()
+            if event:
+                _send_event(event)
+            self._check_groups([download_id])
             logger.info("Cancelled queued download %s.", download_id)
         elif downloader is not None:
             # Outside the lock: cancel() only sets events and closes sockets.
@@ -410,14 +517,233 @@ class DownloadManager:
                       for item in self.active_downloads.values()]
             history = [{k: v for k, v in item.items() if k not in _UI_EXCLUDED_KEYS}
                        for item in self.history[:DOWNLOAD_HISTORY_LIMIT]]
+            paused = [{k: v for k, v in item.items() if k not in _UI_EXCLUDED_KEYS}
+                      for item in self.paused.values()]
+        for item in active:
+            item["eta"] = _eta(item)
+        self._mark_superseded(history)
         # Records from older versions point at multi-MB originals; the UI re-renders every poll.
-        for item in (*queue, *active, *history):
+        for item in (*queue, *active, *history, *paused):
             item.setdefault("source", SOURCE_CIVITAI)
             item.setdefault("hf_repo", None)
             thumb = item.get("thumbnail")
             if isinstance(thumb, str) and "original=true" in thumb:
                 item["thumbnail"] = resize_cdn_url(thumb, width=PREVIEW_WIDTH, poster="anim=false" in thumb)
-        return {"queue": queue, "active": active, "history": history}
+        return {"queue": queue, "active": active, "history": history, "paused": paused, "disk": disk_usage()}
+
+    def _mark_superseded(self, history: List[Dict[str, Any]]) -> None:
+        """A failed or cancelled entry whose file a LATER entry downloaded and verified gets superseded=True, so the
+        UI shows "Downloaded later" instead of offering Retry. `history` is newest first (UI copies, no paths)."""
+        with self.lock:
+            paths = {h.get("id"): h.get("output_path") for h in self.history[:DOWNLOAD_HISTORY_LIMIT]}
+        done_later: set = set()
+        for item in history:  # newest first: a completed entry covers every older entry for the same file
+            path = paths.get(item.get("id"))
+            key = _target_key(path) if isinstance(path, str) and path else None
+            if item.get("status") == "completed":
+                if key:
+                    done_later.add(key)
+                continue
+            if item.get("status") in ("failed", "cancelled") and key and key in done_later:
+                item["superseded"] = True
+
+    # ------------------------------------------------------------------ websocket events
+    def _event_locked(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        ev = {
+            "id": info.get("id"), "status": info.get("status"), "progress": info.get("progress") or 0,
+            "speed": info.get("speed") or 0, "eta": _eta(info) if info.get("status") in ACTIVE_STATUSES else None,
+            "filename": info.get("filename"), "folder": info.get("model_type"), "group": info.get("group"),
+            "total_size": info.get("known_size") or info.get("file_size"),
+            "connection_type": info.get("connection_type"),
+        }
+        if info.get("error"):
+            ev["error"] = info.get("error")
+        for key in ("error_code", "fix", "action", "retry_at", "deadline"):
+            if info.get(key) is not None:
+                ev[key] = info.get(key)
+        return ev
+
+    def _emit(self, download_id: str, force: bool = False) -> None:
+        with self.lock:
+            info = (self.active_downloads.get(download_id) or self.paused.get(download_id)
+                    or next((q for q in self.queue if q.get("id") == download_id), None)
+                    or next((h for h in self.history if h.get("id") == download_id), None))
+            if info is None:
+                return
+            now = time.monotonic()
+            if not force and now - self._last_emit.get(download_id, 0.0) < EMIT_INTERVAL:
+                return
+            self._last_emit[download_id] = now
+            event = self._event_locked(info)
+        _send_event(event)
+
+    # ------------------------------------------------------------------ groups
+    def queue_files(self, items: List[Dict[str, Any]], group: Optional[str] = None) -> Dict[str, Any]:
+        """Queue several already-built download_info dicts under one group id (created when None).
+
+        Returns {"group", "results": [queue_download() result per item]}. To queue Civitai / Hugging Face /
+        catalog items by reference, use server.routes.DownloadFiles.queue_download_items (it resolves them and
+        calls this)."""
+        group = group or f"grp_{uuid.uuid4().hex[:12]}"
+        results = [self.queue_download(dict(item, group=group)) if isinstance(item, dict)
+                   else {"success": False, "error": "Invalid download request.", "error_code": "invalid",
+                         "status_code": 400} for item in items or []]
+        self._check_groups_by_name([group])
+        return {"group": group, "results": results}
+
+    def add_to_group(self, group: str, download_id: str) -> None:
+        """Count an already-queued download (e.g. a duplicate request) in a group too."""
+        with self.lock:
+            g = self._groups.setdefault(group, {"ids": [], "callbacks": [], "done": False})
+            if download_id not in g["ids"]:
+                g["ids"].append(download_id)
+
+    def _status_of_locked(self, download_id: str) -> Optional[str]:
+        if download_id in self.active_downloads:
+            return self.active_downloads[download_id].get("status")
+        if download_id in self.paused:
+            return "paused"
+        for q in self.queue:
+            if q.get("id") == download_id:
+                return q.get("status")
+        for h in self.history:
+            if h.get("id") == download_id:
+                return h.get("status")
+        return None
+
+    def group_status(self, group: str) -> Dict[str, Any]:
+        """{"done", "total", "failed", "cancelled", "paused", "finished": bool, "items": [{id, status, error?}]}.
+        done counts completed downloads; finished is True once every item is completed / failed / cancelled."""
+        with self.lock:
+            g = self._groups.get(group)
+            ids = list(g["ids"]) if g else []
+            items = []
+            for dl_id in ids:
+                st = self._status_of_locked(dl_id)
+                rec = next((h for h in self.history if h.get("id") == dl_id), None)
+                entry = {"id": dl_id, "status": st or "unknown"}
+                if rec and rec.get("error"):
+                    entry["error"] = rec.get("error")
+                    entry["error_code"] = rec.get("error_code")
+                items.append(entry)
+        statuses = [i["status"] for i in items]
+        return {
+            "group": group,
+            "total": len(items),
+            "done": statuses.count("completed"),
+            "failed": statuses.count("failed") + statuses.count("unknown"),
+            "cancelled": statuses.count("cancelled"),
+            "paused": statuses.count("paused"),
+            "finished": bool(items) and all(s in TERMINAL_STATUSES or s == "unknown" for s in statuses),
+            "items": items,
+        }
+
+    def on_group_done(self, group: str, fn) -> None:
+        """Call fn(group_status) once, when every download in the group has finished (any outcome).
+        Called at once (on this thread) if the group is already finished. fn runs on a downloader thread:
+        hop to the event loop yourself if you need it."""
+        with self.lock:
+            g = self._groups.setdefault(group, {"ids": [], "callbacks": [], "done": False})
+            g["callbacks"].append(fn)
+        self._check_groups_by_name([group])
+
+    def _check_groups(self, download_ids: List[str]) -> None:
+        with self.lock:
+            names = [name for name, g in self._groups.items() if any(i in g["ids"] for i in download_ids)]
+        self._check_groups_by_name(names)
+
+    def _check_groups_by_name(self, names: List[str]) -> None:
+        for name in names:
+            status = self.group_status(name)
+            if not status["finished"]:
+                continue
+            with self.lock:
+                g = self._groups.get(name)
+                if not g:
+                    continue
+                callbacks, g["callbacks"] = g["callbacks"], []
+                g["done"] = True
+            for fn in callbacks:
+                try:
+                    fn(status)
+                except Exception:
+                    logger.exception("Download group %s callback failed", name)
+
+    # ------------------------------------------------------------------ pause / resume
+    def pause_download(self, download_id: str) -> Dict[str, Any]:
+        """Pause a queued or active download. Active ones keep their partial data (when the server supports
+        resuming) and continue from there on resume."""
+        downloader = None
+        event = None
+        with self.lock:
+            for i, item in enumerate(self.queue):
+                if item.get("id") == download_id:
+                    info = self.queue.pop(i)
+                    info["status"] = "paused"
+                    info["speed"] = 0
+                    self.paused[download_id] = info
+                    self._mark_dirty_locked()
+                    event = self._event_locked(info)
+                    break
+            else:
+                info = self.active_downloads.get(download_id)
+                if info is None:
+                    return {"success": False, "error": "Only queued or downloading files can be paused.",
+                            "status_code": 409 if download_id in self.paused else 404}
+                info["pause_requested"] = True
+                downloader = info.get("downloader_instance")
+        if event:
+            self._flush_history()
+            _send_event(event)
+        elif downloader is not None:
+            downloader.pause()
+        return {"success": True, "download_id": download_id, "status": "paused"}
+
+    def resume_download(self, download_id: str, api_key: Optional[str] = None,
+                        hf_token: Optional[str] = None) -> Dict[str, Any]:
+        """Put a paused download back in the queue; it continues from its partial data when it can."""
+        with self.lock:
+            info = self.paused.pop(download_id, None)
+            if info is None:
+                return {"success": False, "error": "That download isn't paused.", "status_code": 404}
+            info["status"] = "queued"
+            info["resume"] = True
+            info["pause_requested"] = False
+            info["cancel_requested"] = False
+            info["error"] = None
+            info["speed"] = 0
+            if api_key and info.get("source") != SOURCE_HF and download_id not in self._api_keys:
+                self._api_keys[download_id] = api_key
+            if hf_token and info.get("source") == SOURCE_HF and download_id not in self._hf_tokens:
+                self._hf_tokens[download_id] = hf_token
+            self.queue.append(info)
+            self._mark_dirty_locked()
+            event = self._event_locked(info)
+        self._flush_history()
+        self._wake.set()
+        _send_event(event)
+        return {"success": True, "download_id": download_id, "status": "queued"}
+
+    def pause_all(self) -> int:
+        with self.lock:
+            ids = [q.get("id") for q in self.queue] + list(self.active_downloads.keys())
+        return sum(1 for i in ids if self.pause_download(i).get("success"))
+
+    def resume_all(self, api_key: Optional[str] = None, hf_token: Optional[str] = None) -> int:
+        with self.lock:
+            ids = list(self.paused.keys())
+        return sum(1 for i in ids if self.resume_download(i, api_key, hf_token).get("success"))
+
+    @staticmethod
+    def _remove_partial(output_path: Optional[str]) -> None:
+        if not output_path:
+            return
+        DownloadManager._cleanup_stale_temp_paths([output_path + ".part", output_path + ".parts"])
+        try:
+            if os.path.isfile(output_path + ".resume.json"):
+                os.remove(output_path + ".resume.json")
+        except OSError:
+            pass
 
     def _update_download_status(self, download_id: str, status: Optional[str] = None,
                                 progress: Optional[float] = None, speed: Optional[float] = None,
@@ -443,6 +769,7 @@ class DownloadManager:
             if total_size:
                 item["known_size"] = int(total_size)
                 item["file_size"] = int(total_size)
+        self._emit(download_id)
 
     # ------------------------------------------------------------------ history file
     def _load_history_from_file(self) -> List[str]:
@@ -478,11 +805,34 @@ class DownloadManager:
                 needs_rewrite = True
             history.append(_make_history_record(item))
 
+        paused_raw = data.get("paused") if isinstance(data, dict) and isinstance(data.get("paused"), list) else []
+        for rec in paused_raw:
+            if isinstance(rec, dict) and rec.get("id") and rec.get("url") and rec.get("output_path"):
+                rec = dict(rec)
+                rec["status"] = "paused"
+                rec["speed"] = 0
+                for key in _SECRET_KEYS:
+                    rec.pop(key, None)
+                self.paused[rec["id"]] = rec
+
         stale_paths: List[str] = []
         for entry in in_flight:
             if not isinstance(entry, dict):
                 continue
             rec = entry.get("record")
+            out = rec.get("output_path") if isinstance(rec, dict) else None
+            if (isinstance(rec, dict) and rec.get("id") and rec.get("url") and isinstance(out, str)
+                    and os.path.isfile(out + ".resume.json")
+                    and (os.path.isfile(out + ".part") or os.path.isdir(out + ".parts"))):
+                # Cut off by a restart with its partial data intact: offer it as Paused so Resume continues it.
+                paused = dict(rec)
+                for key in _SECRET_KEYS:
+                    paused.pop(key, None)
+                paused.update(status="paused", speed=0, resume=True,
+                              error="Interrupted: ComfyUI stopped. Resume continues where it left off.")
+                self.paused[paused["id"]] = paused
+                needs_rewrite = True
+                continue
             if isinstance(rec, dict) and rec.get("id"):
                 rec = dict(rec)
                 rec["status"] = "failed"
@@ -539,6 +889,7 @@ class DownloadManager:
                 "format": HISTORY_FILE_FORMAT,
                 "history": list(self.history[:DOWNLOAD_HISTORY_LIMIT]),
                 "in_flight": [dict(v) for v in self._in_flight.values()],
+                "paused": [_make_paused_record(v) for v in self.paused.values()],
             }
         with self._history_write_lock:
             if version <= self._history_written_version:
@@ -584,8 +935,14 @@ class DownloadManager:
             self._wake.clear()
             to_start = []
             with self.lock:
-                while len(self.active_downloads) < self.max_concurrent and self.queue:
-                    info = self.queue.pop(0)
+                while len(self.active_downloads) < self.max_concurrent:
+                    now = time.time()
+                    idx = next((i for i, q in enumerate(self.queue)
+                                if not q.get("not_before") or q["not_before"] <= now), None)
+                    if idx is None:
+                        break
+                    info = self.queue.pop(idx)
+                    info.pop("not_before", None)
                     info["status"] = "starting"
                     info["start_time"] = _now_iso()
                     info["downloader_instance"] = None
@@ -600,6 +957,7 @@ class DownloadManager:
             if to_start:
                 self._flush_history()
                 for info in to_start:
+                    self._emit(info["id"], force=True)
                     threading.Thread(target=self._download_file_wrapper, args=(info,), daemon=True,
                                      name=f"civicomfy-{info['id']}").start()
             self._wake.wait(1.0)
@@ -626,19 +984,25 @@ class DownloadManager:
                 known_size=download_info.get("known_size"),
                 expected_sha256=download_info.get("expected_sha256"),
                 hf_token=hf_token,
+                resume=bool(download_info.get("resume")),
             )
             with self.lock:
                 cancelled_early = bool(download_info.get("cancel_requested"))
+                if download_info.get("pause_requested"):
+                    downloader._paused.set()
+                    cancelled_early = True
                 if not cancelled_early:
                     download_info["downloader_instance"] = downloader
                     download_info["status"] = "downloading"
             if cancelled_early:
-                final_status = "cancelled"
-                error_msg = download_info.get("cancel_reason") or "Cancelled by user"
+                final_status = "paused" if downloader.is_paused else "cancelled"
+                error_msg = None if final_status == "paused" else (download_info.get("cancel_reason") or "Cancelled by user")
             else:
                 ok = downloader.download()
                 if ok:
                     final_status = "completed"
+                elif downloader.is_paused and not downloader.error:
+                    final_status, error_msg = "paused", None
                 elif downloader.error:
                     final_status, error_msg = "failed", downloader.error
                 elif downloader.is_cancelled:
@@ -651,6 +1015,8 @@ class DownloadManager:
         finally:
             self._finish_download(download_id, final_status, error_msg, downloader)
 
+        if final_status == "completed":
+            self._add_to_library(download_info)
         if final_status == "completed" and download_info.get("source") == SOURCE_HF:
             try:
                 self._save_hf_metadata(download_info)
@@ -666,15 +1032,112 @@ class DownloadManager:
             except Exception as e:
                 logger.warning("Could not save preview for %s: %s", download_id, e)
 
+    def _refusal(self, info: Dict[str, Any], error: Optional[str],
+                 downloader: Optional['ChunkDownloader']) -> Optional[Dict[str, Any]]:
+        """The refusal code / fix / action for a failed download (utils.refusals)."""
+        try:
+            from ..utils import refusals
+        except Exception:
+            return None
+        err = getattr(downloader, "last_error", None) if downloader is not None else None
+        status = getattr(err, "status", None)
+        retry_after = getattr(err, "retry_after", None)
+        body = str(error or "")
+        host = _host_kind(downloader.url if downloader is not None else info.get("url"))
+        if status is not None and host == "storage" and status not in (400, 403):
+            host = "civitai"
+        page = info.get("civitai_page_url")
+        if not page and info.get("civitai_model_id"):
+            h = info.get("civitai_host") or "civitai.red"
+            page = f"https://{h}/models/{info['civitai_model_id']}"
+            if info.get("civitai_version_id"):
+                page += f"?modelVersionId={info['civitai_version_id']}"
+        if not page and info.get("hf_repo"):
+            page = f"https://huggingface.co/{info['hf_repo']}"
+        with self.lock:
+            has_key = bool(self._api_keys.get(info.get("id")))
+        r = refusals.classify(status, body, host=host, page_url=page, retry_after=retry_after, has_key=has_key)
+        paid = (info.get("civitai_version_info") or {}).get("paidAccess")
+        if r.code == refusals.EARLY_ACCESS and not r.deadline and isinstance(paid, dict) and paid.get("permanent"):
+            # Civitai answers Paid access with the same "Early Access" 403, minus the deadline.
+            r = refusals.classify(403, "You do not have access to download this file", page_url=page, has_key=has_key)
+        if r.code == refusals.SCOPE:
+            try:
+                from ..api import civitai_key as K
+                K.note_response(None, "download", 403, body)
+            except Exception:
+                pass
+        out = {"error_code": r.code, "fix": r.fix, "action": r.action, "deadline": r.deadline,
+               "civitai_page_url": page}
+        if r.retry_after:
+            out["retry_after"] = r.retry_after
+        return out
+
+    def _add_to_library(self, info: Dict[str, Any]) -> None:
+        """Tell the library index about a finished file so it shows as installed at once."""
+        try:
+            from ..library import index as LI
+        except Exception:
+            return
+        add = getattr(LI, "add_file", None)
+        if not callable(add) or not info.get("output_path"):
+            return
+        try:
+            add(info["output_path"], info.get("model_type"), sha256=info.get("sha256") or info.get("expected_sha256"),
+                version_id=info.get("civitai_version_id"))
+        except Exception as e:
+            logger.debug("library.add_file failed for %s: %s", info.get("id"), e)
+
     def _finish_download(self, download_id: str, status: str, error: Optional[str],
                          downloader: Optional['ChunkDownloader']):
+        refusal = None
+        if status == "failed":
+            with self.lock:
+                current = dict(self.active_downloads.get(download_id) or {})
+            refusal = self._refusal(current, error, downloader) if current else None
+        requeued = False
         with self.lock:
             info = self.active_downloads.pop(download_id, None)
             self._in_flight.pop(download_id, None)
             if info is None:
                 self._mark_dirty_locked()
+            elif status == "paused":
+                info.pop("downloader_instance", None)
+                info["status"] = "paused"
+                info["speed"] = 0
+                info["pause_requested"] = False
+                info["resume"] = True
+                if downloader is not None:
+                    size = downloader.total_size or downloader.size_hint or 0
+                    if size:
+                        info["progress"] = max(0.0, min(99.9, downloader.downloaded * 100.0 / size))
+                self.paused[download_id] = info
+                self._mark_dirty_locked()
+            elif (status == "failed" and refusal and refusal.get("error_code") == "rate_limited"
+                  and refusal.get("retry_after") and int(info.get("auto_retries") or 0) < MAX_AUTO_RETRIES):
+                # Civitai's download limit: wait as long as it asks, then try again on our own.
+                info.pop("downloader_instance", None)
+                wait = int(refusal["retry_after"])
+                info.update(status="waiting", speed=0, error=str(error)[:500] if error else None,
+                            auto_retries=int(info.get("auto_retries") or 0) + 1, not_before=time.time() + wait,
+                            retry_at=(datetime.datetime.now(datetime.timezone.utc)
+                                      + datetime.timedelta(seconds=wait)).isoformat(),
+                            error_code="rate_limited", fix=refusal.get("fix"), action=refusal.get("action"),
+                            resume=False)
+                self.queue.append(info)
+                self._mark_dirty_locked()
+                requeued = True
             else:
                 info.pop("downloader_instance", None)
+                if refusal:
+                    for key in ("error_code", "fix", "action", "deadline", "civitai_page_url"):
+                        if refusal.get(key) is not None:
+                            info[key] = refusal[key]
+                    if refusal.get("retry_after"):
+                        info["retry_at"] = (datetime.datetime.now(datetime.timezone.utc)
+                                            + datetime.timedelta(seconds=int(refusal["retry_after"]))).isoformat()
+                elif status == "cancelled":
+                    info["error_code"] = "cancelled"
                 info["status"] = status
                 info["error"] = None if status == "completed" else (str(error)[:500] if error else None)
                 info["end_time"] = _now_iso()
@@ -695,6 +1158,12 @@ class DownloadManager:
                 self._add_to_history_locked(info)
         self._flush_history()
         self._wake.set()
+        self._emit(download_id, force=True)
+        if status != "paused" and not requeued:
+            self._check_groups([download_id])
+        if requeued:
+            # Wake the queue thread when the wait is over.
+            threading.Timer(max(1.0, float(refusal["retry_after"])) + 0.5, self._wake.set).start()
         if status == "completed":
             logger.info("Download %s completed: %s", download_id, os.path.basename(str((info or {}).get("output_path", ""))))
         else:

@@ -1,0 +1,223 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "hunyuanvideo1.5_720p_i2v_fp16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "1",
+    0
+   ],
+   "scheduler": "simple",
+   "steps": 20
+  }
+ },
+ "11": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "shift": 7.0
+  }
+ },
+ "12": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 6.0,
+   "model": [
+    "11",
+    0
+   ],
+   "negative": [
+    "9",
+    1
+   ],
+   "positive": [
+    "9",
+    0
+   ]
+  }
+ },
+ "13": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 7
+  }
+ },
+ "14": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "15": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "12",
+    0
+   ],
+   "latent_image": [
+    "9",
+    2
+   ],
+   "noise": [
+    "13",
+    0
+   ],
+   "sampler": [
+    "14",
+    0
+   ],
+   "sigmas": [
+    "10",
+    0
+   ]
+  }
+ },
+ "16": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "15",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "17": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "fps": 24.0,
+   "images": [
+    "16",
+    0
+   ]
+  }
+ },
+ "18": {
+  "_meta": {
+   "title": "Save video"
+  },
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "Civicomfy/video",
+   "format": "auto",
+   "format.codec": "auto",
+   "video": [
+    "17",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "DualCLIPLoader",
+  "inputs": {
+   "clip_name1": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+   "clip_name2": "byt5_small_glyphxl_fp16.safetensors",
+   "device": "default",
+   "type": "hunyuan_video_15"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "hunyuanvideo15_vae_fp16.safetensors"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "a red fox running through snow"
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": ""
+  }
+ },
+ "6": {
+  "_meta": {
+   "title": "Start image"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "start.png"
+  }
+ },
+ "7": {
+  "class_type": "CLIPVisionLoader",
+  "inputs": {
+   "clip_name": "sigclip_vision_patch14_384.safetensors"
+  }
+ },
+ "8": {
+  "class_type": "CLIPVisionEncode",
+  "inputs": {
+   "clip_vision": [
+    "7",
+    0
+   ],
+   "crop": "center",
+   "image": [
+    "6",
+    0
+   ]
+  }
+ },
+ "9": {
+  "class_type": "HunyuanVideo15ImageToVideo",
+  "inputs": {
+   "batch_size": 1,
+   "clip_vision_output": [
+    "8",
+    0
+   ],
+   "height": 720,
+   "length": 121,
+   "negative": [
+    "5",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "start_image": [
+    "6",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ],
+   "width": 1280
+  }
+ }
+}

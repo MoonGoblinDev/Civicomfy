@@ -1,3 +1,6 @@
+> **2.0:** this file records the 1.x update rounds. Civicomfy 2.0 is documented in `docs/2.0-build-plan.md`
+> (milestones, live test results), `docs/2.0-contracts.md` and `docs/2.0-dev-notes/`.
+
 # Civicomfy — update & audit checklist (2026-12-04)
 
 ## Round 3: workflow support (2026-12-04)

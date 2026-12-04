@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="Civicomfy">
+  <rect width="64" height="64" rx="16" fill="#2f6bf0"/>
+  <path d="M42.6 21.4A15 15 0 1 0 42.6 42.6" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round"/>
+  <path d="M32 24v12M27 31.5l5 5 5-5" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="42.6" cy="42.6" r="6" fill="#fff"/>
+  <circle cx="42.6" cy="42.6" r="2.4" fill="#2f6bf0"/>
+</svg>

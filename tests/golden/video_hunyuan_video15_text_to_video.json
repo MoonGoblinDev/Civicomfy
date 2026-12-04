@@ -1,0 +1,174 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "hunyuanvideo1.5_720p_t2v_fp16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 7
+  }
+ },
+ "11": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "12": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "9",
+    0
+   ],
+   "latent_image": [
+    "6",
+    0
+   ],
+   "noise": [
+    "10",
+    0
+   ],
+   "sampler": [
+    "11",
+    0
+   ],
+   "sigmas": [
+    "7",
+    0
+   ]
+  }
+ },
+ "13": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "12",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "14": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "fps": 24.0,
+   "images": [
+    "13",
+    0
+   ]
+  }
+ },
+ "15": {
+  "_meta": {
+   "title": "Save video"
+  },
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "Civicomfy/video",
+   "format": "auto",
+   "format.codec": "auto",
+   "video": [
+    "14",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "DualCLIPLoader",
+  "inputs": {
+   "clip_name1": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+   "clip_name2": "byt5_small_glyphxl_fp16.safetensors",
+   "device": "default",
+   "type": "hunyuan_video_15"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "hunyuanvideo15_vae_fp16.safetensors"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "a red fox running through snow"
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": ""
+  }
+ },
+ "6": {
+  "class_type": "EmptyHunyuanVideo15Latent",
+  "inputs": {
+   "batch_size": 1,
+   "height": 720,
+   "length": 121,
+   "width": 1280
+  }
+ },
+ "7": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "1",
+    0
+   ],
+   "scheduler": "simple",
+   "steps": 20
+  }
+ },
+ "8": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "shift": 7.0
+  }
+ },
+ "9": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 6.0,
+   "model": [
+    "8",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ]
+  }
+ }
+}

@@ -1,6 +1,7 @@
 # ================================================
 # File: server/utils.py
 # ================================================
+import contextvars
 import logging
 import os
 from typing import Any, Dict, List, Optional
@@ -51,26 +52,58 @@ def http_error_response(http_err: web.HTTPException) -> web.Response:
     return json_error(http_err.status, http_err.reason or "Error", details)
 
 
-def resolve_civitai_api_key(payload: Optional[Dict[str, Any]] = None) -> Optional[str]:
+_REQUEST: "contextvars.ContextVar" = contextvars.ContextVar("civicomfy_request", default=None)
+
+
+def bind_request(request) -> None:
+    """Remember the current aiohttp request for this task (and threads started with asyncio.to_thread), so
+    deep helpers resolve the right user's Civitai key / HF token without passing the request around."""
+    _REQUEST.set(request)
+
+
+def current_request():
+    return _REQUEST.get()
+
+
+def _key_module():
+    try:
+        from ..api import civitai_key as K
+        return K
+    except Exception:  # pragma: no cover - B's module missing or broken
+        return None
+
+
+def resolve_civitai_api_key(payload: Optional[Dict[str, Any]] = None, request=None) -> Optional[str]:
     """
-    Resolve API key priority:
-    1) Explicit key from request payload (`api_key`)
-    2) `CIVITAI_API_KEY` environment variable
+    The Civitai key for a request (never logged, never returned to the browser):
+    1) the key stored on the server for the request's ComfyUI user (api.civitai_key, set under Accounts)
+    2) `CIVITAI_API_KEY` (also through api.civitai_key)
+    3) transition only: an `api_key` sent in the body by the 1.x UI
     """
+    request = request if request is not None else _REQUEST.get()
+    K = _key_module()
+    if K is not None:
+        try:
+            key = K.get_civitai_key(request)
+        except Exception as e:  # never fail a request over the key store
+            log.debug("Key store unavailable: %s", type(e).__name__)
+            key = None
+        if key:
+            return key
     request_key = ""
     if isinstance(payload, dict):
         raw_key = payload.get("api_key", "")
         if isinstance(raw_key, str):
             request_key = raw_key.strip()
-
     if request_key:
         return request_key
-
     env_key = os.getenv("CIVITAI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+    return env_key or None
 
-    return None
+
+def civitai_key_from_request(request) -> Optional[str]:
+    """Shorthand for routes that have no JSON body."""
+    return resolve_civitai_api_key(None, request)
 
 
 _HF_TOKEN_MAX_BYTES = 4096
@@ -117,15 +150,80 @@ def _read_hf_token_file() -> Optional[str]:
     return None
 
 
-def resolve_hf_token(payload: Optional[Dict[str, Any]] = None) -> Optional[str]:
+# --- Hugging Face token stored on the server (per ComfyUI user, next to the Civitai credentials) ---
+HF_TOKEN_FILE = "hf_token.json"
+
+
+def _hf_token_path(request=None) -> Optional[str]:
+    K = _key_module()
+    if K is None:
+        return None
+    try:
+        d = K.credentials_dir(request)
+    except Exception:
+        return None
+    return os.path.join(d, HF_TOKEN_FILE) if d else None
+
+
+def stored_hf_token(request=None) -> Optional[str]:
+    path = _hf_token_path(request)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        import json
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return _clean_hf_token(data.get("token") if isinstance(data, dict) else None)
+    except Exception as e:
+        log.debug("Could not read the stored Hugging Face token (%s).", type(e).__name__)
+        return None
+
+
+def save_hf_token(request, token: Any) -> None:
+    """Store (or with token=None, remove) the Hugging Face token. Raises ValueError for a bad token."""
+    path = _hf_token_path(request)
+    if not path:
+        raise ValueError("Civicomfy can't find ComfyUI's user folder to store the token.")
+    if token is None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    clean = _clean_hf_token(token)
+    if not clean:
+        raise ValueError("That doesn't look like a Hugging Face token.")
+    K = _key_module()
+    K.atomic_write_json(path, {"token": clean}, mode=0o600)
+
+
+def hf_token_status(request=None) -> Dict[str, Any]:
+    """{"has_token", "source": "stored" | "env" | "file" | None, "hint": "••••abcd" | None}. Never the token."""
+    token, source = stored_hf_token(request), "stored"
+    if not token:
+        for env_name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            token = _clean_hf_token(os.getenv(env_name, ""))
+            if token:
+                source = "env"
+                break
+    if not token:
+        token, source = _read_hf_token_file(), "file"
+    return {"has_token": bool(token), "source": source if token else None,
+            "hint": ("••••" + token[-4:]) if token else None}
+
+
+def resolve_hf_token(payload: Optional[Dict[str, Any]] = None, request=None) -> Optional[str]:
     """
     Resolve the Hugging Face token (never logged):
-    1) payload `hf_token`
-    2) `HF_TOKEN` environment variable
-    3) `HUGGING_FACE_HUB_TOKEN` environment variable
-    4) the token file written by `huggingface-cli login` ($HF_TOKEN_PATH, else $HF_HOME/token,
-       else $XDG_CACHE_HOME/huggingface/token / ~/.cache/huggingface/token)
+    1) the token stored on the server for the request's user (Settings › Hugging Face)
+    2) transition only: payload `hf_token` from the 1.x UI
+    3) `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`
+    4) the token file written by `huggingface-cli login`
     """
+    request = request if request is not None else _REQUEST.get()
+    token = stored_hf_token(request)
+    if token:
+        return token
     if isinstance(payload, dict):
         token = _clean_hf_token(payload.get("hf_token"))
         if token:

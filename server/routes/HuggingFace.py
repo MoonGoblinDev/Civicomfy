@@ -14,7 +14,7 @@ from typing import Any, Dict, Optional
 from aiohttp import web
 
 import server  # ComfyUI server instance
-from ..utils import get_request_json, http_error_response, json_error, resolve_hf_token
+from ..utils import bind_request, get_request_json, http_error_response, json_error, resolve_hf_token
 from ...api.huggingface import (
     DEFAULT_SORT,
     SEARCH_MAX_LIMIT,
@@ -99,6 +99,7 @@ def _target_from_payload(data: Dict[str, Any]) -> Dict[str, Any]:
 
 @prompt_server.routes.post("/civicomfy/hf/search")
 async def route_hf_search(request):
+    bind_request(request)
     """{query, sort: downloads|likes|trending|updated, limit, page, pipeline_tag?, library?, hf_token?}
     -> {"items": [...], "metadata": {"currentPage", "pageSize", "hasMore"}}"""
     try:
@@ -166,6 +167,7 @@ def _repo_listing(api: HuggingFaceAPI, target: Dict[str, Any], path_prefix: Opti
 
 @prompt_server.routes.post("/civicomfy/hf/repo")
 async def route_hf_repo(request):
+    bind_request(request)
     """{repo | url, revision?, path_prefix?, hf_token?} -> repo summary + every file (recursive)."""
     try:
         data = await get_request_json(request)
@@ -196,6 +198,7 @@ async def route_hf_repo(request):
 
 @prompt_server.routes.post("/civicomfy/hf/file")
 async def route_hf_file(request):
+    bind_request(request)
     """{url | (repo, revision, path), hf_token?} -> {repo, revision, path, filename, size, sha256, url,
     suggested_folder, allowed}"""
     try:
@@ -219,3 +222,56 @@ async def route_hf_file(request):
     except Exception as e:
         log.exception("Hugging Face file lookup failed")
         return json_error(500, "Internal Server Error", str(e))
+
+
+# ---------------------------------------------------------------------------
+# The Hugging Face token lives on the server (2.0). The browser only sees whether one is set.
+# ---------------------------------------------------------------------------
+def _hf_settings_allowed(request) -> Optional[web.Response]:
+    try:
+        from ...api import civitai_key as K
+        K.require_settings_change_allowed(request)
+    except ImportError:
+        return None
+    except Exception as e:  # SpendRefused("remote_client")
+        message = getattr(e, "message", None) or "Change this from the computer running ComfyUI."
+        return json_error(403, message, code="remote_client")
+    return None
+
+
+@prompt_server.routes.get("/civicomfy/hf/token")
+async def route_hf_token_status(request):
+    from ..utils import hf_token_status
+    return web.json_response(hf_token_status(request))
+
+
+@prompt_server.routes.post("/civicomfy/hf/token")
+async def route_hf_token_save(request):
+    """Body: {token}. Saves it for this ComfyUI user (owner-only file). Also used once to migrate the 1.x setting."""
+    from ..utils import hf_token_status, save_hf_token
+    refused = _hf_settings_allowed(request)
+    if refused is not None:
+        return refused
+    try:
+        data = await get_request_json(request)
+    except web.HTTPException as http_err:
+        return http_error_response(http_err)
+    token = data.get("token") if isinstance(data, dict) else None
+    try:
+        save_hf_token(request, token)
+    except ValueError as e:
+        return json_error(400, str(e), code="invalid_token", fix="Copy a read token from huggingface.co/settings/tokens.")
+    return web.json_response(hf_token_status(request))
+
+
+@prompt_server.routes.delete("/civicomfy/hf/token")
+async def route_hf_token_delete(request):
+    from ..utils import hf_token_status, save_hf_token
+    refused = _hf_settings_allowed(request)
+    if refused is not None:
+        return refused
+    try:
+        save_hf_token(request, None)
+    except ValueError as e:
+        return json_error(400, str(e))
+    return web.json_response(hf_token_status(request))

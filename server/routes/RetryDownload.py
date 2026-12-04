@@ -7,7 +7,7 @@ import logging
 from aiohttp import web
 
 import server  # ComfyUI server instance
-from ..utils import resolve_civitai_api_key, resolve_hf_token
+from ..utils import bind_request, resolve_civitai_api_key, resolve_hf_token
 from ...downloader.manager import manager as download_manager
 
 logger = logging.getLogger("civicomfy")
@@ -31,6 +31,7 @@ def _requested_host(data: dict):
 
 @prompt_server.routes.post("/civitai/retry")
 async def route_retry_download(request):
+    bind_request(request)
     """Retries a failed/cancelled download. Body: {download_id, api_key?, civitai_host?, hf_token?}.
     The manager keeps each credential only for the source that needs it (Civitai key for Civitai
     downloads, HF token for Hugging Face downloads)."""

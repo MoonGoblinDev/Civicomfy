@@ -1,0 +1,471 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "_meta": {
+   "title": "Rewrite prompt"
+  },
+  "class_type": "TextGenerateLTX2Prompt",
+  "inputs": {
+   "clip": [
+    "9",
+    0
+   ],
+   "image": [
+    "8",
+    0
+   ],
+   "max_length": 600,
+   "prompt": "a red fox running through snow",
+   "sampling_mode": "on",
+   "sampling_mode.min_p": 0.05,
+   "sampling_mode.presence_penalty": 0.0,
+   "sampling_mode.repetition_penalty": 1.15,
+   "sampling_mode.seed": 0,
+   "sampling_mode.temperature": 0.7,
+   "sampling_mode.top_k": 64,
+   "sampling_mode.top_p": 0.95,
+   "thinking": false,
+   "use_default_template": true
+  }
+ },
+ "11": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": [
+    "10",
+    0
+   ]
+  }
+ },
+ "12": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": "pc game, console game, video game, cartoon, childish, ugly"
+  }
+ },
+ "13": {
+  "class_type": "LTXVConditioning",
+  "inputs": {
+   "frame_rate": 24.0,
+   "negative": [
+    "12",
+    0
+   ],
+   "positive": [
+    "11",
+    0
+   ]
+  }
+ },
+ "14": {
+  "class_type": "EmptyLTXVLatentVideo",
+  "inputs": {
+   "batch_size": 1,
+   "height": 360,
+   "length": 121,
+   "width": 640
+  }
+ },
+ "15": {
+  "class_type": "LTXVImgToVideoInplace",
+  "inputs": {
+   "bypass": false,
+   "image": [
+    "8",
+    0
+   ],
+   "latent": [
+    "14",
+    0
+   ],
+   "strength": 0.7,
+   "vae": [
+    "2",
+    0
+   ]
+  }
+ },
+ "16": {
+  "class_type": "LTXVEmptyLatentAudio",
+  "inputs": {
+   "audio_vae": [
+    "3",
+    0
+   ],
+   "batch_size": 1,
+   "frame_rate": 24,
+   "frames_number": 121
+  }
+ },
+ "17": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "16",
+    0
+   ],
+   "video_latent": [
+    "15",
+    0
+   ]
+  }
+ },
+ "18": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+  }
+ },
+ "19": {
+  "class_type": "LTXVDualCFGGuider",
+  "inputs": {
+   "audio_cfg": 1.0,
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "13",
+    1
+   ],
+   "positive": [
+    "13",
+    0
+   ],
+   "video_cfg": 1.0
+  }
+ },
+ "2": {
+  "_meta": {
+   "title": "Video VAE"
+  },
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "ltx-2.5-video-vae-bf16.safetensors"
+  }
+ },
+ "20": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 7
+  }
+ },
+ "21": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler_ancestral"
+  }
+ },
+ "22": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "19",
+    0
+   ],
+   "latent_image": [
+    "17",
+    0
+   ],
+   "noise": [
+    "20",
+    0
+   ],
+   "sampler": [
+    "21",
+    0
+   ],
+   "sigmas": [
+    "18",
+    0
+   ]
+  }
+ },
+ "23": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "22",
+    0
+   ]
+  }
+ },
+ "24": {
+  "class_type": "LatentUpscaleModelLoader",
+  "inputs": {
+   "model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+  }
+ },
+ "25": {
+  "class_type": "LTXVLatentUpsampler",
+  "inputs": {
+   "samples": [
+    "23",
+    0
+   ],
+   "upscale_model": [
+    "24",
+    0
+   ],
+   "vae": [
+    "2",
+    0
+   ]
+  }
+ },
+ "26": {
+  "class_type": "LTXVImgToVideoInplace",
+  "inputs": {
+   "bypass": false,
+   "image": [
+    "8",
+    0
+   ],
+   "latent": [
+    "25",
+    0
+   ],
+   "strength": 1.0,
+   "vae": [
+    "2",
+    0
+   ]
+  }
+ },
+ "27": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "23",
+    1
+   ],
+   "video_latent": [
+    "26",
+    0
+   ]
+  }
+ },
+ "28": {
+  "class_type": "LTXVDualCFGGuider",
+  "inputs": {
+   "audio_cfg": 1.0,
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "13",
+    1
+   ],
+   "positive": [
+    "13",
+    0
+   ],
+   "video_cfg": 1.0
+  }
+ },
+ "29": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 0
+  }
+ },
+ "3": {
+  "_meta": {
+   "title": "Audio VAE"
+  },
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "ltx-2.5-audio-vae-bf16.safetensors"
+  }
+ },
+ "30": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler_ancestral"
+  }
+ },
+ "31": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "0.85, 0.7250, 0.4219, 0.0"
+  }
+ },
+ "32": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "28",
+    0
+   ],
+   "latent_image": [
+    "27",
+    0
+   ],
+   "noise": [
+    "29",
+    0
+   ],
+   "sampler": [
+    "30",
+    0
+   ],
+   "sigmas": [
+    "31",
+    0
+   ]
+  }
+ },
+ "33": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "32",
+    0
+   ]
+  }
+ },
+ "34": {
+  "class_type": "VAEDecodeTiled",
+  "inputs": {
+   "overlap": 64,
+   "samples": [
+    "33",
+    0
+   ],
+   "temporal_overlap": 16,
+   "temporal_size": 64,
+   "tile_size": 512,
+   "vae": [
+    "2",
+    0
+   ]
+  }
+ },
+ "35": {
+  "class_type": "LTXVAudioVAEDecode",
+  "inputs": {
+   "audio_vae": [
+    "3",
+    0
+   ],
+   "samples": [
+    "33",
+    1
+   ]
+  }
+ },
+ "36": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "audio": [
+    "35",
+    0
+   ],
+   "fps": 24.0,
+   "images": [
+    "34",
+    0
+   ]
+  }
+ },
+ "37": {
+  "_meta": {
+   "title": "Save video"
+  },
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "Civicomfy/video",
+   "format": "auto",
+   "format.codec": "auto",
+   "video": [
+    "36",
+    0
+   ]
+  }
+ },
+ "4": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+   "device": "default",
+   "type": "ltxv"
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Start image"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "start.png"
+  }
+ },
+ "6": {
+  "class_type": "ResizeImageMaskNode",
+  "inputs": {
+   "input": [
+    "5",
+    0
+   ],
+   "resize_type": "scale dimensions",
+   "resize_type.crop": "center",
+   "resize_type.height": 720,
+   "resize_type.width": 1280,
+   "scale_method": "lanczos"
+  }
+ },
+ "7": {
+  "class_type": "ResizeImageMaskNode",
+  "inputs": {
+   "input": [
+    "6",
+    0
+   ],
+   "resize_type": "scale longer dimension",
+   "resize_type.longer_size": 1536,
+   "scale_method": "area"
+  }
+ },
+ "8": {
+  "class_type": "LTXVPreprocess",
+  "inputs": {
+   "image": [
+    "7",
+    0
+   ],
+   "img_compression": 18
+  }
+ },
+ "9": {
+  "_meta": {
+   "title": "Prompt rewriter"
+  },
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "gemma4_e2b_it_int8_convrot.safetensors",
+   "device": "default",
+   "type": "ltxv"
+  }
+ }
+}

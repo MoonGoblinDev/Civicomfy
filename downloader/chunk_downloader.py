@@ -34,7 +34,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -176,6 +176,9 @@ def _response_message(response: requests.Response) -> str:
                 val = data.get(key)
                 if isinstance(val, str) and val.strip() and val.strip() not in parts:
                     parts.append(val.strip())
+            deadline = data.get("deadline") or data.get("earlyAccessDeadline")
+            if isinstance(deadline, (str, int, float)) and str(deadline).strip():
+                parts.append(f"deadline: {str(deadline).strip()[:40]}")
             if parts:
                 return " - ".join(parts)[:300]
     except ValueError:
@@ -281,7 +284,7 @@ class ChunkDownloader:
                  chunk_size: int = DEFAULT_CHUNK_SIZE, manager: 'DownloadManager' = None,
                  download_id: str = None, api_key: Optional[str] = None,
                  known_size: Optional[int] = None, expected_sha256: Optional[str] = None,
-                 hf_token: Optional[str] = None):
+                 hf_token: Optional[str] = None, resume: bool = False):
         if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
             raise ValueError("Download URL must be an http(s) URL")
         self.initial_url = url
@@ -290,6 +293,7 @@ class ChunkDownloader:
         self.output_path = Path(output_path)
         self.temp_file = self.output_path.with_name(self.output_path.name + ".part")
         self.parts_dir = self.output_path.with_name(self.output_path.name + ".parts")
+        self.resume_file = self.output_path.with_name(self.output_path.name + ".resume.json")
         # Kept for callers that used the old attribute name.
         self.temp_dir = self.parts_dir
 
@@ -310,6 +314,13 @@ class ChunkDownloader:
         self.error: Optional[str] = None
         self.sha256: Optional[str] = None
         self.cancel_reason: Optional[str] = None
+        # The last DownloadError (status, retry_after, message) for the refusal mapping in the manager.
+        self.last_error: Optional[DownloadError] = None
+        # Pause = a cancel that keeps the partial data (and a .resume.json) for a later resume=True run.
+        self.resume = bool(resume)
+        self._paused = threading.Event()
+        self._resume_segments: Optional[int] = None
+        self._resumed_bytes = 0
 
         self.lock = threading.Lock()
         self._resolve_lock = threading.Lock()
@@ -344,6 +355,15 @@ class ChunkDownloader:
             self._user_cancelled.set()
         self._stop()
 
+    @property
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def pause(self):
+        """Stops the download but keeps the partial data so a resume=True run continues it."""
+        self._paused.set()
+        self.cancel("Paused")
+
     def _stop(self):
         self._stop_event.set()
         with self.lock:
@@ -354,11 +374,13 @@ class ChunkDownloader:
             except Exception:
                 pass
 
-    def _fail(self, message: str):
+    def _fail(self, message: str, err: Optional["DownloadError"] = None):
         """Records the first real error and stops every other thread."""
         with self.lock:
             if self.error is None:
                 self.error = message
+                if err is not None:
+                    self.last_error = err
         logger.warning("[Downloader %s] %s", self.download_id, message)
         self._stop()
 
@@ -539,11 +561,22 @@ class ChunkDownloader:
         success = False
         try:
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
-            self._cleanup_temp()  # stale temp from an earlier, interrupted run of the same target
+            saved = self._read_resume_state() if self.resume else None
+            if saved is None:
+                self._cleanup_temp()  # stale temp from an earlier, interrupted run of the same target
             self._resolve_and_probe()
+            if saved is not None and not self._accept_resume_state(saved):
+                self._cleanup_temp()
 
             use_multi = (self.supports_ranges and self.num_connections > 1
                          and self.total_size >= self.MIN_SIZE_FOR_MULTI)
+            if self._resume_segments is not None:
+                use_multi = self._resume_segments > 1
+            if self.supports_ranges and self.total_size:
+                segments = self._resume_segments or (max(1, min(self.num_connections,
+                                                               math.ceil(self.total_size / self.MIN_SEGMENT_SIZE)))
+                                                     if use_multi else 1)
+                self._write_resume_state(segments, log=False)
             if use_multi:
                 try:
                     self._download_multi()
@@ -577,6 +610,8 @@ class ChunkDownloader:
             with self.lock:
                 if self.error is None:
                     self.error = str(e)
+                if self.last_error is None:
+                    self.last_error = e
             logger.warning("[Downloader %s] Failed: %s", self.download_id, self.error)
             return False
         except Exception as e:
@@ -590,7 +625,12 @@ class ChunkDownloader:
                 self._stop()
             self._join_threads()
             if not success:
-                self._cleanup_temp()
+                if self.is_paused and self.supports_ranges and self.total_size:
+                    self._write_resume_state()
+                else:
+                    self._cleanup_temp()
+            else:
+                self._remove_resume_state()
             self._speed = 0.0
 
     def _join_threads(self):
@@ -598,8 +638,70 @@ class ChunkDownloader:
             if t.is_alive() and t is not threading.current_thread():
                 t.join()
 
+    # ------------------------------------------------------------------ pause / resume state
+    def _write_resume_state(self, segments: Optional[int] = None, log: bool = True):
+        if segments is None:
+            segments = len(self._seg_done) if self.connection_type.startswith("Multi") else 1
+        data = {"total_size": self.total_size, "segments": segments, "expected_sha256": self.expected_sha256}
+        try:
+            tmp = self.resume_file.with_name(self.resume_file.name + ".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, self.resume_file)
+            if log:
+                logger.info("[Downloader %s] Paused at %d of %d bytes.", self.download_id, self.downloaded, self.total_size)
+        except OSError as e:
+            logger.warning("[Downloader %s] Could not save the pause state (%s); the download will restart.",
+                           self.download_id, e)
+            self._cleanup_temp()
+
+    def _read_resume_state(self) -> Optional[Dict[str, Any]]:
+        try:
+            data = json.loads(self.resume_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _remove_resume_state(self):
+        try:
+            if self.resume_file.is_file():
+                self.resume_file.unlink()
+        except OSError:
+            pass
+
+    def _accept_resume_state(self, saved: Dict[str, Any]) -> bool:
+        """After the probe: continue from the partial data when the remote file is the same size and ranges work."""
+        try:
+            total = int(saved.get("total_size") or 0)
+            segments = int(saved.get("segments") or 1)
+        except (TypeError, ValueError):
+            return False
+        if not (self.supports_ranges and total and total == self.total_size and 1 <= segments <= 64):
+            logger.info("[Downloader %s] Can't resume (the file changed or ranges are off); starting over.",
+                        self.download_id)
+            return False
+        if segments == 1:
+            have = self.temp_file.stat().st_size if self.temp_file.is_file() else 0
+            if have <= 0 or have > total:
+                return False
+            self._resumed_bytes = have
+        else:
+            if not self.parts_dir.is_dir():
+                return False
+            seg_size = math.ceil(total / segments)
+            have = 0
+            for i in range(segments):
+                part = self.parts_dir / f"part_{i}"
+                expected = max(0, min(total, i * seg_size + seg_size) - i * seg_size)
+                have += min(expected, part.stat().st_size) if part.is_file() else 0
+            self._resumed_bytes = have
+        self._resume_segments = segments
+        self._reset_progress(self._resumed_bytes)
+        logger.info("[Downloader %s] Resuming at %d of %d bytes.", self.download_id, self._resumed_bytes, total)
+        return True
+
     def _cleanup_temp(self):
         """Removes our temp artifacts. Never touches the final output file."""
+        self._remove_resume_state()
         try:
             if self.temp_file.is_file():
                 self.temp_file.unlink()
@@ -650,7 +752,12 @@ class ChunkDownloader:
         hasher = hashlib.sha256()
         written = 0
         attempt = 0
-        open(self.temp_file, "wb").close()
+        hash_later = False
+        if self._resume_segments == 1 and self._resumed_bytes > 0 and self.temp_file.is_file():
+            written = self._resumed_bytes   # continue the paused .part; _finalize hashes the whole file
+            hash_later = True
+        else:
+            open(self.temp_file, "wb").close()
 
         while True:
             self._check_stop()
@@ -661,6 +768,7 @@ class ChunkDownloader:
                 extra["Range"] = f"bytes={written}-"
             elif written > 0:  # cannot resume: start over
                 written = 0
+                hash_later = False
                 hasher = hashlib.sha256()
                 open(self.temp_file, "wb").close()
                 self._reset_progress(0)
@@ -675,6 +783,7 @@ class ChunkDownloader:
                     if not cr or cr[0] != written:
                         # Server sent the whole file (or something else): restart from zero.
                         written = 0
+                        hash_later = False
                         hasher = hashlib.sha256()
                         open(self.temp_file, "wb").close()
                         self._reset_progress(0)
@@ -701,7 +810,7 @@ class ChunkDownloader:
                         self._add_progress(len(chunk))
                 if self.total_size and written < self.total_size:
                     raise DownloadError(f"Connection closed early ({written} of {self.total_size} bytes).", retryable=True)
-                self.sha256 = hasher.hexdigest()
+                self.sha256 = None if hash_later else hasher.hexdigest()
                 return
             except _Stopped:
                 raise
@@ -735,6 +844,9 @@ class ChunkDownloader:
     def _download_multi(self):
         n = self.num_connections
         n = max(1, min(n, math.ceil(self.total_size / self.MIN_SEGMENT_SIZE)))
+        resuming = self._resume_segments is not None and self._resume_segments > 1
+        if resuming:
+            n = self._resume_segments
         self.connection_type = f"Multi ({n})"
         self._report(connection_type=self.connection_type)
         logger.info("[Downloader %s] Multi-connection download of %s (%.1f MB, %d connections).",
@@ -750,6 +862,11 @@ class ChunkDownloader:
                 break
             segments.append((i, start, end))
         self._seg_done = [0] * len(segments)
+        if resuming:
+            for index, start, end in segments:
+                part = self.parts_dir / f"part_{index}"
+                if part.is_file():
+                    self._seg_done[index] = min(end - start + 1, part.stat().st_size)
         self._range_not_honored = False
 
         self.threads = []
@@ -830,7 +947,7 @@ class ChunkDownloader:
                     if self.is_stopped:
                         return
                     if not e.retryable or attempt >= self.MAX_ATTEMPTS:
-                        self._fail(f"Segment {index} failed: {e}" if e.retryable else str(e))
+                        self._fail(f"Segment {index} failed: {e}" if e.retryable else str(e), e)
                         return
                     logger.warning("[Downloader %s] Segment %d attempt %d failed: %s (resuming at %d/%d)",
                                    self.download_id, index, attempt, e, self._seg_done[index], expected)

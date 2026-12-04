@@ -6,6 +6,7 @@
 Everything in here is synchronous (``requests``). Async routes must call it through
 ``asyncio.to_thread`` so the ComfyUI event loop never blocks on the network.
 """
+import json
 import logging
 import math
 import os
@@ -576,6 +577,89 @@ class CivitaiAPI:
         first["requestedLimit"] = limit
         first["requestedOffset"] = (page - 1) * limit
         return first
+
+
+    def search_v9(self, query: str, filters: List[Any], sort: Optional[str], limit: int,
+                  offset: int, attributes: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Raw models_v9 query through the search proxy (2.0 Discover). `filters` is a Meili filter array built by
+        the caller from validated values. Returns the Meili result (hits, estimatedTotalHits, offset) or an
+        error dict. Offsets past Meili's 1000-hit cap return no hits."""
+        limit = max(0, min(SEARCH_MAX_LIMIT, int(limit), SEARCH_MAX_HITS - int(offset)))
+        offset = max(0, min(int(offset), SEARCH_MAX_HITS))
+        q: Dict[str, Any] = {"q": query or "", "indexUid": SEARCH_INDEX, "limit": limit, "offset": offset,
+                             "filter": filters}
+        if sort:
+            q["sort"] = [sort]
+        if attributes:
+            q["attributesToRetrieve"] = list(attributes)  # top-level only; cuts the payload to about a third
+        url = f"https://{self.host}/api/search/multi-search"
+        auth = self._auth_headers(url)
+        response = None
+        for attempt_with_key in ([True, False] if auth else [False]):
+            headers = {"Content-Type": "application/json", **(auth if attempt_with_key else {})}
+            try:
+                response = self.session.post(url, headers=headers, json={"queries": [q]}, timeout=SEARCH_TIMEOUT)
+            except requests.exceptions.RequestException as exc:
+                log.warning("Civitai search request failed: %s", exc)
+                return _error_dict(None, "Could not reach Civitai search", str(exc))
+            if attempt_with_key and response.status_code in (401, 403):
+                continue
+            break
+        if not response.ok:
+            status = response.status_code
+            retry_after = _parse_retry_after(response.headers.get("Retry-After")) if status == 429 else None
+            return _error_dict(status, f"Search HTTP Error: {status}", _error_details(response), retry_after)
+        try:
+            data = response.json()
+        except ValueError:
+            return _error_dict(502, "Invalid JSON response from Civitai search", (response.text or "")[:200])
+        results = data.get("results") if isinstance(data, dict) else None
+        first = results[0] if isinstance(results, list) and results else None
+        if not isinstance(first, dict) or not isinstance(first.get("hits"), list):
+            return _error_dict(502, "Unexpected response from Civitai search", str(data)[:300])
+        first.setdefault("estimatedTotalHits", len(first["hits"]))
+        return first
+
+    def search_rest(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """GET /models (the documented search; Discover's fallback when the search proxy fails). Cursor paging."""
+        return self._request("GET", "/models", params=params, timeout=SEARCH_TIMEOUT) or {}
+
+    def get_version_mini(self, version_id: int) -> Optional[Dict[str, Any]]:
+        """GET /model-versions/mini/{id}: requireAuth, checkPermission, earlyAccessEndsAt, air, defaultFileId…"""
+        return self._request("GET", f"/model-versions/mini/{int(version_id)}")
+
+    def probe_download(self, version_id: int, file_id: Optional[int] = None) -> Dict[str, Any]:
+        """Ask the download route whether this key may download a file, without downloading it: the redirect to
+        the signed file URL is not followed. -> {"ok": bool, "status", "body", "retry_after"}."""
+        url = f"https://{self.host}/api/download/models/{int(version_id)}"
+        params = {"fileId": int(file_id)} if file_id else None
+        try:
+            resp = self.session.get(url, headers=self._auth_headers(url), params=params, allow_redirects=False,
+                                    stream=True, timeout=REQUEST_TIMEOUT)
+        except requests.exceptions.RequestException as exc:
+            return {"ok": None, "status": None, "body": str(exc)[:200], "retry_after": None}
+        try:
+            if resp.status_code in (301, 302, 303, 307, 308) or resp.status_code == 200:
+                return {"ok": True, "status": resp.status_code, "body": "", "retry_after": None}
+            body = ""
+            try:
+                raw = resp.raw.read(4096, decode_content=True) if resp.raw is not None else b""
+                body = raw.decode("utf-8", errors="replace")
+                try:
+                    j = json.loads(body)
+                    if isinstance(j, dict):
+                        parts = [str(j[k]) for k in ("error", "message") if j.get(k)]
+                        if j.get("deadline"):
+                            parts.append(f"deadline: {j['deadline']}")
+                        body = " - ".join(parts) or body
+                except ValueError:
+                    pass
+            except Exception:
+                pass
+            return {"ok": False, "status": resp.status_code, "body": body[:400],
+                    "retry_after": _parse_retry_after(resp.headers.get("Retry-After"))}
+        finally:
+            resp.close()
 
 
 # Bulky fields the UI never reads (they were ~half of a 1.1 MB page of 20 hits).

@@ -9,6 +9,7 @@ from aiohttp import web
 
 import server  # ComfyUI server instance
 from ..utils import (
+    bind_request,
     CivitaiLookupError,
     get_request_json,
     http_error_response,
@@ -61,6 +62,7 @@ def _placeholder_url():
 
 @prompt_server.routes.post("/civitai/get_model_details")
 async def route_get_model_details(request):
+    bind_request(request)
     """Model/version details for the download preview."""
     try:
         data = await get_request_json(request)

@@ -1,0 +1,431 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "ltx-2.3-22b-distilled-fp8.safetensors"
+  }
+ },
+ "10": {
+  "class_type": "LTXVConditioning",
+  "inputs": {
+   "frame_rate": 24.0,
+   "negative": [
+    "9",
+    0
+   ],
+   "positive": [
+    "8",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "EmptyLTXVLatentVideo",
+  "inputs": {
+   "batch_size": 1,
+   "height": 360,
+   "length": 73,
+   "width": 640
+  }
+ },
+ "12": {
+  "class_type": "LTXVImgToVideoInplace",
+  "inputs": {
+   "bypass": false,
+   "image": [
+    "7",
+    0
+   ],
+   "latent": [
+    "11",
+    0
+   ],
+   "strength": 0.7,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "13": {
+  "class_type": "LTXVEmptyLatentAudio",
+  "inputs": {
+   "audio_vae": [
+    "3",
+    0
+   ],
+   "batch_size": 1,
+   "frame_rate": 24,
+   "frames_number": 73
+  }
+ },
+ "14": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "13",
+    0
+   ],
+   "video_latent": [
+    "12",
+    0
+   ]
+  }
+ },
+ "15": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+  }
+ },
+ "16": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 1.0,
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "10",
+    1
+   ],
+   "positive": [
+    "10",
+    0
+   ]
+  }
+ },
+ "17": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 7
+  }
+ },
+ "18": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "19": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "16",
+    0
+   ],
+   "latent_image": [
+    "14",
+    0
+   ],
+   "noise": [
+    "17",
+    0
+   ],
+   "sampler": [
+    "18",
+    0
+   ],
+   "sigmas": [
+    "15",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "LTXAVTextEncoderLoader",
+  "inputs": {
+   "ckpt_name": "ltx-2.3-22b-distilled-fp8.safetensors",
+   "device": "default",
+   "text_encoder": "gemma_3_12B_it_fp4_mixed.safetensors"
+  }
+ },
+ "20": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "19",
+    0
+   ]
+  }
+ },
+ "21": {
+  "class_type": "LTXVCropGuides",
+  "inputs": {
+   "latent": [
+    "20",
+    0
+   ],
+   "negative": [
+    "10",
+    1
+   ],
+   "positive": [
+    "10",
+    0
+   ]
+  }
+ },
+ "22": {
+  "class_type": "LatentUpscaleModelLoader",
+  "inputs": {
+   "model_name": "ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
+  }
+ },
+ "23": {
+  "class_type": "LTXVLatentUpsampler",
+  "inputs": {
+   "samples": [
+    "21",
+    2
+   ],
+   "upscale_model": [
+    "22",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "24": {
+  "class_type": "LTXVImgToVideoInplace",
+  "inputs": {
+   "bypass": false,
+   "image": [
+    "7",
+    0
+   ],
+   "latent": [
+    "23",
+    0
+   ],
+   "strength": 1.0,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "25": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "20",
+    1
+   ],
+   "video_latent": [
+    "24",
+    0
+   ]
+  }
+ },
+ "26": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 1.0,
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "21",
+    1
+   ],
+   "positive": [
+    "21",
+    0
+   ]
+  }
+ },
+ "27": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 0
+  }
+ },
+ "28": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "29": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "0.85, 0.7250, 0.4219, 0.0"
+  }
+ },
+ "3": {
+  "class_type": "LTXVAudioVAELoader",
+  "inputs": {
+   "ckpt_name": "ltx-2.3-22b-distilled-fp8.safetensors"
+  }
+ },
+ "30": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "26",
+    0
+   ],
+   "latent_image": [
+    "25",
+    0
+   ],
+   "noise": [
+    "27",
+    0
+   ],
+   "sampler": [
+    "28",
+    0
+   ],
+   "sigmas": [
+    "29",
+    0
+   ]
+  }
+ },
+ "31": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "30",
+    0
+   ]
+  }
+ },
+ "32": {
+  "class_type": "VAEDecodeTiled",
+  "inputs": {
+   "overlap": 64,
+   "samples": [
+    "31",
+    0
+   ],
+   "temporal_overlap": 4,
+   "temporal_size": 4096,
+   "tile_size": 768,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "33": {
+  "class_type": "LTXVAudioVAEDecode",
+  "inputs": {
+   "audio_vae": [
+    "3",
+    0
+   ],
+   "samples": [
+    "31",
+    1
+   ]
+  }
+ },
+ "34": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "audio": [
+    "33",
+    0
+   ],
+   "fps": 24.0,
+   "images": [
+    "32",
+    0
+   ]
+  }
+ },
+ "35": {
+  "_meta": {
+   "title": "Save video"
+  },
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "Civicomfy/video",
+   "format": "auto",
+   "format.codec": "auto",
+   "video": [
+    "34",
+    0
+   ]
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Start image"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "start.png"
+  }
+ },
+ "5": {
+  "class_type": "ResizeImageMaskNode",
+  "inputs": {
+   "input": [
+    "4",
+    0
+   ],
+   "resize_type": "scale dimensions",
+   "resize_type.crop": "center",
+   "resize_type.height": 720,
+   "resize_type.width": 1280,
+   "scale_method": "lanczos"
+  }
+ },
+ "6": {
+  "class_type": "ResizeImageMaskNode",
+  "inputs": {
+   "input": [
+    "5",
+    0
+   ],
+   "resize_type": "scale longer dimension",
+   "resize_type.longer_size": 1536,
+   "scale_method": "area"
+  }
+ },
+ "7": {
+  "class_type": "LTXVPreprocess",
+  "inputs": {
+   "image": [
+    "6",
+    0
+   ],
+   "img_compression": 18
+  }
+ },
+ "8": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "a red fox running through snow"
+  }
+ },
+ "9": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "pc game, console game, video game, cartoon, childish, ugly"
+  }
+ }
+}

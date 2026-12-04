@@ -8,12 +8,14 @@ import logging
 import os
 import re
 import urllib.parse
+import uuid
 from typing import Any, Dict, List, Optional
 
 from aiohttp import web
 
 import server  # ComfyUI server instance
 from ..utils import (
+    bind_request,
     CivitaiLookupError,
     get_request_json,
     resolve_civitai_api_key,
@@ -154,6 +156,8 @@ def _hf_file_info(hf_token: Optional[str], repo: str, revision: str, path: str) 
 # ---------------------------------------------------------------------------
 class _Ctx:
     def __init__(self, data: Dict[str, Any]):
+        group = data.get("group")
+        self.group = group.strip()[:120] if isinstance(group, str) and group.strip() else None
         self.api_key = resolve_civitai_api_key(data)
         self.civitai_host = resolve_civitai_host(data)
         self.hf_token = resolve_hf_token(data)
@@ -414,11 +418,16 @@ def _finish(ctx: _Ctx, index: int, plan: Dict[str, Any], seen: Dict[str, Dict[st
             return res
 
     prepare_output_dir(target)
-    queued = queue_download_info(download_manager, plan["info"])
+    info = dict(plan["info"])
+    if ctx.group:
+        info["group"] = ctx.group
+    queued = queue_download_info(download_manager, info)
     if queued["ok"]:
         res = {"index": index, "status": "queued", "download_id": queued["download_id"],
                "filename": filename, "path": output_path}
     elif queued.get("existing_download_id"):
+        if ctx.group and hasattr(download_manager, "add_to_group"):
+            download_manager.add_to_group(ctx.group, queued["existing_download_id"])
         res = {"index": index, "status": "queued", "download_id": queued["existing_download_id"],
                "filename": filename, "path": output_path, "already_queued": True}
     else:
@@ -427,11 +436,61 @@ def _finish(ctx: _Ctx, index: int, plan: Dict[str, Any], seen: Dict[str, Dict[st
     return res
 
 
+async def queue_download_items(items: List[Any], *, group: Optional[str] = None,
+                              num_connections: Optional[int] = None, force_redownload: bool = False,
+                              civitai_host: Optional[str] = None, request=None) -> Dict[str, Any]:
+    """Resolve and queue download items ({"source": "civitai", "model_version_id", "file_id"?, "folder"?} |
+    {"source": "hf", "repo", "revision", "path", "folder"?} | {"source": "catalog", "variant_id"}) under one group.
+
+    For Python callers (session C's Create runner). Returns {"group", "results": [per item: {index, status:
+    "queued" | "exists" | "error", download_id?, filename, path?, error?, details?, status_code?}]}.
+    Wait on the group with manager.group_status(group) / manager.on_group_done(group, fn). Items that already
+    exist on disk are "exists" and are not part of the group."""
+    if request is not None:
+        bind_request(request)
+    group = group or f"grp_{uuid.uuid4().hex[:12]}"
+    data: Dict[str, Any] = {"group": group, "force_redownload": force_redownload}
+    if num_connections:
+        data["num_connections"] = num_connections
+    if civitai_host:
+        data["civitai_host"] = civitai_host
+    ctx = _Ctx(data)
+    results = await _queue_all(ctx, list(items or []))
+    if hasattr(download_manager, "_check_groups_by_name"):
+        download_manager._check_groups_by_name([group])
+    return {"group": group, "results": results}
+
+
+async def _queue_all(ctx: "_Ctx", items: List[Any]) -> List[Dict[str, Any]]:
+    plans = await asyncio.gather(*(_plan_item(ctx, it) for it in items), return_exceptions=True)
+    results: List[Dict[str, Any]] = []
+    seen: Dict[str, Dict[str, Any]] = {}
+    for index, (item, plan) in enumerate(zip(items, plans)):
+        try:
+            if isinstance(plan, BaseException):
+                raise plan
+            results.append(_finish(ctx, index, plan, seen))
+        except ItemError as e:
+            res = {"index": index, "status": "error",
+                   "filename": plan.get("filename") if isinstance(plan, dict) else _item_label(item),
+                   "error": e.message, "details": e.details, "status_code": e.status}
+            if getattr(e, "retry_after", None) is not None:
+                res["retry_after"] = e.retry_after
+            results.append(res)
+        except Exception as e:
+            logger.error("[Civicomfy] download_files item %d failed: %s", index, e.__class__.__name__,
+                         exc_info=not isinstance(e, (ItemError,)))
+            results.append({"index": index, "status": "error", "filename": _item_label(item),
+                            "error": "Internal error", "details": str(e)[:300], "status_code": 500})
+    return results
+
+
 @prompt_server.routes.post("/civicomfy/download_files")
 async def route_download_files(request):
-    """Queue several files. Body: {"items": [...], "api_key"?, "hf_token"?, "civitai_host"?,
-    "num_connections"?, "force_redownload"?}. Returns {"results": [per-item result]} (HTTP 200 even when
-    some items fail; each failing item carries error/status_code)."""
+    bind_request(request)
+    """Queue several files. Body: {"items": [...], "group"?, "civitai_host"?, "num_connections"?,
+    "force_redownload"?}. Returns {"results": [per-item result], "group"} (HTTP 200 even when some items fail;
+    each failing item carries error/status_code). Keys come from the server (Accounts), not the body."""
     try:
         try:
             data = await get_request_json(request)
@@ -447,32 +506,11 @@ async def route_download_files(request):
 
         ctx = _Ctx(data)
         logger.info("[Civicomfy] Multi-file download request: %d item(s)", len(items))
-
-        plans = await asyncio.gather(*(_plan_item(ctx, it) for it in items), return_exceptions=True)
-
-        results: List[Dict[str, Any]] = []
-        seen: Dict[str, Dict[str, Any]] = {}
-        for index, (item, plan) in enumerate(zip(items, plans)):
-            try:
-                if isinstance(plan, BaseException):
-                    raise plan
-                results.append(_finish(ctx, index, plan, seen))
-            except ItemError as e:
-                res = {"index": index, "status": "error",
-                       "filename": plan.get("filename") if isinstance(plan, dict) else _item_label(item),
-                       "error": e.message, "details": e.details, "status_code": e.status}
-                if getattr(e, "retry_after", None) is not None:
-                    res["retry_after"] = e.retry_after
-                results.append(res)
-            except Exception as e:
-                logger.error("[Civicomfy] download_files item %d failed: %s", index, e.__class__.__name__,
-                             exc_info=not isinstance(e, (ItemError,)))
-                results.append({"index": index, "status": "error", "filename": _item_label(item),
-                                "error": "Internal error", "details": str(e)[:300], "status_code": 500})
+        results = await _queue_all(ctx, items)
         counts = {s: sum(1 for r in results if r["status"] == s) for s in ("queued", "exists", "error")}
         logger.info("[Civicomfy] Multi-file download: %(queued)d queued, %(exists)d already present, "
                     "%(error)d failed", counts)
-        return web.json_response({"results": results})
+        return web.json_response({"results": results, "group": ctx.group})
     except Exception as e:
         logger.exception("[Civicomfy] Unhandled error in /civicomfy/download_files")
         return _err(500, "Internal Server Error", f"An unexpected error occurred: {e}")

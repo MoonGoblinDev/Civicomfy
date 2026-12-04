@@ -21,6 +21,7 @@ from aiohttp import web
 
 import server  # ComfyUI server instance
 from ..utils import (
+    bind_request,
     CivitaiLookupError,
     get_request_json,
     is_model_archived,
@@ -743,6 +744,7 @@ def _err(status: int, error: str, details=None, **extra):
 
 @prompt_server.routes.post("/civicomfy/companions")
 async def route_companions(request):
+    bind_request(request)
     try:
         try:
             data = await get_request_json(request)

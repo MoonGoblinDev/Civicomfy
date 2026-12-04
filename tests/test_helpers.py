@@ -18,7 +18,11 @@ if not COMFY or not os.path.isfile(os.path.join(COMFY, "folder_paths.py")):
 
 sys.dont_write_bytecode = True
 TMP = tempfile.mkdtemp(prefix="civicomfy_test_")
-BASE = os.path.join(TMP, "ComfyUI")
+# Test files share one process under `discover`: reuse folder_paths if an earlier file set it up.
+if "folder_paths" in sys.modules:
+    BASE = os.path.dirname(sys.modules["folder_paths"].models_dir)
+else:
+    BASE = os.path.join(TMP, "ComfyUI")
 for d in ("custom_nodes/SomeNode", "user", "input", "output", "temp",
           "models/checkpoints", "models/loras", "models/diffusion_models", "models/text_encoders"):
     os.makedirs(os.path.join(BASE, d), exist_ok=True)

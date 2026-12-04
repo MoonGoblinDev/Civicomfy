@@ -1,0 +1,12 @@
+{
+  "name": "civicomfy-e2e",
+  "private": true,
+  "description": "End-to-end smoke test for the Civicomfy 2.0 window in a running ComfyUI (see README.md).",
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

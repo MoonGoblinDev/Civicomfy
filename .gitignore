@@ -169,3 +169,9 @@ root_settings.json
 custom_roots.json
 *.part
 *.parts/
+
+# Civicomfy 2.0 runtime state
+create_jobs.json
+library_cache*.json
+spending.json
+.claude/launch.json

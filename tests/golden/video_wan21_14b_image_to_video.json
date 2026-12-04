@@ -1,0 +1,182 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "wan2.1_i2v_480p_14B_fp16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "WanImageToVideo",
+  "inputs": {
+   "batch_size": 1,
+   "clip_vision_output": [
+    "9",
+    0
+   ],
+   "height": 480,
+   "length": 33,
+   "negative": [
+    "6",
+    0
+   ],
+   "positive": [
+    "5",
+    0
+   ],
+   "start_image": [
+    "7",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ],
+   "width": 832
+  }
+ },
+ "11": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 6.0,
+   "denoise": 1.0,
+   "latent_image": [
+    "10",
+    2
+   ],
+   "model": [
+    "4",
+    0
+   ],
+   "negative": [
+    "10",
+    1
+   ],
+   "positive": [
+    "10",
+    0
+   ],
+   "sampler_name": "uni_pc",
+   "scheduler": "simple",
+   "seed": 7,
+   "steps": 20
+  }
+ },
+ "12": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "11",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "13": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "fps": 16.0,
+   "images": [
+    "12",
+    0
+   ]
+  }
+ },
+ "14": {
+  "_meta": {
+   "title": "Save video"
+  },
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "Civicomfy/video",
+   "format": "auto",
+   "format.codec": "auto",
+   "video": [
+    "13",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+   "device": "default",
+   "type": "wan"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "wan_2.1_vae.safetensors"
+  }
+ },
+ "4": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "shift": 8.0
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "a red fox running through snow"
+  }
+ },
+ "6": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+  }
+ },
+ "7": {
+  "_meta": {
+   "title": "Start image"
+  },
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "start.png"
+  }
+ },
+ "8": {
+  "class_type": "CLIPVisionLoader",
+  "inputs": {
+   "clip_name": "clip_vision_h.safetensors"
+  }
+ },
+ "9": {
+  "class_type": "CLIPVisionEncode",
+  "inputs": {
+   "clip_vision": [
+    "8",
+    0
+   ],
+   "crop": "none",
+   "image": [
+    "7",
+    0
+   ]
+  }
+ }
+}

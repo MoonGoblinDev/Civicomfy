@@ -1,7 +1,7 @@
 [project]
 name = "civicomfy"
-description = "Search and download models from Civitai and Hugging Face inside ComfyUI, with every companion file a model needs (text encoders, VAEs, and more) sorted into the right folders."
-version = "1.3.0"
+description = "Civitai and Hugging Face inside ComfyUI: discover models and download everything they need, browse the Civitai gallery, create on your own GPU (missing models download automatically) or on Civitai, and post your results."
+version = "2.0.0"
 license = {file = "LICENSE"}
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,4 +18,5 @@ Repository = "https://github.com/MoonGoblinDev/Civicomfy"
 [tool.comfy]
 PublisherId = "moongoblin"
 DisplayName = "Civicomfy"
+Icon = "https://raw.githubusercontent.com/MoonGoblinDev/Civicomfy/main/docs/brand/civicomfy-mark.svg"
 includes = []

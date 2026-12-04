@@ -1,0 +1,402 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "ltx-2-19b-dev-fp8.safetensors"
+  }
+ },
+ "10": {
+  "class_type": "GetImageSize",
+  "inputs": {
+   "image": [
+    "9",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "EmptyLTXVLatentVideo",
+  "inputs": {
+   "batch_size": 1,
+   "height": [
+    "10",
+    1
+   ],
+   "length": 121,
+   "width": [
+    "10",
+    0
+   ]
+  }
+ },
+ "12": {
+  "class_type": "LTXVEmptyLatentAudio",
+  "inputs": {
+   "audio_vae": [
+    "3",
+    0
+   ],
+   "batch_size": 1,
+   "frame_rate": 24,
+   "frames_number": 121
+  }
+ },
+ "13": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "12",
+    0
+   ],
+   "video_latent": [
+    "11",
+    0
+   ]
+  }
+ },
+ "14": {
+  "class_type": "LTXVScheduler",
+  "inputs": {
+   "base_shift": 0.95,
+   "latent": [
+    "13",
+    0
+   ],
+   "max_shift": 2.05,
+   "steps": 20,
+   "stretch": true,
+   "terminal": 0.1
+  }
+ },
+ "15": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 4.0,
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "7",
+    1
+   ],
+   "positive": [
+    "7",
+    0
+   ]
+  }
+ },
+ "16": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 7
+  }
+ },
+ "17": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler_ancestral"
+  }
+ },
+ "18": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "15",
+    0
+   ],
+   "latent_image": [
+    "13",
+    0
+   ],
+   "noise": [
+    "16",
+    0
+   ],
+   "sampler": [
+    "17",
+    0
+   ],
+   "sigmas": [
+    "14",
+    0
+   ]
+  }
+ },
+ "19": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "18",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "LTXAVTextEncoderLoader",
+  "inputs": {
+   "ckpt_name": "ltx-2-19b-dev-fp8.safetensors",
+   "device": "default",
+   "text_encoder": "gemma_3_12B_it_fp4_mixed.safetensors"
+  }
+ },
+ "20": {
+  "class_type": "LTXVCropGuides",
+  "inputs": {
+   "latent": [
+    "19",
+    0
+   ],
+   "negative": [
+    "7",
+    1
+   ],
+   "positive": [
+    "7",
+    0
+   ]
+  }
+ },
+ "21": {
+  "class_type": "LatentUpscaleModelLoader",
+  "inputs": {
+   "model_name": "ltx-2-spatial-upscaler-x2-1.0.safetensors"
+  }
+ },
+ "22": {
+  "class_type": "LTXVLatentUpsampler",
+  "inputs": {
+   "samples": [
+    "20",
+    2
+   ],
+   "upscale_model": [
+    "21",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "23": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "19",
+    1
+   ],
+   "video_latent": [
+    "22",
+    0
+   ]
+  }
+ },
+ "24": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 1.0,
+   "model": [
+    "4",
+    0
+   ],
+   "negative": [
+    "20",
+    1
+   ],
+   "positive": [
+    "20",
+    0
+   ]
+  }
+ },
+ "25": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 0
+  }
+ },
+ "26": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler_ancestral"
+  }
+ },
+ "27": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "0.909375, 0.725, 0.421875, 0.0"
+  }
+ },
+ "28": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "24",
+    0
+   ],
+   "latent_image": [
+    "23",
+    0
+   ],
+   "noise": [
+    "25",
+    0
+   ],
+   "sampler": [
+    "26",
+    0
+   ],
+   "sigmas": [
+    "27",
+    0
+   ]
+  }
+ },
+ "29": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "28",
+    1
+   ]
+  }
+ },
+ "3": {
+  "class_type": "LTXVAudioVAELoader",
+  "inputs": {
+   "ckpt_name": "ltx-2-19b-dev-fp8.safetensors"
+  }
+ },
+ "30": {
+  "class_type": "VAEDecodeTiled",
+  "inputs": {
+   "overlap": 64,
+   "samples": [
+    "29",
+    0
+   ],
+   "temporal_overlap": 8,
+   "temporal_size": 4096,
+   "tile_size": 512,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "31": {
+  "class_type": "LTXVAudioVAEDecode",
+  "inputs": {
+   "audio_vae": [
+    "3",
+    0
+   ],
+   "samples": [
+    "29",
+    1
+   ]
+  }
+ },
+ "32": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "audio": [
+    "31",
+    0
+   ],
+   "fps": 24.0,
+   "images": [
+    "30",
+    0
+   ]
+  }
+ },
+ "33": {
+  "_meta": {
+   "title": "Save video"
+  },
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "Civicomfy/video",
+   "format": "auto",
+   "format.codec": "auto",
+   "video": [
+    "32",
+    0
+   ]
+  }
+ },
+ "4": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "lora_name": "ltx-2-19b-distilled-lora-384.safetensors",
+   "model": [
+    "1",
+    0
+   ],
+   "strength_model": 1.0
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "a red fox running through snow"
+  }
+ },
+ "6": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "blurry, low quality, still frame, frames, watermark, overlay, titles, has blurbox, has subtitles"
+  }
+ },
+ "7": {
+  "class_type": "LTXVConditioning",
+  "inputs": {
+   "frame_rate": 24.0,
+   "negative": [
+    "6",
+    0
+   ],
+   "positive": [
+    "5",
+    0
+   ]
+  }
+ },
+ "8": {
+  "class_type": "EmptyImage",
+  "inputs": {
+   "batch_size": 1,
+   "color": 0,
+   "height": 720,
+   "width": 1280
+  }
+ },
+ "9": {
+  "class_type": "ImageScaleBy",
+  "inputs": {
+   "image": [
+    "8",
+    0
+   ],
+   "scale_by": 0.5,
+   "upscale_method": "lanczos"
+  }
+ }
+}

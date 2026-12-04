@@ -1,0 +1,405 @@
+// Civitai model detail: gallery strip, trigger words, description, licence, versions; on the right the variant
+// picker, extra files, "Needed to run" (companions catalog), where it's saved, and one Download button.
+import { html, useEffect, useMemo, useRef, useState } from "../../html.js";
+import { store, useStore, navigate, back } from "../../store.js";
+import { getJson, postJson, routeAvailable, errorText } from "../../api.js";
+import {
+  ViewHeader, Button, Badge, StatusDot, Section, Card, EmptyState, Spinner, Skeleton, Thumb, FileRow, Select,
+  ChipSelect, Callout, Icon, Dialog, toast,
+} from "../../components/index.js";
+import { formatBytes, formatCount, formatDate, timeUntil, copyText, plural } from "../../lib/format.js";
+import { SafeHtml, SaveTarget, RefusalCallout, queueItems, useFolders, DownloadsFooter, errorState } from "./common.js";
+
+function fileMeta(f) {
+  return [f.type !== "Model" ? f.type : null, f.format, f.fp, f.size && f.size !== "full" ? f.size : null, f.quant]
+    .filter(Boolean).join(" · ");
+}
+
+function GatingBadges({ gating, installed }) {
+  if (!gating) return null;
+  const out = [];
+  if (installed) out.push(html`<${Badge} tone="success" icon="check">Installed<//>`);
+  if (gating.early_access) {
+    const left = timeUntil(gating.early_access.ends_at);
+    out.push(html`<${Badge} tone="warning" icon="clock" title=${`Free after ${formatDate(gating.early_access.ends_at)}`}>
+      Early access${left ? ` · ${left} left` : ""}<//>`);
+  }
+  if (gating.paid) out.push(html`<${Badge} tone="warning" icon="coins">Paid on Civitai<//>`);
+  if (gating.generation_only) out.push(html`<${Badge} tone="warning" icon="sparkles">Generation only<//>`);
+  if (gating.archived) out.push(html`<${Badge} tone="muted" icon="archive">Archived<//>`);
+  return out.length ? html`<div class="cv-row cv-wrap" style="gap:6px">${out}</div>` : null;
+}
+
+function gatingCallout(gating, url) {
+  if (!gating) return null;
+  if (gating.generation_only) {
+    return { code: "generation_only", message: "Generation only: the creator allows this model only on Civitai's generator.",
+      fix: "It can't be downloaded.", action: { kind: "open_civitai", label: "Open on Civitai", url } };
+  }
+  if (gating.archived) return { code: "archived", message: "Archived: the creator archived this model.", fix: "Its files may no longer download." };
+  if (gating.paid) return { code: "paid", message: "Paid access: this model is sold on Civitai.",
+    fix: "If you bought it with your key's account, Download works. Otherwise buy it on Civitai first.",
+    action: { kind: "open_civitai", label: "Buy on Civitai", url } };
+  if (gating.early_access) return { code: "early_access", message: `Early access until ${formatDate(gating.early_access.ends_at)}.`,
+    fix: "If you bought early access, Download works. Otherwise buy it on Civitai or wait.",
+    action: { kind: "open_civitai", label: "Open on Civitai", url } };
+  return null;
+}
+
+/** Main-file variants: a radio list, narrowed by format / precision / quant chips when there are many. */
+function VariantPicker({ files, value, onChange }) {
+  const [fmt, setFmt] = useState(null);
+  const [fp, setFp] = useState(null);
+  const formats = [...new Set(files.map((f) => f.format).filter(Boolean))];
+  const fps = [...new Set(files.filter((f) => !fmt || f.format === fmt).map((f) => f.quant || f.fp).filter(Boolean))];
+  const shown = files.filter((f) => (!fmt || f.format === fmt) && (!fp || (f.quant || f.fp) === fp));
+  return html`<${Section} title="Variant" meta=${plural(files.length, "file")}>
+    ${files.length > 4 ? html`<div class="cv-row cv-wrap" style="gap:6px">
+      ${formats.length > 1 ? html`<${ChipSelect} size="sm" k="Format" value=${fmt} options=${formats} onChange=${(v) => { setFmt(v); setFp(null); }} />` : null}
+      ${fps.length > 1 ? html`<${ChipSelect} size="sm" k=${fmt === "GGUF" ? "Quant" : "Precision"} value=${fp} options=${fps} onChange=${setFp} />` : null}
+    </div>` : null}
+    <div class="cv-col" style="gap:6px" role="radiogroup" aria-label="Variant">
+      ${shown.map((f) => html`<${FileRow} key=${f.id} radio group="cv-variant" name=${f.name} meta=${fileMeta(f) || "Model"}
+        size=${f.size_bytes} checked=${value === f.id} onToggle=${() => onChange(f.id)}
+        state=${f.installed ? { tone: "success", label: "Installed" } : f.scan?.danger ? { tone: "danger", label: "Failed scan" } : null} />`)}
+    </div>
+  <//>`;
+}
+
+function TriggerWords({ words }) {
+  if (!words?.length) return null;
+  const copy = async (text, what) => {
+    if (await copyText(text)) toast(`Copied ${what}`, "success", { duration: 2000 });
+    else toast("Couldn't copy: your browser blocked the clipboard.", "warning");
+  };
+  return html`<${Card} pad>
+    <div class="cv-row"><span class="cv-strong">How to use</span><span class="cv-spacer"></span>
+      ${words.length > 1 ? html`<${Button} size="sm" variant="secondary" icon="copy" onClick=${() => copy(words.join(", "), "all trigger words")}>Copy all<//>` : null}
+    </div>
+    <div class="cv-row cv-wrap" style="gap:6px">
+      ${words.map((w) => html`<button type="button" class="cv-code cv-row" style="gap:6px;cursor:pointer" title="Copy"
+        onClick=${() => copy(w, "trigger")} aria-label=${`Copy trigger ${w}`}>
+        <span>${w}</span><${Icon} name="copy" size=${12} class="cv-muted" /></button>`)}
+    </div>
+  <//>`;
+}
+
+function Licence({ items }) {
+  if (!items?.length) return null;
+  return html`<${Section} title="Licence">
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 16px">
+      ${items.map((l) => html`<div class="cv-row" key=${l.key} style="gap:6px">
+        <${Icon} name=${l.allowed ? "check" : "x"} size=${14} class=${l.allowed ? "cv-success-text" : "cv-danger-text"} />
+        <span class=${l.allowed ? "" : "cv-muted"}>${l.label}</span>
+        <span class="cv-sr">${l.allowed ? "allowed" : "not allowed"}</span>
+      </div>`)}
+    </div>
+  <//>`;
+}
+
+function Gallery({ images, model, version }) {
+  const [lightbox, setLightbox] = useState(null);
+  const hasGallery = useStore((s) => (s.viewsReady || []).includes("gallery"));
+  if (!images?.length) {
+    return html`<div class="cv-thumb" style="height:200px;border-radius:10px"><div class="cv-thumb-empty"><${Icon} name="image" size=${28} /></div></div>`;
+  }
+  const shown = images.slice(0, 4);
+  const extra = images.length - shown.length;
+  const more = () => {
+    if (hasGallery) navigate("gallery", { model_version_id: version.id, model_id: model.id, model_name: model.name });
+    else window.open(version.url, "_blank", "noopener");
+  };
+  const tile = (img, i) => html`<button type="button" key=${i} style=${`padding:0;border:0;background:none;${i === 0 ? "grid-row:span 2" : ""}`}
+      aria-label=${`Open image ${i + 1}`} onClick=${() => setLightbox(img)}>
+    <${Thumb} src=${img.url} type="image" nsfwLevel=${img.nsfw_level} rounded=${10} style="height:100%;width:100%"
+      revealKey=${`img-${img.url}`} badges=${i === 0 && img.has_meta ? html`<${Badge} tone="overlay">Prompt & settings available<//>` : null} />
+  </button>`;
+  return html`<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:200px 120px;gap:8px">
+    ${shown.map(tile)}
+    ${extra > 0 ? html`<button type="button" class="cv-thumb" style="border:0;border-radius:10px;color:var(--cv-muted-fg);font-weight:500"
+      onClick=${more}>+ ${extra} images</button>` : null}
+    <${Dialog} open=${!!lightbox} onClose=${() => setLightbox(null)} label="Image" width="min(1000px, 92vw)">
+      ${lightbox ? html`<${Thumb} src=${lightbox.full || lightbox.url} type="image" width=${1200} nsfwLevel=${lightbox.nsfw_level}
+        revealKey=${`img-${lightbox.url}`} rounded=${8} style="max-height:72vh;background:none" />
+        <div class="cv-row">${hasGallery ? html`<${Button} size="sm" onClick=${() => { setLightbox(null); more(); }}>More from this model<//>` : null}
+          <span class="cv-spacer"></span><${Button} size="sm" href=${version.url} iconRight="external">Open on Civitai<//></div>` : null}
+    <//>
+  </div>`;
+}
+
+/** "Needed to run": the family's companion files from the catalog. state[key] = {checked, variantId}. */
+function NeededToRun({ data, loading, error, picks, setPicks }) {
+  const companions = (data?.companions || []).filter((c) => Array.isArray(c.variants) && c.variants.length);
+  const precisions = [...new Set(companions.flatMap((c) => c.variants.map((v) => v.precision)).filter(Boolean))];
+  const pickPrecision = (p) => {
+    const next = { ...picks };
+    for (const c of companions) {
+      const v = c.variants.find((x) => x.precision === p);
+      if (v) next[c.key] = { ...(next[c.key] || {}), variantId: v.id };
+    }
+    setPicks(next);
+  };
+  const family = data?.family;
+  return html`<${Section} title="Needed to run" meta=${family ? `${family.label} family` : null}
+      actions=${precisions.length > 1 ? html`<${ChipSelect} size="sm" k="" value=${null} anyLabel="Precision" clearable=${false}
+        options=${precisions} onChange=${pickPrecision} label="Choose a precision for every file" />` : null}>
+    ${loading ? html`<div class="cv-col" style="gap:6px"><${Skeleton} height=${38} /><${Skeleton} height=${38} /></div>`
+      : error ? html`<span class="cv-small cv-muted">Couldn't check what this model needs: ${error}</span>`
+        : !companions.length ? html`<span class="cv-small cv-muted">${family?.self_contained ? "Nothing else: this model is self-contained."
+          : family ? "Nothing else listed for this family." : "Unknown family: check the model page for what it needs."}</span>`
+          : companions.map((c) => {
+            const pick = picks[c.key] || {};
+            const variant = c.variants.find((v) => v.id === pick.variantId) || c.variants.find((v) => v.default) || c.variants[0];
+            const checked = pick.checked ?? (c.required && !c.installed);
+            return html`<div key=${c.key} class="cv-filerow cv-filerow--plain" style="gap:10px">
+              <input type="checkbox" checked=${checked && !c.installed} disabled=${c.installed} aria-label=${`Download ${c.label}`}
+                onChange=${(e) => setPicks({ ...picks, [c.key]: { ...pick, checked: e.currentTarget.checked } })} />
+              <span class="cv-col cv-grow" style="gap:2px">
+                <span class="cv-ellipsis">${c.label}<span class="cv-muted"> · ${c.folder}</span>${c.required ? null : html`<span class="cv-muted"> · optional</span>`}</span>
+                ${c.variants.length > 1 && !c.installed ? html`<select class="cv-select" style="height:28px;font-size:12px" aria-label=${`Variant of ${c.label}`}
+                    value=${variant.id} onChange=${(e) => setPicks({ ...picks, [c.key]: { ...pick, variantId: e.currentTarget.value } })}>
+                  ${c.variants.map((v) => html`<option value=${v.id}>${[v.filename, v.precision, v.size ? formatBytes(v.size) : null, v.source_label].filter(Boolean).join(" · ")}</option>`)}
+                </select>` : html`<span class="cv-filerow-meta cv-ellipsis">${variant.filename}${variant.source_label ? ` · ${variant.source_label}` : ""}</span>`}
+              </span>
+              <${StatusDot} tone=${c.installed ? "success" : "warning"}>${c.installed ? "Installed" : `Missing${variant.size ? ` · ${formatBytes(variant.size)}` : ""}`}<//>
+            </div>`;
+          })}
+    ${(data?.warnings || []).map((w) => html`<span class="cv-small cv-warning-text">${w}</span>`)}
+  <//>`;
+}
+
+export function CivitaiDetail({ modelId, versionId, active }) {
+  const prefs = useStore((s) => s.prefs);
+  const folders = useFolders();
+  const [detail, setDetail] = useState(null);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [fileId, setFileId] = useState(null);
+  const [extras, setExtras] = useState({});
+  const [target, setTarget] = useState({ folder: "", subdir: "", filename: "", force: false });
+  const [comp, setComp] = useState({ data: null, loading: false, error: null });
+  const [picks, setPicks] = useState({});
+  const [refusal, setRefusal] = useState(null);
+  const [busy, setBusy] = useState(false);
+  // on: true | false | null (unknown: no key, or the key can't read bookmarks; `why` says which).
+  const [bookmark, setBookmark] = useState({ available: false, on: null, busy: false, why: null });
+  const reqRef = useRef(0);
+
+  const load = async (vid) => {
+    const n = ++reqRef.current;
+    setLoading(true);
+    setError(null);
+    setRefusal(null);
+    try {
+      const d = await getJson(`/civicomfy/discover/model/${modelId}`, { version: vid || undefined, host: prefs.civitaiHost });
+      if (n !== reqRef.current) return;
+      setDetail(d);
+      const mains = d.version.files.filter((f) => f.kind === "model");
+      const primary = mains.find((f) => f.primary) || mains[0] || d.version.files[0];
+      setFileId(primary?.id ?? null);
+      setExtras({});
+      setTarget({ folder: primary?.folder || prefs.defaultModelType || "", subdir: "", filename: "", force: false });
+    } catch (e) {
+      if (n === reqRef.current) setError(errorState(e));
+    } finally {
+      if (n === reqRef.current) setLoading(false);
+    }
+  };
+
+  useEffect(() => { load(versionId); }, [modelId, versionId]);
+  useEffect(() => {
+    let live = true;
+    routeAvailable("/civicomfy/social/bookmark").then(async (ok) => {
+      if (!live) return;
+      setBookmark((b) => ({ ...b, available: ok }));
+      if (!ok) return;
+      try {
+        const r = await getJson("/civicomfy/social/bookmark", { model_id: modelId });
+        if (live) setBookmark((b) => ({ ...b, on: typeof r?.bookmarked === "boolean" ? r.bookmarked : null,
+          why: r?.bookmarked === null || r?.bookmarked === undefined ? (r?.message || null) : null }));
+      } catch (e) {
+        if (live) setBookmark((b) => ({ ...b, on: null, why: e.message }));
+      }
+    });
+    return () => { live = false; };
+  }, [modelId]);
+
+  // Companions follow the chosen version + file.
+  useEffect(() => {
+    if (!detail || !fileId) return;
+    let live = true;
+    setComp({ data: null, loading: true, error: null });
+    postJson("/civicomfy/companions", { model_url_or_id: String(detail.model.id), model_version_id: detail.version.id, file_id: fileId, civitai_host: prefs.civitaiHost })
+      .then((data) => live && setComp({ data, loading: false, error: null }))
+      .catch((e) => live && setComp({ data: null, loading: false, error: e.message }));
+    return () => { live = false; };
+  }, [detail?.version?.id, fileId]);
+
+  const files = detail?.version?.files || [];
+  const mains = files.filter((f) => f.kind === "model");
+  const extraFiles = files.filter((f) => f.kind !== "model");
+  const main = files.find((f) => f.id === fileId) || null;
+  const companionItems = useMemo(() => {
+    const out = [];
+    for (const c of comp.data?.companions || []) {
+      if (c.installed || !c.variants?.length) continue;
+      const pick = picks[c.key] || {};
+      const checked = pick.checked ?? c.required;
+      if (!checked) continue;
+      const v = c.variants.find((x) => x.id === pick.variantId) || c.variants.find((x) => x.default) || c.variants[0];
+      out.push({ item: { source: "catalog", variant_id: String(v.id) }, size: v.size || 0, label: c.label });
+    }
+    return out;
+  }, [comp.data, picks]);
+
+  if (loading && !detail) {
+    return html`<div class="cv-view"><${ViewHeader} back=${{ label: "Discover", onClick: () => back("discover") }} title="Loading…" />
+      <div class="cv-body"><${Skeleton} height=${200} /><${Skeleton} width="60%" /><${Skeleton} width="40%" /></div></div>`;
+  }
+  if (error && !detail) {
+    return html`<div class="cv-view"><${ViewHeader} back=${{ label: "Discover", onClick: () => back("discover") }} title="Model" />
+      <${EmptyState} icon=${error.code === "unavailable" ? "ban" : "alert-circle"} tone=${error.code === "unavailable" || error.code === "archived" ? "warning" : "danger"}
+        title=${error.message} text=${error.fix}>
+        <${Button} icon="refresh" onClick=${() => load(versionId)}>Try again<//>
+        <${Button} variant="ghost" onClick=${() => back("discover")}>Back to Discover<//>
+      <//></div>`;
+  }
+
+  const { model, version, versions } = detail;
+  const gating = version.gating;
+  const blocked = gating.generation_only;
+  const extraItems = extraFiles.filter((f) => extras[f.id]);
+  const mainNeeded = main && (!main.installed || target.force);
+  const count = (mainNeeded ? 1 : 0) + extraItems.length + companionItems.length;
+  const total = (mainNeeded ? main.size_bytes || 0 : 0) + extraItems.reduce((a, f) => a + (f.size_bytes || 0), 0)
+    + companionItems.reduce((a, c) => a + (c.size || 0), 0);
+  const callout = refusal || gatingCallout(gating, version.url);
+  const where = [target.folder, target.subdir].filter(Boolean).join(" / ");
+
+  const download = async () => {
+    if (!main || busy) return;
+    setBusy(true);
+    setRefusal(null);
+    try {
+      if (mainNeeded) {
+        const pre = await postJson("/civicomfy/discover/precheck", { version_id: version.id, file_id: main.id, model_id: model.id,
+          usage_control: gating.usage_control, civitai_host: prefs.civitaiHost });
+        if (pre && pre.ok === false) {
+          setRefusal(pre);
+          return;
+        }
+      }
+      const items = [];
+      if (mainNeeded) {
+        items.push({ source: "civitai", model_version_id: version.id, file_id: main.id, folder: target.folder || undefined,
+          subdir: target.subdir || undefined, filename: target.filename || undefined });
+      }
+      for (const f of extraItems) items.push({ source: "civitai", model_version_id: version.id, file_id: f.id, folder: f.folder || target.folder || undefined });
+      for (const c of companionItems) items.push(c.item);
+      if (!items.length) {
+        toast("Everything is already installed.", "info");
+        return;
+      }
+      await queueItems(items, { where, force: target.force });
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleBookmark = async () => {
+    setBookmark((b) => ({ ...b, busy: true }));
+    try {
+      const r = await postJson("/civicomfy/social/bookmark", { model_id: model.id, version_id: version.id, set_to: !bookmark.on });
+      const on = typeof r?.bookmarked === "boolean" ? r.bookmarked : !bookmark.on;
+      setBookmark((b) => ({ ...b, on, busy: false, why: null }));
+      toast(on ? `Bookmarked ${model.name}` : `Removed ${model.name} from bookmarks`, "success", { duration: 2500 });
+    } catch (e) {
+      setBookmark((b) => ({ ...b, busy: false }));
+      toast(errorText(e), "error");
+    }
+  };
+
+  const stats = model.stats || {};
+  return html`<div class="cv-view">
+    <${ViewHeader} back=${{ label: "Discover", onClick: () => back("discover") }} title=${model.name}
+      actions=${html`
+        ${bookmark.available ? html`<${Button} icon=${bookmark.on ? "check" : "bookmark"} busy=${bookmark.busy}
+          variant=${bookmark.on ? "secondary" : "default"} aria-pressed=${bookmark.on ? "true" : "false"}
+          title=${bookmark.why || (bookmark.on ? "In your Civitai bookmarks. Click to remove it." : "Add to your Civitai bookmarks")}
+          onClick=${toggleBookmark}>${bookmark.on ? "Bookmarked" : "Bookmark"}<//>` : null}
+        <${Button} href=${version.url} iconRight="external">Open on Civitai<//>`} />
+    <div style="flex:1;min-height:0;display:flex">
+      <section class="cv-scroll" aria-label="Gallery and description" style="padding:20px;display:flex;flex-direction:column;gap:14px">
+        <${Gallery} images=${version.images} model=${model} version=${version} />
+        <div class="cv-row cv-wrap cv-muted" style="gap:18px">
+          <span class="cv-row" style="gap:8px"><span class="cv-avatar" style="width:24px;height:24px">${model.creator?.image
+            ? html`<img src=${model.creator.image} alt="" referrerpolicy="no-referrer" />` : (model.creator?.username || "?").slice(0, 1).toUpperCase()}</span>
+            <span style="color:var(--cv-fg);font-weight:500">${model.creator?.username || "Unknown creator"}</span></span>
+          <span>↓ ${formatCount(stats.downloads)}</span><span>♥ ${formatCount(stats.likes)}</span>
+          ${stats.rating ? html`<span>★ ${Number(stats.rating).toFixed(1)} (${formatCount(stats.rating_count)})</span>` : null}
+          <span>${model.type}${version.base_model ? ` · ${version.base_model}` : ""}</span>
+          ${version.published_at ? html`<span>Updated ${formatDate(version.updated_at || version.published_at)}</span>` : null}
+        </div>
+        ${model.tags?.length ? html`<div class="cv-row cv-wrap" style="gap:6px">${model.tags.slice(0, 16).map((t) => html`<span class="cv-tag">${t}</span>`)}</div>` : null}
+        <${TriggerWords} words=${version.trained_words} />
+        ${version.description ? html`<${Section} title="About this version"><${SafeHtml} value=${version.description} collapsedHeight=${160} /><//>` : null}
+        ${model.description ? html`<${Section} title="About"><${SafeHtml} value=${model.description} collapsedHeight=${220} /><//>` : null}
+        <${Licence} items=${model.licence} />
+        ${model.poi ? html`<${Callout} tone="warning">This model depicts a real person. Civitai may remove it for everyone.<//>` : null}
+      </section>
+
+      <aside aria-label="Download" style="width:420px;flex-shrink:0;border-left:1px solid var(--cv-border);display:flex;flex-direction:column">
+        <div style="padding:18px 20px 12px" class="cv-col">
+          <span class="cv-label">Version</span>
+          <div class="cv-row cv-wrap" style="gap:6px" role="radiogroup" aria-label="Version">
+            ${versions.map((v) => html`<button type="button" role="radio" key=${v.id} aria-checked=${v.id === version.id ? "true" : "false"}
+              class=${`cv-chip ${v.id === version.id ? "cv-on" : ""}`} style="border-radius:8px;height:32px"
+              onClick=${() => v.id !== version.id && load(v.id)}>
+              <span style="font-weight:600">${v.name}</span>${v.base_model ? html`<span class="cv-tiny" style="color:var(--cv-link)">${v.base_model}</span>` : null}
+              ${v.installed ? html`<${Icon} name="check" size=${12} class="cv-success-text" label="installed" />` : null}
+              ${v.early_access ? html`<${Icon} name="clock" size=${12} class="cv-warning-text" label="early access" />` : null}
+              ${v.paid ? html`<${Icon} name="coins" size=${12} class="cv-warning-text" label="paid" />` : null}
+            </button>`)}
+          </div>
+          <${GatingBadges} gating=${gating} installed=${version.installed} />
+        </div>
+        <div class="cv-scroll" style="padding:4px 20px 12px;display:flex;flex-direction:column;gap:16px">
+          ${loading ? html`<div class="cv-row"><${Spinner} /><span class="cv-muted">Loading version…</span></div>` : null}
+          ${callout ? html`<${RefusalCallout} refusal=${callout} onRetry=${download} onDismiss=${refusal ? () => setRefusal(null) : null} />` : null}
+          ${main?.scan?.danger ? html`<${Callout} tone="danger" icon="shield-alert" title="This file failed Civitai's security scan.">${main.scan.message || "Don't download it."}<//>` : null}
+          ${mains.length > 1 ? html`<${VariantPicker} files=${mains} value=${fileId} onChange=${(id) => {
+            setFileId(id);
+            const f = mains.find((x) => x.id === id);
+            if (f?.folder && !target.subdir) setTarget((t) => ({ ...t, folder: f.folder }));
+          }} />` : main ? html`<${Section} title="File">
+            <${FileRow} name=${main.name} meta=${fileMeta(main) || model.type} folder=${target.folder} size=${main.size_bytes}
+              state=${main.installed ? { tone: "success", label: "Installed" } : null} />
+          <//>` : html`<${EmptyState} icon="file" title="No downloadable files" text="This version has no files on Civitai." />`}
+          ${extraFiles.length ? html`<${Section} title="Other files in this version">
+            <div class="cv-col" style="gap:6px">${extraFiles.map((f) => html`<${FileRow} key=${f.id} name=${f.name}
+              meta=${fileMeta(f)} folder=${extras[f.id] ? (f.folder || target.folder) : "not downloaded"} size=${f.size_bytes}
+              checked=${!!extras[f.id]} onToggle=${(on) => setExtras({ ...extras, [f.id]: on })}
+              state=${f.installed ? { tone: "success", label: "Installed" } : null} />`)}</div>
+          <//>` : null}
+          ${model.civitai_type === "Workflows" || files.some((f) => /\.(json|zip)$/i.test(f.name || "") && f.type !== "Model") ? html`<${Callout} tone="info" icon="workflows"
+            title="This is a workflow">Civicomfy can save it to your workflows folder and download every model it uses.
+            <div style="margin-top:8px"><${Button} size="sm" variant="secondary" icon="workflows"
+              onClick=${() => navigate("workflows", { source: { source: "civitai", model_version_id: version.id, file_id: (files.find((f) => /\.(json|zip)$/i.test(f.name || "")) || main)?.id } })}>Open in Workflows<//></div><//>` : null}
+          <${NeededToRun} data=${comp.data} loading=${comp.loading} error=${comp.error} picks=${picks} setPicks=${setPicks} />
+        </div>
+        <div style="padding:14px 20px 18px;border-top:1px solid var(--cv-border)" class="cv-col">
+          <${SaveTarget} value=${target} onChange=${setTarget} folders=${folders?.folders || []} />
+          <${Button} variant="primary" size="lg" block busy=${busy} disabled=${!main || blocked || !count}
+            icon=${count ? "download" : "check"} onClick=${download}>
+            ${blocked ? "Generation only" : !count ? "Everything is installed"
+              : `Download ${plural(count, "file")}${total ? ` · ${formatBytes(total)}` : ""}`}
+          <//>
+          <span class="cv-tiny cv-muted" style="text-align:center">Each file is checked against its SHA256 when it finishes.</span>
+        </div>
+      </aside>
+    </div>
+    <${DownloadsFooter} />
+  </div>`;
+}

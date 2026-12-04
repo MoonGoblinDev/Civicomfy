@@ -9,6 +9,7 @@ from aiohttp import web
 
 import server  # ComfyUI server instance
 from ..utils import (
+    bind_request,
     get_request_json,
     resolve_civitai_api_key,
     resolve_civitai_host,
@@ -54,6 +55,7 @@ def _error(status: int, error: str, details=None):
 
 @prompt_server.routes.post("/civitai/download")
 async def route_download_model(request):
+    bind_request(request)
     """Resolve a Civitai model/version/file, validate the target path and queue the download."""
     try:
         try:

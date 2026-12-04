@@ -1,0 +1,149 @@
+{
+ "1": {
+  "_meta": {
+   "title": "Checkpoint"
+  },
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "DreamShaper8_pruned.safetensors"
+  }
+ },
+ "10": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "9",
+    0
+   ],
+   "vae": [
+    "5",
+    0
+   ]
+  }
+ },
+ "11": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "10",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "LoraLoader",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "lora_name": "style_lora.safetensors",
+   "model": [
+    "1",
+    0
+   ],
+   "strength_clip": 0.8,
+   "strength_model": 0.8
+  }
+ },
+ "3": {
+  "class_type": "LoraLoader",
+  "inputs": {
+   "clip": [
+    "2",
+    1
+   ],
+   "lora_name": "sub/detail.safetensors",
+   "model": [
+    "2",
+    0
+   ],
+   "strength_clip": -0.5,
+   "strength_model": -0.5
+  }
+ },
+ "4": {
+  "class_type": "CLIPSetLastLayer",
+  "inputs": {
+   "clip": [
+    "3",
+    1
+   ],
+   "stop_at_clip_layer": -2
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "VAE"
+  },
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "vae-ft-mse.safetensors"
+  }
+ },
+ "6": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "7": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": "embedding:easynegative, blurry"
+  }
+ },
+ "8": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "batch_size": 2,
+   "height": 768,
+   "width": 512
+  }
+ },
+ "9": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 6.5,
+   "denoise": 1.0,
+   "latent_image": [
+    "8",
+    0
+   ],
+   "model": [
+    "3",
+    0
+   ],
+   "negative": [
+    "7",
+    0
+   ],
+   "positive": [
+    "6",
+    0
+   ],
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "seed": 1234,
+   "steps": 24
+  }
+ }
+}
