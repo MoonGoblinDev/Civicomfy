@@ -29,12 +29,23 @@ Verified in a real ComfyUI 0.47 run:
 - the official Hugging Face logo in the UI.
 
 Still open (round 2):
-- [ ] Four catalog variants live in gated repos (Flux.3 Klein prompt upsampler, LTX-2.5 Gemma encoder and both LTX-2.5
-      VAEs). They have a size but no SHA256, so those downloads skip hash verification and need an HF token with
-      the license accepted.
-- [ ] `flux2-vae.safetensors` exists in two slightly different builds. Either one counts as installed.
-- [ ] Judgement calls in the catalog: "Qwen 2" maps to Qwen Image 2.1; Flux.3 and Qwen 3 are API-only; both FIBO 2
-      text encoders are marked required.
+- [x] Gated catalog files (Flux.3 Klein prompt upsampler; LTX-2.5 Gemma encoder, VAEs and upscaler) now carry
+      verified SHA256 hashes, read with a token whose account accepted the licenses. Downloading them still needs
+      an HF token with the license accepted; `tools/build_catalog.py` reads `HF_TOKEN` for this (sent to
+      huggingface.co only).
+- [x] Signed-in checks with a real Civitai key:
+  - search returns mature models when signed in (anonymous search only gets SFW thumbnails), and "Hide explicit"
+    still filters them;
+  - login-only downloads work with a `ModelsRead` key.
+  Neither key appeared in the history file, the logs or the catalog.
+- [x] `flux2-vae.safetensors` exists in two slightly different builds. Either one counts as installed (by design).
+- [x] Judgement calls in the catalog, checked against live Civitai uploads and the ComfyUI templates:
+  - "Qwen 2" maps to Qwen Image 2.1: every upload under it is a Qwen Image 2.1 asset.
+  - "Flux.3" maps to Flux.3 Klein. Community uploads under it are LoRAs and workflows that load the Klein weights,
+    and the official "Flux 3" entry has no files.
+  - "Qwen 3" is API-only: it holds only the Qwen Image API model plus workflows and tools.
+  - FIBO 2: Qwen3-VL 4B is its text encoder. Qwen3-VL 8B is optional, because the `*_pe` templates load it only
+    for the prompt enhancer.
 - [ ] Re-run `tools/build_catalog.py` when ComfyUI's templates or Civitai's base models change; it fails loudly on gaps.
 
 ## Status after the overhaul (2026-12-04)
@@ -56,10 +67,10 @@ Decisions made along the way:
 - **Connections default is 4.** Old saved settings with 1 (forced by the old UI) are not carried over.
 
 Still open:
-- [ ] Check with a real API key whether search returns mature models when signed in. Anonymous search only
-      returns models with SFW images.
+- [x] Signed-in search returns mature models; checked with a real key (see round 2).
 - [ ] README screenshots are from 2025.
-- [ ] `tests/` is in `.gitignore` (that was already there). Un-ignore it if the tests should ship.
+- [x] `tests/` is tracked now. The catalog tests run with plain Python; the path-safety tests run when
+      `COMFYUI_PATH` points at a ComfyUI checkout and are skipped otherwise.
 - [ ] With `--listen`, every ComfyUI route (Civicomfy's included) is unauthenticated on the network. That is
       inherent to ComfyUI; the routes are now restricted to model folders.
 

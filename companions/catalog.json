@@ -241,7 +241,7 @@
    "name": "Flux.2 Klein 9B base"
   },
   "flux3": {
-   "family": "flux_api",
+   "family": "flux3_klein",
    "name": "Flux 3"
   },
   "flux31image": {
@@ -1704,13 +1704,8 @@
   },
   "Flux.3": {
    "context": "",
-   "family": "flux_api",
-   "routes": [
-    [
-     "klein",
-     "flux3_klein"
-    ]
-   ]
+   "family": "flux3_klein",
+   "routes": []
   },
   "Flux.3 Klein": {
    "context": "",
@@ -2979,7 +2974,7 @@
      "gated": true,
      "id": "flux3_prompt_upsampler@w4a8",
      "precision": "w4a8",
-     "sha256": null,
+     "sha256": "e5d85a7421d197bf5a12474511936ecabce19a833252f16e9310a983194a4458",
      "size": 6724090780,
      "source": {
       "path": "text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors",
@@ -3213,7 +3208,7 @@
      "gated": true,
      "id": "gemma4_12b_ltx25@int8_convrot",
      "precision": "int8_convrot",
-     "sha256": null,
+     "sha256": "6ce688a0aa98a5fa36a9f1e6c3f42152a498cc2b53ee8c15674c64244f91487f",
      "size": 15372969374,
      "source": {
       "path": "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
@@ -3905,7 +3900,7 @@
      "gated": true,
      "id": "ltx25_audio_vae@bf16",
      "precision": "bf16",
-     "sha256": null,
+     "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5",
      "size": 364866540,
      "source": {
       "path": "vae/ltx-2.5-audio-vae-bf16.safetensors",
@@ -3969,7 +3964,7 @@
      "gated": true,
      "id": "ltx25_video_vae@bf16",
      "precision": "bf16",
-     "sha256": null,
+     "sha256": "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3",
      "size": 1472223346,
      "source": {
       "path": "vae/ltx-2.5-video-vae-bf16.safetensors",
@@ -8605,8 +8600,8 @@
     "family": "flux2_klein_9b"
    },
    "Flux.3": {
-    "classification": "api_only",
-    "family": "flux_api"
+    "classification": "family",
+    "family": "flux3_klein"
    },
    "Flux.3 Klein": {
     "classification": "family",
@@ -10304,9 +10299,9 @@
     {
      "default": null,
      "key": "qwen3vl_8b",
-     "note": "",
+     "note": "Only for the optional prompt enhancer (the *_pe templates load it as 'Load CLIP (PE)'); FIBO 2 itself encodes with Qwen3-VL 4B.",
      "prefer": [],
-     "required": true,
+     "required": false,
      "unless": [],
      "when": []
     },
@@ -10997,10 +10992,13 @@
    "aio": true,
    "aliases": [
     "FLUX 3 Image",
+    "Flux 3",
+    "Flux.3",
     "Flux.3 Klein base",
     "flux3 klein"
    ],
    "base_models": [
+    "Flux.3",
     "Flux.3 Klein",
     "Flux.3 Klein-base"
    ],
@@ -11089,12 +11087,9 @@
    "aliases": [
     "FLUX 3 Video",
     "FLUX 3.1 Image",
-    "FLUX.2",
-    "Flux 3",
-    "Flux.3"
+    "FLUX.2"
    ],
    "base_models": [
-    "Flux.3",
     "Flux 3 Video"
    ],
    "classification": "api_only",

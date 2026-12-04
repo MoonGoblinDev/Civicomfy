@@ -393,7 +393,7 @@ FAMILIES = [
       patterns=[r"flux[-_.]?2[-_]klein[-_](base[-_])?9b"],
       repos=["Comfy-Org/flux2-klein-9B", "black-forest-labs/FLUX.2-klein-9b-fp8", "black-forest-labs/FLUX.2-klein-base-9b-fp8",
              "black-forest-labs/FLUX.2-klein-9b-kv-fp8", "black-forest-labs/FLUX.2-klein-9B"]),
-    F("flux3_klein", "FLUX.3 Klein", "image", aliases=["FLUX 3 Image", "Flux.3 Klein base", "flux3 klein"],
+    F("flux3_klein", "FLUX.3 Klein", "image", aliases=["FLUX 3 Image", "Flux.3 Klein base", "flux3 klein", "Flux.3", "Flux 3"],
       main=["flux3-image-klein-int8-convrot.safetensors", "flux3-image-klein-base-int8-convrot.safetensors"],
       comps=[R("qwen3vl_4b"), R("flux2_vae"), R("flux3_prompt_upsampler", required=False)],
       patterns=[r"flux[-_.]?3[-_](image[-_])?klein"], repos=["black-forest-labs/flux-3-image-klein-comfy"]),
@@ -642,7 +642,9 @@ FAMILIES = [
     F("fibo2", "FIBO 2.0", "image", aliases=["Fibo 2.0", "fibo"],
       notes="The ComfyUI templates load two Qwen3-VL encoders (4B + 8B); both are listed as required.",
       main=["fibo2_dev_int8_convrot.safetensors", "fibo2_edit_turbo_int8_convrot.safetensors"],
-      comps=[R("qwen3vl_4b", default="qwen3vl_4b_bf16.safetensors"), R("qwen3vl_8b"), R("flux2_vae")],
+      comps=[R("qwen3vl_4b", default="qwen3vl_4b_bf16.safetensors"),
+             R("qwen3vl_8b", required=False, note="Only for the optional prompt enhancer (the *_pe templates load it as 'Load CLIP (PE)'); FIBO 2 itself encodes with Qwen3-VL 4B."),
+             R("flux2_vae")],
       patterns=[r"fibo"], repos=["Comfy-Org/Fibo-2.0"]),
     F("moss_image", "MOSS Image", "image", aliases=["MOSS-Image", "moss"],
       main=["moss_image_base_int8_convrot.safetensors", "moss_image_sft_int8_convrot.safetensors"],
@@ -829,7 +831,7 @@ FAMILIES = [
         aliases=["Wan2.5", "Wan2.6", "Wan2.7", "Wan3.0"]),
     API("flux_api", "FLUX.3 / FLUX 3 Video / FLUX.2 Pro (API)",
         "FLUX.3 [pro/max], FLUX 3 Video and FLUX.2 Pro/Flex are API-only in ComfyUI. The open FLUX.3 weights are 'Flux.3 Klein'.",
-        aliases=["FLUX 3 Video", "FLUX 3.1 Image", "FLUX.2", "Flux.3", "Flux 3"]),
+        aliases=["FLUX 3 Video", "FLUX 3.1 Image", "FLUX.2"]),
     API("grok_api", "Grok Imagine (API)", "xAI Grok Imagine is API-only.", aliases=["Grok Imagine Image 2.0", "Grok Imagine Video"]),
     API("reve_api", "Reve (API)", "Reve is API-only."),
     API("mai_api", "Microsoft MAI Image (API)", "MAI Image is API-only in ComfyUI.", aliases=["Mai Image 2.6"]),
@@ -873,7 +875,8 @@ BASE_MODELS = {
     "Flux.1 Kontext": ("flux1", "kontext", []), "Flux.2 D": ("flux2_dev", "", []),
     "Flux.2 Klein 9B": ("flux2_klein_9b", "", []), "Flux.2 Klein 9B-base": ("flux2_klein_9b", "base", []),
     "Flux.2 Klein 4B": ("flux2_klein_4b", "", []), "Flux.2 Klein 4B-base": ("flux2_klein_4b", "base", []),
-    "Flux.3": ("flux_api", "", [[r"klein", "flux3_klein"]]), "Flux.3 Klein": ("flux3_klein", "", []),
+    # Community uploads under "Flux.3" (LoRAs, workflows) run on the open Flux.3 Klein weights.
+    "Flux.3": ("flux3_klein", "", []), "Flux.3 Klein": ("flux3_klein", "", []),
     "Flux.3 Klein-base": ("flux3_klein", "base", []),
     "MOSS Image": ("moss_image", "", []), "Fibo 2.0": ("fibo2", "", []), "Fibo 2.0 Turbo": ("fibo2", "turbo", []),
     "Flux 3 Video": ("flux_api", "", []), "Grok": ("grok_api", "", []), "HappyHorse": ("happyhorse_api", "", []),
@@ -1020,6 +1023,9 @@ def log(msg):
 # ----------------------------------------------------------------------------------------------
 # HTTP with an on-disk cache
 # ----------------------------------------------------------------------------------------------
+HF_TOKEN = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
@@ -1048,7 +1054,12 @@ class Net:
             os.replace(tmp, self.cache_path)
 
     def _req(self, method, url, timeout=40):
-        req = urllib.request.Request(url, method=method, headers={"User-Agent": UA, "Accept": "application/json"})
+        headers = {"User-Agent": UA, "Accept": "application/json"}
+        # HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) lets the build read hashes of gated repos whose license the token's
+        # account has accepted. Sent to huggingface.co only; redirects are never followed (_NoRedirect).
+        if HF_TOKEN and urllib.parse.urlsplit(url).hostname in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            headers["Authorization"] = f"Bearer {HF_TOKEN}"
+        req = urllib.request.Request(url, method=method, headers=headers)
         try:
             resp = _OPENER.open(req, timeout=timeout)
             status, headers, body = resp.status, dict(resp.headers), (resp.read() if method == "GET" else b"")
@@ -1063,8 +1074,11 @@ class Net:
     def head_hf(self, repo, revision, path):
         """HEAD a resolve URL, following repo-rename 307s. Returns a result dict (cached)."""
         ck = f"HEAD {repo}@{revision}:{path}"
-        if ck in self.cache:
-            return self.cache[ck]
+        cached = self.cache.get(ck)
+        was_gated = bool(cached and (cached.get("status") == "gated" or cached.get("gated_repo")))
+        # With a token, re-check entries that were gated without one (their hash was masked).
+        if cached and not (HF_TOKEN and cached.get("status") == "gated" and not self.offline):
+            return cached
         if self.offline:
             return {"status": "uncached"}
         cur_repo, cur_path, hops = repo, path, 0
@@ -1086,6 +1100,8 @@ class Net:
                 etag = (h.get("x-linked-etag") or h.get("etag") or "").strip('"').lower()
                 sha = etag if re.fullmatch(r"[0-9a-f]{64}", etag) else None
                 out = {"status": "ok", "repo": cur_repo, "path": cur_path, "size": int(size), "sha256": sha}
+                if was_gated:
+                    out["gated_repo"] = True  # still needs a token + accepted license to download
             elif status in (401, 403):
                 out = {"status": "gated", "repo": cur_repo, "path": cur_path, "code": status}
             elif status == 404:
@@ -1373,6 +1389,8 @@ def main(argv=None):
             return None, st
         v = {"filename": fn, "precision": precision_of(fn), "size": h.get("size"), "sha256": h.get("sha256"), "default": default,
              "source": {"type": "hf", "repo": h["repo"], "revision": "main", "path": h["path"]}}
+        if h.get("gated_repo"):
+            v["gated"] = True
         if st == "gated":
             # gated repo: HEAD needs a token; the tree API still gives the size (the LFS oid is masked)
             v["gated"] = True

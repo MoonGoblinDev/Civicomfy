@@ -163,7 +163,6 @@ download_history.json
 /Old Reference
 CLAUDE.md
 web/.DS_Store
-/tests
 
 # Civicomfy runtime state (written next to the extension at runtime)
 root_settings.json
