@@ -1,17 +1,19 @@
 // Discover search: one box (search text or a pasted Civitai / AIR / Hugging Face link), source switch, filter
-// chips, results grid with cursor paging, Hide installed.
-import { html, useEffect, useRef, useState, useCallback } from "../../html.js";
+// chips, visibility filters and cursor paging.
+import { html, useEffect, useLayoutEffect, useRef, useState, useCallback } from "../../html.js";
 import { store, useStore, navigate, setUi, setPref } from "../../store.js";
 import { getJson } from "../../api.js";
+import { formatCount, formatDate } from "../../lib/format.js";
 import {
-  ViewHeader, Segmented, SearchInput, ChipSelect, Chip, Checkbox, ModelCard, EmptyState, Button, Skeleton, Spinner,
-  Callout, Icon,
+  ViewHeader, Segmented, SearchInput, ChipSelect, ModelCard, EmptyState, Button, Skeleton, Spinner,
+  Badge, Callout, Icon,
 } from "../../components/index.js";
 import { DownloadsFooter, errorState } from "./common.js";
+import { readDiscover, saveDiscoverSnapshot } from "./cache.js";
 
 const DEFAULT_FILTERS = Object.freeze({
   types: [], base: [], sort: "Most Downloaded", period: "all", rating: null, gguf: false, hide_paid: false,
-  early_access: "", checkpoint_type: "", hf_sort: "downloads",
+  early_access: "", checkpoint_type: "", hf_sort: "trending", hf_task: null, hf_library: null,
 });
 
 let filtersPromise = null;
@@ -35,19 +37,94 @@ const FALLBACK_OPTIONS = {
   hf_sorts: [{ value: "downloads", label: "Most downloaded" }, { value: "likes", label: "Most liked" }, { value: "trending", label: "Trending" }, { value: "updated", label: "Recently updated" }],
 };
 
+const HF_TASKS = [
+  ["text-to-image", "Text-to-Image"], ["image-to-image", "Image-to-Image"], ["image-to-video", "Image-to-Video"],
+  ["text-to-video", "Text-to-Video"], ["text-generation", "Text Generation"], ["image-text-to-text", "Image-Text-to-Text"],
+  ["text-to-speech", "Text-to-Speech"], ["automatic-speech-recognition", "Automatic Speech Recognition"],
+].map(([value, label]) => ({ value, label }));
+const HF_LIBRARIES = ["diffusers", "transformers", "gguf", "pytorch", "safetensors", "sentence-transformers"]
+  .map((value) => ({ value, label: value === "gguf" ? "GGUF" : value }));
+const HF_AVATAR_CACHE = new Map();
+
+function hfOwnerAvatar(owner) {
+  const key = owner.toLowerCase();
+  if (!HF_AVATAR_CACHE.has(key)) {
+    const lookup = fetch(`https://huggingface.co/api/quicksearch?q=${encodeURIComponent(owner)}`, { credentials: "omit" })
+      .then((response) => response.ok ? response.json() : null)
+      .then((data) => {
+        const profile = data?.orgs?.find((org) => org.name?.toLowerCase() === key)
+          || data?.users?.find((user) => user.user?.toLowerCase() === key);
+        if (!profile?.avatarUrl) return null;
+        const url = new URL(profile.avatarUrl, "https://huggingface.co");
+        if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+        const allowed = url.hostname === "cdn-avatars.huggingface.co"
+          || (url.hostname === "huggingface.co" && url.pathname.startsWith("/avatars/"))
+          || (url.hostname === "www.gravatar.com" && url.pathname.startsWith("/avatar/"));
+        return allowed ? url.href : null;
+      }).catch(() => null);
+    HF_AVATAR_CACHE.set(key, lookup);
+    if (HF_AVATAR_CACHE.size > 256) HF_AVATAR_CACHE.delete(HF_AVATAR_CACHE.keys().next().value);
+  }
+  return HF_AVATAR_CACHE.get(key);
+}
+
+function HfOwnerAvatar({ owner }) {
+  const ref = useRef(null);
+  const [src, setSrc] = useState(null);
+  useEffect(() => {
+    if (!ref.current || !/^[a-z0-9][a-z0-9._-]{0,95}$/i.test(owner)) return undefined;
+    let live = true;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      hfOwnerAvatar(owner).then((url) => { if (live) setSrc(url); });
+    }, { rootMargin: "100px" });
+    observer.observe(ref.current);
+    return () => {
+      live = false;
+      observer.disconnect();
+    };
+  }, [owner]);
+
+  return html`<span ref=${ref} class="cv-hf-avatar" aria-hidden="true">
+    ${src ? html`<img src=${src} alt="" decoding="async" referrerpolicy="no-referrer" onError=${() => setSrc(null)} />`
+      : owner.slice(0, 2).toUpperCase()}
+  </span>`;
+}
+
 function GridSkeleton({ count = 8 }) {
   return html`<div class="cv-grid" aria-busy="true" aria-label="Loading results">
     ${Array.from({ length: count }, (_, i) => html`<div key=${i} class="cv-mcard" style="cursor:default">
-      <${Skeleton} height=${148} radius=${0} />
-      <div class="cv-mcard-body"><${Skeleton} width="70%" /><${Skeleton} width="50%" height=${11} /><${Skeleton} width="40%" height=${11} /></div>
+      <${Skeleton} height=${176} radius=${0} />
+      <div class="cv-mcard-body"><${Skeleton} width="70%" /><${Skeleton} width="50%" height=${11} /></div>
     </div>`)}
   </div>`;
+}
+
+function HfResult({ item, onOpen }) {
+  const task = HF_TASKS.find((option) => option.value === item.type)?.label || item.type?.replaceAll("-", " ");
+  const owner = item.id.split("/", 1)[0];
+  return html`<li><button type="button" class="cv-hf-result" onClick=${() => onOpen(item)}>
+    <span class="cv-row" style="gap:8px">
+      <${HfOwnerAvatar} owner=${owner} />
+      <span class="cv-hf-result-name cv-ellipsis" title=${item.id}>${item.id}</span>
+      ${item.flags?.private ? html`<${Badge} icon="lock">Private<//>` : null}
+      ${item.flags?.gated ? html`<${Badge} tone="warning" icon="lock">Gated<//>` : null}
+    </span>
+    <span class="cv-hf-result-meta">
+      ${task && task !== "Model" ? html`<span class="cv-hf-task">${task}</span>` : null}
+      ${item.base_model && item.base_model !== item.type ? html`<span>${item.base_model}</span>` : null}
+      ${item.updated ? html`<span>Updated ${formatDate(item.updated)}</span>` : null}
+      <span title="Downloads">↓ ${formatCount(item.stats?.downloads)}</span>
+      <span title="Likes">♡ ${formatCount(item.stats?.likes)}</span>
+    </span>
+  </button></li>`;
 }
 
 export function DiscoverSearch({ active, seed = null }) {
   const prefs = useStore((s) => s.prefs);
   const saved = store.get().ui.discover || {};
-  const [source, setSource] = useState(saved.source || prefs.searchSource || "civitai");
+  const [source, setSource] = useState(saved.source || (prefs.searchSource === "huggingface" ? "hf" : "civitai"));
   const [q, setQ] = useState("");
   const [query, setQuery] = useState("");          // the text actually searched (debounced)
   const [filters, setFilters] = useState({ ...DEFAULT_FILTERS, ...(saved.filters || {}) });
@@ -58,6 +135,10 @@ export function DiscoverSearch({ active, seed = null }) {
   const abortRef = useRef(null);
   const sentinel = useRef(null);
   const inputRef = useRef(null);
+  const resultsRef = useRef(null);
+  const visits = useRef({});
+  const loaded = useRef(null);
+  const restoreScroll = useRef(null);
   const rating = filters.rating || (prefs.hideMature ? "r" : "all");
   const runnableTip = [options.runnable?.rule || "Hides models this machine can't run: API-only and unsupported families, generation-only, early-access, paid and archived versions, and families too big for this GPU.",
     options.runnable?.gpu ? `This machine: ${options.runnable.gpu}.` : null].filter(Boolean).join(" ");
@@ -84,23 +165,35 @@ export function DiscoverSearch({ active, seed = null }) {
     return () => clearTimeout(t);
   }, [q]);
 
-  const params = useCallback((cursor) => {
-    const p = { q: query, source, cursor, limit: prefs.searchLimit || 24, host: prefs.civitaiHost };
-    if (source === "hf") return { ...p, sort: filters.hf_sort };
-    return {
-      ...p, types: filters.types.join(","), base: filters.base.join(","), sort: filters.sort, period: filters.period,
-      rating, gguf: filters.gguf, hide_paid: filters.hide_paid, early_access: filters.early_access,
-      checkpoint_type: filters.checkpoint_type, hide_installed: hideInstalled, runnable: runnableOnly,
-    };
-  }, [query, source, filters, hideInstalled, runnableOnly, rating, prefs.searchLimit, prefs.civitaiHost]);
+  const base = { q: query, source, limit: prefs.searchLimit || 24, host: prefs.civitaiHost };
+  const requestKey = JSON.stringify(source === "hf" ? {
+    ...base, sort: filters.hf_sort, pipeline_tag: filters.hf_task, library: filters.hf_library,
+  } : {
+    ...base, types: filters.types.join(","), base: filters.base.join(","), sort: filters.sort, period: filters.period,
+    rating, gguf: filters.gguf, hide_paid: filters.hide_paid, early_access: filters.early_access,
+    checkpoint_type: filters.checkpoint_type, hide_installed: hideInstalled, runnable: runnableOnly,
+  });
 
-  const run = useCallback(async (cursor = null) => {
+  const run = useCallback(async (cursor = null, force = false) => {
     abortRef.current?.abort();
+    const key = ["search", requestKey];
+    if (!cursor) {
+      const cached = !force && readDiscover(key);
+      const visit = visits.current[source];
+      restoreScroll.current = !force && visit?.key === requestKey ? visit.scrollTop : 0;
+      if (cached) {
+        loaded.current = cached;
+        setState(cached);
+        return;
+      }
+    }
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setState((s) => (cursor ? { ...s, more: true, error: null } : { ...s, loading: true, error: null, notice: null }));
+    const save = saveDiscoverSnapshot(key);
+    setState((s) => (cursor ? { ...s, more: true, error: null }
+      : { ...s, items: s.source === source ? s.items : [], source, cursor: null, loading: true, error: null, notice: null }));
     try {
-      const data = await getJson("/civicomfy/discover/search", params(cursor), { signal: ctrl.signal });
+      const data = await getJson("/civicomfy/discover/search", { ...JSON.parse(requestKey), cursor }, { signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
       if (data?.link) {
         setState((s) => ({ ...s, loading: false, more: false }));
@@ -110,35 +203,71 @@ export function DiscoverSearch({ active, seed = null }) {
         else setState((s) => ({ ...s, error: { message: "That link doesn't point to a model.", fix: "Paste a model page link." } }));
         return;
       }
-      setState((s) => ({
-        items: cursor ? [...s.items, ...(data.items || []).filter((it) => !s.items.some((x) => x.source === it.source && x.id === it.id))] : (data.items || []),
-        cursor: data.next_cursor || null, loading: false, more: false, error: null, notice: data.notice || null,
-      }));
+      const previous = cursor && loaded.current?.key === requestKey ? loaded.current.items : [];
+      const previousIds = new Set(previous.map((item) => item.id));
+      const snapshot = {
+        items: [...previous, ...(data.items || []).filter((item) => !previousIds.has(item.id))],
+        key: requestKey, source, cursor: data.next_cursor || null, loading: false, more: false, error: null, notice: data.notice || null,
+      };
+      loaded.current = snapshot;
+      save(snapshot);
+      setState(snapshot);
     } catch (e) {
       if (e?.name === "AbortError") return;
       setState((s) => ({ ...s, loading: false, more: false, error: errorState(e) }));
     }
-  }, [params]);
+  }, [requestKey, source]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (active || state.items.length === 0) run(null);
   }, [run]);
+  useLayoutEffect(() => {
+    if (state.key === requestKey && !state.loading && restoreScroll.current !== null && resultsRef.current) {
+      resultsRef.current.scrollTop = restoreScroll.current;
+      restoreScroll.current = null;
+    }
+  }, [requestKey, state]);
 
   // Load the next page when the end of the grid scrolls into view.
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || !state.cursor || !active) return undefined;
+    if (!el || !state.cursor || !active || state.key !== requestKey) return undefined;
     const io = new IntersectionObserver((entries) => {
       if (entries.some((en) => en.isIntersecting) && !state.more && !state.loading) run(state.cursor);
     }, { rootMargin: "400px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [state.cursor, state.more, state.loading, active, run]);
+  }, [state.key, state.cursor, state.more, state.loading, active, requestKey, run]);
+
+  const changeSource = (next) => {
+    if (source === next) return;
+    visits.current[source] = { q, key: requestKey, scrollTop: resultsRef.current?.scrollTop || 0 };
+    const nextQuery = visits.current[next]?.q ?? q;
+    setSource(next);
+    setQ(nextQuery);
+    setQuery(nextQuery.trim());
+    setPref("searchSource", next === "hf" ? "huggingface" : "civitai").catch(() => {});
+  };
 
   const setF = (patch) => setFilters((f) => ({ ...f, ...patch }));
-  const hasFilters = source === "civitai" && (filters.types.length || filters.base.length || filters.gguf || filters.hide_paid
-    || filters.early_access || filters.checkpoint_type || filters.period !== "all");
-  const clearFilters = () => setFilters({ ...DEFAULT_FILTERS, sort: filters.sort, rating: filters.rating });
+  const visibility = [
+    filters.gguf && "gguf", filters.hide_paid && "paid", filters.early_access, hideInstalled && "installed", runnableOnly && "runnable",
+  ].filter(Boolean);
+  const setVisibility = (values) => {
+    // The menu appends a new selection; if both early-access choices were checked, keep the latest one.
+    const earlyAccess = values.filter((value) => value === "hide" || value === "only").at(-1) || "";
+    setF({ gguf: values.includes("gguf"), hide_paid: values.includes("paid"), early_access: earlyAccess });
+    setHideInstalled(values.includes("installed"));
+    setRunnableOnly(values.includes("runnable"));
+  };
+  const hasFilters = source === "civitai" && (filters.types.length || filters.base.length || visibility.length
+    || filters.checkpoint_type || filters.period !== "all");
+  const clearFilters = () => {
+    setFilters({ ...DEFAULT_FILTERS, sort: filters.sort, rating: filters.rating,
+      hf_sort: filters.hf_sort, hf_task: filters.hf_task, hf_library: filters.hf_library });
+    setHideInstalled(false);
+    setRunnableOnly(false);
+  };
   const showCheckpointType = !filters.types.length || filters.types.includes("Checkpoint");
 
   const open = (item) => {
@@ -147,27 +276,31 @@ export function DiscoverSearch({ active, seed = null }) {
   };
 
   let body;
-  if (state.loading && !state.items.length) body = html`<${GridSkeleton} />`;
+  if (state.source !== source || (state.loading && !state.items.length)) body = source === "hf"
+    ? html`<div class="cv-hf-results" aria-busy="true" aria-label="Loading results">
+      ${Array.from({ length: 8 }, (_, i) => html`<${Skeleton} key=${i} height=${58} />`)}
+    </div>` : html`<${GridSkeleton} />`;
   else if (state.error && !state.items.length) {
     const e = state.error;
     body = html`<${EmptyState} icon=${e.code === "rate_limited" ? "clock" : "alert-circle"} tone=${e.code === "rate_limited" ? "warning" : "danger"}
       title=${e.message} text=${e.fix}>
-      <${Button} icon="refresh" onClick=${() => run(null)}>Try again<//>
+      <${Button} icon="refresh" onClick=${() => run(null, true)}>Try again<//>
     <//>`;
   } else if (!state.items.length) {
     body = html`<${EmptyState} icon="search" title=${query ? `No models match “${query}”` : "No models match these filters"}
-      text=${runnableOnly ? "Only what my setup can run is on: matches may all be API-only, gated or too big for this GPU."
-        : hideInstalled ? "Hide installed is on: everything that matches may already be installed." : "Try fewer filters or other words."}>
-      ${runnableOnly ? html`<${Button} variant="ghost" onClick=${() => setRunnableOnly(false)}>Show everything<//>` : null}
+      text=${source === "civitai" && runnableOnly ? "Only what my setup can run is on: matches may all be API-only, gated or too big for this GPU."
+        : source === "civitai" && hideInstalled ? "Hide installed is on: everything that matches may already be installed." : "Try fewer filters or other words."}>
+      ${source === "civitai" && runnableOnly ? html`<${Button} variant="ghost" onClick=${() => setRunnableOnly(false)}>Show everything<//>` : null}
       ${hasFilters ? html`<${Button} onClick=${clearFilters}>Clear filters<//>` : null}
-      ${hideInstalled ? html`<${Button} variant="ghost" onClick=${() => setHideInstalled(false)}>Show installed too<//>` : null}
+      ${source === "civitai" && hideInstalled ? html`<${Button} variant="ghost" onClick=${() => setHideInstalled(false)}>Show installed too<//>` : null}
     <//>`;
   } else {
-    body = html`<div class="cv-grid" aria-live="polite">${state.items.map((item) => html`<${ModelCard} key=${`${item.source}-${item.id}`}
-      item=${item} onOpen=${open} />`)}</div>
+    body = html`${source === "hf"
+      ? html`<ul class="cv-hf-results" aria-label="Hugging Face models" aria-live="polite">${state.items.map((item) => html`<${HfResult} key=${item.id} item=${item} onOpen=${open} />`)}</ul>`
+      : html`<div class="cv-grid" aria-live="polite">${state.items.map((item) => html`<${ModelCard} key=${item.id} item=${item} onOpen=${open} />`)}</div>`}
       <div ref=${sentinel} class="cv-row" style="justify-content:center;padding:16px 0 4px;min-height:40px">
         ${state.more ? html`<${Spinner} label="Loading more" />`
-          : state.error ? html`<span class="cv-danger-text cv-small">${state.error.text}</span><${Button} size="sm" onClick=${() => run(state.cursor)}>Retry<//>`
+         : state.error ? html`<span class="cv-danger-text cv-small">${state.error.text}</span><${Button} size="sm" onClick=${() => run(state.cursor, true)}>Retry<//>`
             : state.cursor ? html`<${Button} size="sm" variant="ghost" onClick=${() => run(state.cursor)}>Load more<//>`
               : html`<span class="cv-muted cv-small">That's everything${source === "civitai" ? " (Civitai shows up to 1,000 results)" : ""}.</span>`}
       </div>`;
@@ -175,9 +308,9 @@ export function DiscoverSearch({ active, seed = null }) {
 
   return html`<div class="cv-view">
     <${ViewHeader}>
-      <${Segmented} label="Source" value=${source} onChange=${(v) => { setSource(v); setPref("searchSource", v === "hf" ? "huggingface" : "civitai").catch(() => {}); }}
+      <${Segmented} label="Source" value=${source} onChange=${changeSource}
         options=${[{ value: "civitai", label: "Civitai" }, { value: "hf", label: "Hugging Face" }]} />
-      <${SearchInput} inputRef=${inputRef} value=${q} onChange=${setQ} onEnter=${(v) => { setQ(v); setQuery(v.trim()); if (v.trim() === query) run(null); }}
+      <${SearchInput} inputRef=${inputRef} value=${q} onChange=${setQ} onEnter=${(v) => { setQ(v); setQuery(v.trim()); if (v.trim() === query) run(null, true); }}
         placeholder=${source === "hf" ? "Search Hugging Face models — or paste a Hugging Face link" : "Search models, creators, tags — or paste a Civitai / Hugging Face link"} />
     <//>
     <div class="cv-row cv-wrap" style="padding:10px 16px;gap:6px">
@@ -188,29 +321,28 @@ export function DiscoverSearch({ active, seed = null }) {
         <${ChipSelect} k="Period" value=${filters.period} options=${options.periods} clearable=${false} onChange=${(period) => setF({ period })} />
         <${ChipSelect} k="Rating" value=${rating} options=${options.ratings} clearable=${false} onChange=${(r) => setF({ rating: r })}
           label=${`Rating: shows models up to ${rating}`} />
-        <${Chip} pressed=${filters.gguf} onClick=${() => setF({ gguf: !filters.gguf })}>Has GGUF<//>
-        <${Chip} pressed=${filters.hide_paid} onClick=${() => setF({ hide_paid: !filters.hide_paid })}>Hide paid<//>
-        <${ChipSelect} k="Early access" value=${filters.early_access || null} anyLabel="Show"
-          options=${[{ value: "hide", label: "Hide" }, { value: "only", label: "Only" }]} onChange=${(v) => setF({ early_access: v || "" })} />
+        <${ChipSelect} k="Visibility" icon="eye" multiple showCount value=${visibility} anyLabel="All"
+          options=${[
+            { value: "gguf", label: "Has GGUF" },
+            { value: "paid", label: "Hide paid" },
+            { value: "hide", label: "Hide early access" },
+            { value: "only", label: "Only early access" },
+            { value: "installed", label: "Hide installed" },
+            { value: "runnable", label: "Only what my setup can run", hint: runnableTip },
+          ]} onChange=${setVisibility} />
         ${showCheckpointType ? html`<${ChipSelect} k="Checkpoint" value=${filters.checkpoint_type || null} anyLabel="Any"
           options=${options.checkpoint_types} onChange=${(v) => setF({ checkpoint_type: v || "" })} />` : null}
         ${hasFilters ? html`<${Button} size="sm" variant="ghost" onClick=${clearFilters}>Clear<//>` : null}
-        <span class="cv-spacer"></span>
-        <${Checkbox} checked=${hideInstalled} onChange=${setHideInstalled} label="Hide installed" />
-        <span class="cv-row" style="gap:4px;margin-left:10px" title=${runnableTip}>
-          <${Checkbox} checked=${runnableOnly} onChange=${setRunnableOnly} label="Only what my setup can run"
-            aria-describedby="cv-runnable-rule" />
-          <${Icon} name="info" size=${14} class="cv-muted" />
-          <span id="cv-runnable-rule" class="cv-sr">${runnableTip}</span>
-        </span>
-      ` : html`
+       ` : html`
+        <${ChipSelect} k="Task" value=${filters.hf_task} options=${HF_TASKS} onChange=${(hf_task) => setF({ hf_task })} />
+        <${ChipSelect} k="Library" value=${filters.hf_library} options=${HF_LIBRARIES} onChange=${(hf_library) => setF({ hf_library })} />
         <${ChipSelect} k="Sort" value=${filters.hf_sort} options=${options.hf_sorts} clearable=${false} onChange=${(hf_sort) => setF({ hf_sort })} />
         <span class="cv-spacer"></span>
         <span class="cv-small cv-muted">Gated repos need your Hugging Face token (Settings).</span>
       `}
     </div>
     ${state.notice ? html`<div style="padding:0 16px 8px"><${Callout} tone="info">${state.notice}<//></div>` : null}
-    <section class="cv-scroll" aria-label="Results" style="padding:4px 16px 16px">
+    <section ref=${resultsRef} class="cv-scroll" aria-label="Results" style="padding:4px 16px 16px">
       ${body}
     </section>
     <${DownloadsFooter} />

@@ -69,6 +69,7 @@ SEARCH_MAX_LIMIT = 100
 SEARCH_MAX_PAGE = 100
 LIST_MAX_PAGES = 50          # tree pages (~1000 entries each) before we stop
 LIST_MAX_FILES = 20000
+README_MAX_BYTES = 256 * 1024
 
 SORT_MAP = {
     "downloads": "downloads",
@@ -473,7 +474,7 @@ class HuggingFaceAPI:
         return headers
 
     def _request(self, method: str, url: str, params=None, accept_json: bool = True,
-                 follow_redirects: bool = True) -> Tuple[requests.Response, str, List[requests.Response]]:
+                 follow_redirects: bool = True, stream: bool = False) -> Tuple[requests.Response, str, List[requests.Response]]:
         """Request following redirects by hand: only to huggingface.co hosts, Authorization
         re-decided per hop. Returns (final response, final url, redirect responses)."""
         current = url
@@ -481,7 +482,7 @@ class HuggingFaceAPI:
         for _ in range(MAX_REDIRECTS + 1):
             try:
                 resp = self.session.request(method, current, params=params, headers=self._headers(current, accept_json),
-                                            allow_redirects=False, timeout=self.timeout)
+                                             allow_redirects=False, timeout=self.timeout, stream=stream)
             except requests.RequestException as e:
                 raise HFError(502, "Could not reach Hugging Face. Check your internet connection and try again.",
                               f"{type(e).__name__}: {e}")
@@ -649,6 +650,28 @@ class HuggingFaceAPI:
             raise HFError(400, "Invalid revision.")
         if path is not None and clean_repo_path(path) != path:
             raise HFError(400, "Invalid file path.")
+
+    def get_readme(self, repo: str, revision: str = "main") -> Tuple[str, bool]:
+        """Read a bounded model card from the same repo and revision as the file browser."""
+        self._check_repo(repo, revision)
+        url = f"{HF_ENDPOINT}/{repo}/raw/{quote(revision, safe='')}/README.md"
+        resp, _final, _hops = self._request("GET", url, accept_json=False, stream=True)
+        try:
+            if resp.status_code == 404:
+                return "", False
+            self._raise_for(resp, repo, revision, "README.md")
+            if resp.status_code >= 300:
+                raise HFError(502, "Unexpected redirect from Hugging Face.")
+            content = bytearray()
+            for chunk in resp.iter_content(chunk_size=8192):
+                content.extend(chunk)
+                if len(content) > README_MAX_BYTES:
+                    return content[:README_MAX_BYTES].decode("utf-8-sig", errors="replace"), True
+            return content.decode("utf-8-sig", errors="replace"), False
+        except requests.RequestException as e:
+            raise HFError(502, "Could not read the Hugging Face model card.") from e
+        finally:
+            resp.close()
 
     def list_files(self, repo: str, revision: str = "main", path_prefix: Optional[str] = None,
                    max_files: int = LIST_MAX_FILES) -> List[Dict[str, Any]]:

@@ -1,7 +1,57 @@
-> **2.0:** this file records the 1.x update rounds. Civicomfy 2.0 is documented in `docs/2.0-build-plan.md`
-> (milestones, live test results), `docs/2.0-contracts.md` and `docs/2.0-dev-notes/`.
+# Civicomfy audit and release checklist
 
-# Civicomfy — update & audit checklist (2026-12-04)
+## 2.0 status (2026-12-05)
+
+The `civicomfy-2.0` branch contains the 2.0 beta (`2.0.0-beta.1`). The
+[build plan](docs/2.0-build-plan.md) records the milestones and live Civitai probes;
+the [contracts](docs/2.0-contracts.md) and [development notes](docs/2.0-dev-notes/) cover the implementation.
+
+### Closed from the 1.x audit
+
+- [x] **Search and Civitai compatibility (P0, P3):** search uses Civitai's site proxy, handles array-valued
+  ratings and rate limits, and supports signed-in search. Model types and base models use the live enums
+  with fallbacks. Civitai site links and download refusals are handled by the current adapters.
+- [x] **Download and credential safeguards (P1):** download destinations are restricted to allowed model
+  folders and file types. Credentials are kept server-side and out of download history. ComfyUI routes
+  still lack built-in authentication; spending, posting and account changes are local-only by default.
+- [x] **Downloader overhaul (P2):** partial downloads use temporary files; completed files are checked
+  against SHA256 when a hash is available. Cancel, pause, resume, retry and rate-limit handling are covered
+  by downloader tests.
+- [x] **ComfyUI integration and release metadata (P4, P6):** the extension uses the native action bar and
+  follows the frontend palette. The README documents setup, 1.x key migration and network access, with
+  updated screenshots. Package metadata declares Python 3.10+ and `requests`.
+- [x] **Automated coverage (P5):** 535 tests passed with the local ComfyUI virtualenv and `COMFYUI_PATH`
+  set, including the ComfyUI-dependent tests. The browser smoke test is in [tools/e2e](tools/e2e/README.md).
+
+### Browser verification (2026-12-06)
+
+- [x] The 2.0 browser smoke test passed on ComfyUI frontend 1.59.15 and 1.62.0 from isolated
+  copies of the staged source. On 1.62.0, `badhandv4.pt` also appeared in Library immediately
+  after it completed in Downloads.
+- [x] Civicomfy opened on frontend 1.49.6 and used the legacy foreground and background colours
+  in both Dark and Light. This was a palette check only; ComfyUI 0.47.2 warns that its minimum
+  supported frontend is 1.59.15.
+
+### Remaining release checks
+
+- [ ] Verify download destinations, Library scanning, and workflow save/open on Windows. Path tests run
+  on macOS, including cases for Windows-style filenames; a native Windows run is still unrecorded.
+- [ ] Review beta feedback before merging 2.0 into `main` and publishing the stable release to the
+  ComfyUI registry.
+
+### Follow-up verification and cleanup
+
+- [ ] Verify the Accounts experience with a real limited-scope Civitai key and test a download with a
+  Vault-enabled account. The dev key had full access and the account wasn't a Vault member.
+- [ ] Verify that a published Civitai post exposes the ComfyUI prompt and workflow, with approval to
+  publish. The live draft test confirmed that the stored original retained both metadata chunks.
+- [ ] Run Flux, Z-Image, Qwen Image and Wan 2.2 locally when the weights and disk space are available.
+  Their workflow graphs were validated without the weights; SD 1.5 and Canny ControlNet were run live.
+- [ ] Add Light-palette screenshots for Discover and Library to complement the existing Create screenshot.
+- [ ] Check whether the 2.0 folder handling supersedes [PR #14](https://github.com/MoonGoblinDev/Civicomfy/pull/14).
+- [ ] Confirm whether to remove the 2.13 GB DreamShaper 8 checkpoint from the isolated development install.
+
+## 1.x audit history (2026-12-04)
 
 ## Round 3: workflow support (2026-12-04)
 
@@ -58,7 +108,7 @@ Verified in a real ComfyUI 0.47 run:
 - the HF token kept out of history and logs;
 - the official Hugging Face logo in the UI.
 
-Still open (round 2):
+Round 2 follow-ups:
 - [x] Gated catalog files (Flux.3 Klein prompt upsampler; LTX-2.5 Gemma encoder, VAEs and upscaler) now carry
       verified SHA256 hashes, read with a token whose account accepted the licenses. Downloading them still needs
       an HF token with the license accepted; `tools/build_catalog.py` reads `HF_TOKEN` for this (sent to
@@ -82,8 +132,7 @@ Still open (round 2):
 
 ## Status after the overhaul (2026-12-04)
 
-Everything in P0–P6 below has been worked through except the items listed under "Still open".
-It was verified end to end in a real ComfyUI 0.47 / frontend 1.62 run (isolated base dir):
+The 1.x overhaul was verified end to end in a real ComfyUI 0.47 / frontend 1.62 run (isolated base dir):
 - live search on civitai.red
 - details preview
 - a single-connection download and a 4-connection 36 MB download, both SHA256-verified
@@ -98,9 +147,9 @@ Decisions made along the way:
   R thumbnails are still blurred.
 - **Connections default is 4.** Old saved settings with 1 (forced by the old UI) are not carried over.
 
-Still open:
+1.x follow-ups:
 - [x] Signed-in search returns mature models; checked with a real key (see round 2).
-- [ ] README screenshots are from 2025.
+- [x] Replaced the 2025 README screenshots for 2.0.
 - [x] `tests/` is tracked now. The catalog tests run with plain Python; the path-safety tests run when
       `COMFYUI_PATH` points at a ComfyUI checkout and are skipped otherwise.
 - [x] With `--listen`, every ComfyUI route (Civicomfy's included) is unauthenticated on the network. That is
@@ -110,7 +159,13 @@ Sources: a full read of the code, live checks against Civitai's endpoints (2026-
 GitHub source and docs, and a local ComfyUI install. The items marked **verified** were checked by hand against the code or a live
 endpoint.
 
-## P0 — Broken right now
+<details>
+<summary>Original P0–P6 findings and proposed fixes (before the 1.x overhaul)</summary>
+
+These are the original findings, with their original checkbox states and source paths. For the active
+checklist, see [2.0 status](#20-status-2026-12-05).
+
+## P0 — Broken at the time of the audit
 
 - [ ] **Search is dead.** `search.civitai.com/multi-search` with the hardcoded token returns **403 invalid_api_key**
       (**verified**). On 2026-10-20 Civitai moved to 1-hour per-user search tokens. Move search to
@@ -245,3 +300,5 @@ endpoint.
 3. P2 downloader rewrite (temp file + hash + correct cancel/retry/locking + to_thread).
 4. P3 + P4: dynamic enums, new types and folders, ComfyUI menu/settings APIs.
 5. P5/P6 cleanup, tests, README, release.
+
+</details>

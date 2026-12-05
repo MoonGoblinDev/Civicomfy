@@ -83,12 +83,7 @@ export function modelState(item) {
   if (item?.installed) return { tone: "success", label: "Installed" };
   if (f.archived) return { tone: "muted", label: "Archived" };
   if (f.generation_only) return { tone: "warning", label: "Generation only" };
-  if (f.paid) return { tone: "warning", label: "Paid on Civitai" };
-  if (f.early_access) {
-    const left = timeUntil(f.early_access.ends_at);
-    return { tone: "warning", label: left ? `Early access · ${left}` : "Early access" };
-  }
-  return { tone: "muted", label: "Ready to download" };
+  return null;
 }
 
 /**
@@ -97,7 +92,7 @@ export function modelState(item) {
  *    stats: {downloads, likes}, size_bytes, flags, installed}
  * Props: onOpen(item), selected, extra (vnode under the meta line), actions (vnode in the footer, right side).
  */
-export function ModelCard({ item, onOpen, selected = false, extra = null, actions = null, imageHeight = 148 }) {
+export function ModelCard({ item, onOpen, selected = false, extra = null, actions = null, imageHeight = 176 }) {
   const st = modelState(item);
   const creator = item.creator?.username || item.creator || "";
   const stats = item.stats || {};
@@ -108,22 +103,26 @@ export function ModelCard({ item, onOpen, selected = false, extra = null, action
   ].filter(Boolean).join(" · ");
   const badges = html`${item.type ? html`<${Badge} tone="overlay">${item.type}<//>` : null}
     ${item.base_model ? html`<${Badge} tone="overlay">${item.base_model}<//>` : null}`;
-  const sourceBadge = item.source === "hf" ? html`<${Badge} tone="overlay">Hugging Face<//>` : null;
+  const { paid, early_access: earlyAccess } = item.flags || {};
+  const earlyAccessLeft = timeUntil(earlyAccess?.ends_at);
+  const accessBadges = paid || earlyAccess ? html`
+    ${paid ? html`<${Badge} tone="overlay">Paid<//>` : null}
+    ${earlyAccess ? html`<${Badge} tone="overlay" title=${earlyAccessLeft ? `Early access ends in ${earlyAccessLeft}` : undefined}>Early access<//>` : null}` : null;
   return html`<article class=${cx("cv-mcard", selected && "cv-selected")} tabindex="0" role="button"
-      aria-label=${`${item.name}${item.type ? `, ${item.type}` : ""}${item.base_model ? `, ${item.base_model}` : ""}. ${st.label}`}
+       aria-label=${[item.name, item.type, item.base_model, paid && "Paid", earlyAccess && "Early access", st?.label].filter(Boolean).join(", ")}
       onClick=${() => onOpen?.(item)} onKeyDown=${(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen?.(item); } }}>
     <${Thumb} src=${item.image?.url} type=${item.image?.type} nsfwLevel=${item.image?.nsfw_level ?? item.nsfw_level ?? 0}
-      revealKey=${`model-${item.source}-${item.id}`} height=${imageHeight} badges=${badges} topBadges=${sourceBadge} alt="" />
+      revealKey=${`model-${item.source}-${item.id}`} height=${imageHeight} badges=${badges} topBadges=${accessBadges} alt="" />
     <div class="cv-mcard-body">
       <span class="cv-mcard-name cv-ellipsis" title=${item.name}>${item.name}</span>
       ${meta ? html`<span class="cv-mcard-meta cv-ellipsis">${meta}</span>` : null}
       ${extra}
-      <div class="cv-mcard-foot">
-        <${StatusDot} tone=${st.tone}>${st.label}<//>
+      ${st || actions || item.size_bytes ? html`<div class="cv-mcard-foot">
+        ${st ? html`<${StatusDot} tone=${st.tone}>${st.label}<//>` : null}
         <span class="cv-spacer"></span>
         ${actions}
         ${item.size_bytes ? html`<span class="cv-mono cv-muted" style="font-size:11.5px">${formatBytes(item.size_bytes)}</span>` : null}
-      </div>
+      </div>` : null}
     </div>
   </article>`;
 }

@@ -2,66 +2,76 @@
   <img src="docs/brand/civicomfy-lockup.svg" alt="Civicomfy" width="420">
 </p>
 
-<p align="center"><b>Models, wired in.</b> Civitai and Hugging Face inside ComfyUI: find a model, get every file it
-needs, create with it on your own GPU or on Civitai, and post the result.</p>
+<p align="center"><b>Find and use models without leaving ComfyUI.</b> Browse Civitai and Hugging Face,
+download the files you need, and create on your computer or on Civitai.</p>
 
-<p align="center"><img src="docs/images/discover-dark.jpg" alt="Civicomfy Discover in ComfyUI" width="900"></p>
+<p align="center"><img src="docs/images/discover-dark.jpg" alt="Civitai Discover in ComfyUI, featuring Anima, MiniMax H3, Krea 2, and Qwen Image 2.1" width="900"></p>
 
 ## What's new in 2.0
 
-- **A new window that feels like ComfyUI.** It is built only from ComfyUI's theme colours, so it follows the palette
-  you pick under Settings › Appearance, including custom palettes.
-- **Create, on your machine or on Civitai.** The generator has every control Civitai's own has. Run it here for
-  free: Civicomfy downloads whatever is missing (checkpoint, LoRAs, ControlNet, text encoders, VAE), builds the
-  ComfyUI workflow and queues it. Or run it on Civitai's GPUs for Buzz, with the cost shown first. You can also run
-  the workflow on your canvas on Civitai.
-- **Gallery.** Browse Civitai's images. See each image's prompt, settings and the models it used, download the
-  missing ones in one click, open its ComfyUI workflow on the canvas, or remix it in Create.
-- **Post to Civitai.** Publish your ComfyUI outputs, with their prompt and workflow, as a post or a draft.
-- **Library.** Civicomfy recognises the models you already have, shows which have updates, and lists what each
-  family still needs to run.
-- **Bookmarks and Vault.** Your Civitai bookmarks, plus Vault for Civitai members.
-- **Smarter downloads.** A variant picker (format, precision, GGUF quantisation). Clear messages for every refusal
-  (early access, paid, generation-only, archived, region, rate limit). Pause and resume. Automatic retry. SHA256
-  verification.
+- **Browse both sites in one window.** See model previews on Civitai or read model descriptions on Hugging Face.
+  Switch between the two and pick up where you left off.
+- **Get all the files a model needs.** Civicomfy shows what you already have and what you're missing. Choose
+  the files you want, download them together, and pause or resume as needed.
+- **Create on your computer or on Civitai.** Civicomfy can build the workflow and download missing files when you
+  run it locally. If you run it on Civitai, you'll see the cost in Buzz before you start.
+- **See how an image was made.** Browse Civitai's Gallery, read the prompt, see which models were used, and
+  open the workflow in ComfyUI when one is available. Post your own results or save a draft.
+- **Find what you've saved.** See your downloaded models and available updates in Library, or open your Civitai
+  bookmarks and members-only Vault.
+
+The window follows the theme you choose in **ComfyUI Settings → Appearance**.
 
 ## Installation
 
-Use one of these:
+**Try 2.0 beta:** See the [beta release](https://github.com/MoonGoblinDev/Civicomfy/releases/tag/v2.0.0-beta.1).
+For a fresh Git install, run this from your ComfyUI folder:
+
+```bash
+git clone --branch v2.0.0-beta.1 https://github.com/MoonGoblinDev/Civicomfy.git custom_nodes/Civicomfy
+```
+
+If Civicomfy is already installed, update that copy instead of installing a second one.
+For the beta, make sure `requests` and `markdown-it-py` are installed in the Python environment ComfyUI uses.
+
+**Install the stable version:**
+
 - **ComfyUI-Manager:** search for **Civicomfy**.
 - **Comfy CLI:**
   ```bash
   comfy node registry-install civicomfy
   ```
-- **Git:**
-  ```bash
-  cd ComfyUI/custom_nodes && git clone https://github.com/MoonGoblinDev/Civicomfy.git
-  ```
 
-Restart ComfyUI, then click **Civicomfy** in the top action bar.
+Restart ComfyUI, then click **Civicomfy** in the top toolbar.
 
 ## Using it
 
 | View | What you do there |
 |---|---|
-| **Discover** | Search Civitai or Hugging Face, or paste a link (Civitai, AIR, Hugging Face repo, folder or file). Filter by type, base model, rating, GGUF, paid or early access, or "only what my setup can run". The model page lists the version's files, a variant picker and **Needed to run** (companion files), and one button downloads it all. |
-| **Gallery** | Browse feeds, your own images, or images made with a model. Each image shows its prompt and settings and **Made with**, marked installed or missing. From there: **Download missing**, **Open workflow on canvas** (when the image has one), or **Remix in Create**. |
-| **Create** | Pick a model family, a model and up to 9 LoRAs or embeddings. Write a prompt, choose a size, and set the advanced options (CFG, sampler, steps, seed, CLIP skip, VAE, ControlNet). Under **Run on**, choose **This machine** (free) or **Civitai** (Buzz). **Open as workflow** puts the same setup on the canvas. **Run canvas workflow** sends the open workflow to Civitai. |
-| **Workflows** | Check the workflow on the canvas, or one from Civitai or Hugging Face: what's installed, what's missing and where to get it. Save it, download its models, and open it on the canvas. |
-| **Library** | Your model folders, recognised against Civitai, with update badges and missing companion files. |
+| **Discover** | Search for a model or paste its link. Pick the files you want and see what else the model needs. |
+| **Gallery** | Browse images and see how they were made. Download missing models or start from an image with **Remix in Create**. |
+| **Create** | Pick a model, write a prompt, and choose **This machine** or **Civitai**. Use **Open as workflow** to put your setup on the canvas. |
+| **Workflows** | Open a workflow from Civitai or Hugging Face, or check the one on your canvas. See which models it needs and download the ones you're missing. |
+| **Library** | See which models are on your computer, which have updates, and what extra files they need. |
 | **Bookmarks** | Your Civitai bookmarks. |
-| **Downloads** | Active, queued and past downloads. Pause, resume and retry. |
-| **Accounts** | Your Civitai API key, what it is allowed to do, your Buzz, spending limits, and your Hugging Face token. |
+| **Downloads** | See what's downloading or waiting, and pause, resume, or retry. |
+| **Accounts** | Connect Civitai and Hugging Face, check your Buzz balance, and set spending limits. |
 
 Posting is in Create (**Post** on any result) and in the Post dialog. Bookmark a model from its page in Discover.
 
+### Discover and download
+
+- On **Civitai**, use the eye button to hide models you already have, filter out paid models, or show only models
+  your computer can run. Open a model, pick a version, and check **Needed to run** for any extra files.
+- On **Hugging Face**, open a model to read about it on the left. On the right, tick the files you want, choose
+  where to save them, and click **Download**.
+
 <p align="center">
-  <img src="docs/images/create-dark.jpg" alt="Create: run on this machine, with results and a 4x upscale" width="440">
-  <img src="docs/images/library-dark.jpg" alt="Library: your models recognised on Civitai" width="440">
+  <img src="docs/images/huggingface-discover-dark.jpg" alt="Hugging Face repository list with publisher logos, featuring Anima, MiniMax H3, and Krea 2" width="440">
+  <img src="docs/images/huggingface-model-dark.jpg" alt="Hugging Face Krea 2 model card and download panel side by side" width="440">
 </p>
-<p align="center">
-  <img src="docs/images/create-light.jpg" alt="Create in ComfyUI's Light palette" width="440">
-</p>
+
+The screenshots use a demo account and public model previews.
 
 ## Your Civitai API key
 
@@ -69,7 +79,7 @@ Civicomfy 2.0 connects to Civitai with a personal API key.
 
 1. Open [civitai.com/user/account](https://civitai.com/user/account) → **API Keys** → **Add API key**, and name it
    "Civicomfy".
-2. Give it full access, or at least what you'll use: models, collections, Buzz, AI services, media.
+2. Choose what Civicomfy can do with the key, such as downloading models, using Buzz, or posting images.
 3. Paste it into **Accounts** in Civicomfy. Accounts shows which features the key allows.
 
 On RunPod or another server, you can set `CIVITAI_API_KEY` in the server's environment instead.
@@ -83,8 +93,8 @@ On RunPod or another server, you can set `CIVITAI_API_KEY` in the server's envir
 
 ## Buzz, spending and posting
 
-Only **Create on Civitai** (including Run canvas workflow and Enhance) spends Buzz. Running on this machine is always
-free.
+Civitai uses **Buzz** to charge for online generation. Running on your own computer doesn't spend Buzz.
+In Create, **Run canvas workflow** and **Enhance** can also use Civitai.
 
 **Before a run**
 - Create shows the cost and which Buzz it uses.
@@ -104,8 +114,8 @@ Every Civitai run Civicomfy makes is tagged `civicomfy`, so you can tell them ap
 
 ## Hugging Face
 
-A **Read** token is needed for gated or private repos (for example FLUX.1-dev). For gated repos, also accept the
-licence on the repo's page.
+Some Hugging Face models require you to sign in or accept a licence before downloading. For those models,
+create a **Read** token on Hugging Face and add it to Civicomfy.
 - Add the token in **Accounts**, set `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) on the server, or log in with
   `huggingface-cli login`.
 - The token is only ever sent to huggingface.co.
@@ -119,18 +129,10 @@ licence on the repo's page.
 | **Default folder, global download root** | Global root example: `/runpod-volume/ComfyUI`. Downloads only ever go into model folders, and only model file types are allowed. |
 | **Blur and hide** | Blur mature thumbnails at or above a rating, and hide explicit results. |
 
-## Companion catalog
-
-`companions/catalog.json` knows what each model family needs in ComfyUI. It covers every Civitai base model and
-every family in ComfyUI's workflow templates.
-- It is built by `tools/build_catalog.py` (`python tools/build_catalog.py`).
-- It is refreshed monthly by [`.github/workflows/catalog-refresh.yml`](.github/workflows/catalog-refresh.yml).
-- To see what a rebuild changed, run `python tools/catalog_diff.py old.json companions/catalog.json`.
-
 ## Requirements
 
 - ComfyUI with the current frontend (1.59 or newer recommended).
-- Python 3.10+. The only extra dependency is `requests`.
+- Python 3.10+, with `requests` and `markdown-it-py`.
 - GGUF files need the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) custom node.
 - ControlNet preprocessors other than Canny need [comfyui_controlnet_aux](https://github.com/Fannovel16/comfyui_controlnet_aux).
   Civicomfy tells you when one is missing.
@@ -143,6 +145,9 @@ by default (see above).
 
 ## Development
 
+- **Companion catalog:** `companions/catalog.json` lists the extra files each model family needs. Rebuild with
+  `python tools/build_catalog.py` or compare two versions with `python tools/catalog_diff.py old.json new.json`.
+  The [catalog refresh workflow](.github/workflows/catalog-refresh.yml) runs monthly.
 - **Unit tests:**
   ```bash
   COMFYUI_PATH=/path/to/ComfyUI python -m unittest discover -s tests

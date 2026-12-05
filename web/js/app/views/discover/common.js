@@ -7,15 +7,15 @@ import { formatBytes, formatSpeed, plural } from "../../lib/format.js";
 import { setSanitizedHtml } from "../../lib/sanitize.js";
 
 /** Sanitized creator HTML (descriptions), collapsed to `collapsedHeight` px with "Show more". */
-export function SafeHtml({ value, collapsedHeight = 0, class: cls = "" }) {
+export function SafeHtml({ value, collapsedHeight = 0, class: cls = "", linkBase, imageBase }) {
   const ref = useRef(null);
   const [open, setOpen] = useState(false);
   const [overflow, setOverflow] = useState(false);
   useEffect(() => {
     if (!ref.current) return;
-    setSanitizedHtml(ref.current, value || "");
+    setSanitizedHtml(ref.current, value || "", { linkBase, imageBase });
     setOverflow(collapsedHeight > 0 && ref.current.scrollHeight > collapsedHeight + 24);
-  }, [value]);
+  }, [value, collapsedHeight, linkBase, imageBase]);
   const style = collapsedHeight && !open ? `max-height:${collapsedHeight}px;overflow:hidden` : "";
   return html`<div>
     <div ref=${ref} class=${`cv-prose ${cls}`} style=${style}></div>

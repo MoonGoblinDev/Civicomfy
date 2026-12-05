@@ -9,9 +9,11 @@ Every network call runs in a worker thread (asyncio.to_thread).
 import asyncio
 import logging
 import os
+import re
 from typing import Any, Dict, Optional
 
 from aiohttp import web
+from markdown_it import MarkdownIt
 
 import server  # ComfyUI server instance
 from ..utils import bind_request, get_request_json, http_error_response, json_error, resolve_hf_token
@@ -38,6 +40,8 @@ except Exception:  # pragma: no cover
     _suggest_folder = None
 
 _ALLOWED_EXTENSIONS = frozenset(e.lower() for e in getattr(config, "ALLOWED_MODEL_EXTENSIONS", ()))
+_MODEL_CARD = MarkdownIt("commonmark", {"html": False}).enable("table")
+_FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 
 
 def suggest_folder(path: str) -> Optional[str]:
@@ -194,6 +198,27 @@ async def route_hf_repo(request):
     except Exception as e:
         log.exception("Hugging Face repo listing failed")
         return json_error(500, "Internal Server Error", str(e))
+
+
+@prompt_server.routes.post("/civicomfy/hf/readme")
+async def route_hf_readme(request):
+    bind_request(request)
+    try:
+        data = await get_request_json(request)
+        if not isinstance(data, dict):
+            return json_error(400, "Request body must be a JSON object")
+        target = _target_from_payload(data)
+        api = HuggingFaceAPI(token=resolve_hf_token(data))
+        readme, truncated = await asyncio.to_thread(api.get_readme, target["repo"], target["revision"])
+        body = _FRONT_MATTER.sub("", readme, count=1).strip()
+        return web.json_response({"html": _MODEL_CARD.render(body) if body else "", "truncated": truncated})
+    except HFError as e:
+        return _hf_error_response(e)
+    except web.HTTPException as e:
+        return http_error_response(e)
+    except Exception:
+        log.exception("Hugging Face model card failed")
+        return json_error(500, "Couldn't load the Hugging Face model card.")
 
 
 @prompt_server.routes.post("/civicomfy/hf/file")

@@ -9,6 +9,7 @@ import {
 } from "../../components/index.js";
 import { formatBytes, formatCount, formatDate, timeUntil, copyText, plural } from "../../lib/format.js";
 import { SafeHtml, SaveTarget, RefusalCallout, queueItems, useFolders, DownloadsFooter, errorState } from "./common.js";
+import { loadDiscover, readDiscover } from "./cache.js";
 
 function fileMeta(f) {
   return [f.type !== "Model" ? f.type : null, f.format, f.fp, f.size && f.size !== "full" ? f.size : null, f.quant]
@@ -168,15 +169,23 @@ function NeededToRun({ data, loading, error, picks, setPicks }) {
   <//>`;
 }
 
-export function CivitaiDetail({ modelId, versionId, active }) {
+function primaryFile(detail) {
+  const files = detail?.version?.files || [];
+  const mains = files.filter((f) => f.kind === "model");
+  return mains.find((f) => f.primary) || mains[0] || files[0];
+}
+
+export function CivitaiDetail({ modelId, versionId }) {
   const prefs = useStore((s) => s.prefs);
   const folders = useFolders();
-  const [detail, setDetail] = useState(null);
+  const cacheKey = (vid) => ["civitai", prefs.civitaiHost, String(modelId), String(vid ?? "")];
+  const [detail, setDetail] = useState(() => readDiscover(cacheKey(versionId)));
   const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [fileId, setFileId] = useState(null);
+  const [loading, setLoading] = useState(!detail);
+  const [fileId, setFileId] = useState(() => primaryFile(detail)?.id ?? null);
   const [extras, setExtras] = useState({});
-  const [target, setTarget] = useState({ folder: "", subdir: "", filename: "", force: false });
+  const defaultTarget = (data) => ({ folder: primaryFile(data)?.folder || prefs.defaultModelType || "", subdir: "", filename: "", force: false });
+  const [target, setTarget] = useState(() => defaultTarget(detail));
   const [comp, setComp] = useState({ data: null, loading: false, error: null });
   const [picks, setPicks] = useState({});
   const [refusal, setRefusal] = useState(null);
@@ -187,18 +196,20 @@ export function CivitaiDetail({ modelId, versionId, active }) {
 
   const load = async (vid) => {
     const n = ++reqRef.current;
-    setLoading(true);
+    const key = cacheKey(vid);
+    const cached = readDiscover(key);
+    setLoading(!cached);
     setError(null);
     setRefusal(null);
     try {
-      const d = await getJson(`/civicomfy/discover/model/${modelId}`, { version: vid || undefined, host: prefs.civitaiHost });
+      const d = cached || await loadDiscover(key, () => getJson(`/civicomfy/discover/model/${modelId}`, {
+        version: vid || undefined, host: prefs.civitaiHost,
+      }));
       if (n !== reqRef.current) return;
       setDetail(d);
-      const mains = d.version.files.filter((f) => f.kind === "model");
-      const primary = mains.find((f) => f.primary) || mains[0] || d.version.files[0];
-      setFileId(primary?.id ?? null);
+      setFileId(primaryFile(d)?.id ?? null);
       setExtras({});
-      setTarget({ folder: primary?.folder || prefs.defaultModelType || "", subdir: "", filename: "", force: false });
+      setTarget(defaultTarget(d));
     } catch (e) {
       if (n === reqRef.current) setError(errorState(e));
     } finally {
@@ -206,7 +217,10 @@ export function CivitaiDetail({ modelId, versionId, active }) {
     }
   };
 
-  useEffect(() => { load(versionId); }, [modelId, versionId]);
+  useEffect(() => {
+    load(versionId);
+    return () => { reqRef.current++; };
+  }, [modelId, versionId, prefs.civitaiHost]);
   useEffect(() => {
     let live = true;
     routeAvailable("/civicomfy/social/bookmark").then(async (ok) => {
@@ -228,12 +242,16 @@ export function CivitaiDetail({ modelId, versionId, active }) {
   useEffect(() => {
     if (!detail || !fileId) return;
     let live = true;
-    setComp({ data: null, loading: true, error: null });
-    postJson("/civicomfy/companions", { model_url_or_id: String(detail.model.id), model_version_id: detail.version.id, file_id: fileId, civitai_host: prefs.civitaiHost })
+    const key = ["companions", "civitai", prefs.civitaiHost, detail.model.id, detail.version.id, fileId];
+    const cached = readDiscover(key);
+    setComp({ data: cached, loading: !cached, error: null });
+    loadDiscover(key, () => postJson("/civicomfy/companions", {
+      model_url_or_id: String(detail.model.id), model_version_id: detail.version.id, file_id: fileId, civitai_host: prefs.civitaiHost,
+    }))
       .then((data) => live && setComp({ data, loading: false, error: null }))
       .catch((e) => live && setComp({ data: null, loading: false, error: e.message }));
     return () => { live = false; };
-  }, [detail?.version?.id, fileId]);
+  }, [detail?.version?.id, fileId, prefs.civitaiHost]);
 
   const files = detail?.version?.files || [];
   const mains = files.filter((f) => f.kind === "model");
@@ -266,6 +284,11 @@ export function CivitaiDetail({ modelId, versionId, active }) {
   }
 
   const { model, version, versions } = detail;
+  const versionOptions = versions.map((v) => ({
+    value: v.id,
+    label: [v.name, v.base_model].filter(Boolean).join(" · "),
+    hint: [v.installed && "Installed", v.early_access && "Early access", v.paid && "Paid"].filter(Boolean).join(" · "),
+  }));
   const gating = version.gating;
   const blocked = gating.generation_only;
   const extraItems = extraFiles.filter((f) => extras[f.id]);
@@ -330,7 +353,7 @@ export function CivitaiDetail({ modelId, versionId, active }) {
           title=${bookmark.why || (bookmark.on ? "In your Civitai bookmarks. Click to remove it." : "Add to your Civitai bookmarks")}
           onClick=${toggleBookmark}>${bookmark.on ? "Bookmarked" : "Bookmark"}<//>` : null}
         <${Button} href=${version.url} iconRight="external">Open on Civitai<//>`} />
-    <div style="flex:1;min-height:0;display:flex">
+    <div class="cv-detail-split">
       <section class="cv-scroll" aria-label="Gallery and description" style="padding:20px;display:flex;flex-direction:column;gap:14px">
         <${Gallery} images=${version.images} model=${model} version=${version} />
         <div class="cv-row cv-wrap cv-muted" style="gap:18px">
@@ -350,19 +373,10 @@ export function CivitaiDetail({ modelId, versionId, active }) {
         ${model.poi ? html`<${Callout} tone="warning">This model depicts a real person. Civitai may remove it for everyone.<//>` : null}
       </section>
 
-      <aside aria-label="Download" style="width:420px;flex-shrink:0;border-left:1px solid var(--cv-border);display:flex;flex-direction:column">
-        <div style="padding:18px 20px 12px" class="cv-col">
-          <span class="cv-label">Version</span>
-          <div class="cv-row cv-wrap" style="gap:6px" role="radiogroup" aria-label="Version">
-            ${versions.map((v) => html`<button type="button" role="radio" key=${v.id} aria-checked=${v.id === version.id ? "true" : "false"}
-              class=${`cv-chip ${v.id === version.id ? "cv-on" : ""}`} style="border-radius:8px;height:32px"
-              onClick=${() => v.id !== version.id && load(v.id)}>
-              <span style="font-weight:600">${v.name}</span>${v.base_model ? html`<span class="cv-tiny" style="color:var(--cv-link)">${v.base_model}</span>` : null}
-              ${v.installed ? html`<${Icon} name="check" size=${12} class="cv-success-text" label="installed" />` : null}
-              ${v.early_access ? html`<${Icon} name="clock" size=${12} class="cv-warning-text" label="early access" />` : null}
-              ${v.paid ? html`<${Icon} name="coins" size=${12} class="cv-warning-text" label="paid" />` : null}
-            </button>`)}
-          </div>
+      <aside class="cv-detail-download" aria-label="Download">
+         <div style="padding:18px 20px 12px" class="cv-col cv-version-picker">
+           <${ChipSelect} k="Version" value=${version.id} options=${versionOptions} clearable=${false}
+             disabled=${loading} onChange=${(id) => id !== version.id && load(id)} />
           <${GatingBadges} gating=${gating} installed=${version.installed} />
         </div>
         <div class="cv-scroll" style="padding:4px 20px 12px;display:flex;flex-direction:column;gap:16px">
@@ -391,7 +405,7 @@ export function CivitaiDetail({ modelId, versionId, active }) {
         </div>
         <div style="padding:14px 20px 18px;border-top:1px solid var(--cv-border)" class="cv-col">
           <${SaveTarget} value=${target} onChange=${setTarget} folders=${folders?.folders || []} />
-          <${Button} variant="primary" size="lg" block busy=${busy} disabled=${!main || blocked || !count}
+           <${Button} variant="primary" size="lg" block busy=${busy} disabled=${loading || !main || blocked || !count}
             icon=${count ? "download" : "check"} onClick=${download}>
             ${blocked ? "Generation only" : !count ? "Everything is installed"
               : `Download ${plural(count, "file")}${total ? ` · ${formatBytes(total)}` : ""}`}

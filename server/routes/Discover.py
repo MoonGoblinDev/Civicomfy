@@ -477,6 +477,8 @@ def _parse_params(request) -> Tuple[Optional[Dict[str, Any]], Optional[web.Respo
         "checkpoint_type": cpt if cpt in CHECKPOINT_TYPES else "",
         "hide_installed": _bool(request.query.get("hide_installed")),
         "runnable": _bool(request.query.get("runnable")),
+        "pipeline_tag": (request.query.get("pipeline_tag") or "")[:64],
+        "library": (request.query.get("library") or "")[:64],
         "cursor": (request.query.get("cursor") or "").strip()[:300],
         "limit": limit,
     }
@@ -565,7 +567,8 @@ def _search_hf(token: Optional[str], params: Dict[str, Any]) -> Dict[str, Any]:
     sort = params["sort"] if params["sort"] in HF_SORTS else "downloads"
     api = HuggingFaceAPI(token=token)
     try:
-        result = api.search_models(params["q"], sort=sort, limit=params["limit"], page=page)
+        result = api.search_models(params["q"], sort=sort, limit=params["limit"], page=page,
+                                   pipeline_tag=params.get("pipeline_tag"), library=params.get("library"))
     except HFError as e:
         return {"error": getattr(e, "message", str(e)), "status_code": getattr(e, "status", 502) or 502,
                 "retry_after": getattr(e, "retry_after", None)}

@@ -227,6 +227,7 @@ function place(anchorRect, el, align = "start") {
  */
 export function Popover({ open, anchor, onClose, align = "start", label = null, minWidth = null, class: cls = "", role = "dialog", children }) {
   const ref = useRef(null);
+  const mw = minWidth || (anchor ? Math.max(180, anchor.offsetWidth) : 180);
   useLayer(ref, { active: open, onEscape: () => onClose?.(), trap: false });
   useLayoutEffect(() => {
     if (!open || !ref.current || !anchor) return undefined;
@@ -243,11 +244,10 @@ export function Popover({ open, anchor, onClose, align = "start", label = null, 
       window.removeEventListener("scroll", update, true);
       document.removeEventListener("pointerdown", onDown, true);
     };
-  }, [open, anchor]);
+  }, [open, anchor, align, mw]);
   if (!open) return null;
-  const mw = minWidth || (anchor ? Math.max(180, anchor.offsetWidth) : 180);
   return createPortal(html`<div ref=${ref} class=${cx("cv-popover", cls)} role=${role} aria-label=${label}
-    style=${`min-width:${mw}px;left:-9999px;top:-9999px`} onKeyDown=${stopKeys}>${children}</div>`, overlayHost());
+    style=${{ minWidth: `${mw}px`, left: "-9999px", top: "-9999px" }} onKeyDown=${stopKeys}>${children}</div>`, overlayHost());
 }
 
 /**
@@ -308,14 +308,17 @@ export function Menu({ items, onSelect, multiple = false, filterable = false, la
  * chip shows when nothing is picked; `clearable` adds an "Any" entry.
  */
 export function ChipSelect({ k, value, options, onChange, multiple = false, anyLabel = "Any", clearable = true,
-  filterable = null, size = "md", label = null, disabled = false }) {
+  filterable = null, size = "md", label = null, disabled = false, icon = null, showCount = false }) {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef(null);
   const opts = options.map((o) => (typeof o === "object" ? o : { value: o, label: String(o) }));
   const selected = multiple ? (Array.isArray(value) ? value : []) : value;
   const labelOf = (v) => opts.find((o) => o.value === v)?.label ?? String(v);
   let shown = anyLabel;
-  if (multiple && selected.length) shown = selected.length === 1 ? labelOf(selected[0]) : `${labelOf(selected[0])} +${selected.length - 1}`;
+  if (multiple && selected.length) {
+    if (showCount) shown = String(selected.length);
+    else shown = selected.length === 1 ? labelOf(selected[0]) : `${labelOf(selected[0])} +${selected.length - 1}`;
+  }
   if (!multiple && selected !== null && selected !== undefined && selected !== "") shown = labelOf(selected);
   const items = [
     ...(clearable ? [{ value: "__any__", label: anyLabel, checked: multiple ? !selected.length : (selected === null || selected === undefined || selected === "") }, { sep: true }] : []),
@@ -337,7 +340,7 @@ export function ChipSelect({ k, value, options, onChange, multiple = false, anyL
   // Only filters that can be cleared look "on"; a Sort or Period chip always has a value.
   const active = clearable && (multiple ? selected.length > 0 : !(selected === null || selected === undefined || selected === ""));
   return html`<span ref=${anchorRef} style="display:inline-flex">
-    <${Chip} k=${k} v=${shown} caret size=${size} disabled=${disabled} class=${active ? "cv-on" : ""}
+    <${Chip} k=${k} v=${shown} icon=${icon} caret size=${size} disabled=${disabled} class=${active ? "cv-on" : ""}
       aria-haspopup="menu" aria-expanded=${open ? "true" : "false"} aria-label=${label || `${k}: ${shown}`}
       onClick=${() => setOpen(!open)} />
     <${Popover} open=${open} anchor=${anchorRef.current} onClose=${() => setOpen(false)} label=${k} role="presentation">

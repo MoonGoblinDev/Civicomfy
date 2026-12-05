@@ -74,7 +74,7 @@ function LoadMore({ list }) {
 
 function Skeletons() {
   return html`<${Grid}>${Array.from({ length: 8 }, (_, i) => html`<div key=${i} class="cv-mcard" aria-hidden="true">
-    <${Skeleton} height=${148} radius=${0} /><div class="cv-mcard-body"><${Skeleton} width="70%" /><${Skeleton} width="50%" height=${11} /></div></div>`)}<//>`;
+    <${Skeleton} height=${176} radius=${0} /><div class="cv-mcard-body"><${Skeleton} width="70%" /><${Skeleton} width="50%" height=${11} /></div></div>`)}<//>`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

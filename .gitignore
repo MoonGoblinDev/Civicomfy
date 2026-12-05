@@ -14,7 +14,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+# Root Python packaging directory; web/js/app/lib contains frontend source.
+/lib/
 lib64/
 parts/
 sdist/
