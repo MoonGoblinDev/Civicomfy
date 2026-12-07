@@ -27,7 +27,9 @@ from ..api.civitai_key import atomic_write_json
 log = logging.getLogger("civicomfy")
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-CACHE_FILE = os.path.join(PLUGIN_ROOT, "library_cache.json")
+from ..utils.data_dir import data_path  # noqa: E402
+
+CACHE_FILE = data_path("library_cache.json")
 SCHEMA = 1
 
 

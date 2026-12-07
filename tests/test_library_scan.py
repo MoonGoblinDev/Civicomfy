@@ -4,6 +4,8 @@ Network-free: Civitai is a fake session. Run with a Python that can import Comfy
 
     COMFYUI_PATH=/path/to/ComfyUI python -m unittest discover -s tests -v
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import asyncio
 import hashlib
 import json

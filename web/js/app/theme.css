@@ -494,3 +494,12 @@ span.cvd-need-mark { display: flex; align-items: center; justify-content: center
 @keyframes cv-loadbar { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
 .cv-stale { opacity: .45; transition: opacity .15s; pointer-events: none; }
 @media (prefers-reduced-motion: reduce) { .cv-loadbar--on::after { animation: none; width: 100%; opacity: .6; } }
+
+/* Settings: Storage */
+.cvs-store { display: flex; flex-direction: column; border: 1px solid var(--cv-border); border-radius: 10px; overflow: hidden; }
+.cvs-store-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 10px 14px; }
+.cvs-store-row + .cvs-store-row { border-top: 1px solid var(--cv-border); }
+.cvs-store-label { font-weight: 500; }
+.cvs-store-path { font-size: 12px; color: var(--cv-muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.cvs-store-tags { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.cvs-store-note { grid-column: 2 / -1; }

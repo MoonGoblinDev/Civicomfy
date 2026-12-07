@@ -4,6 +4,8 @@ Network-free: Civitai is a fake session. Run with a Python that can import Comfy
 
     COMFYUI_PATH=/path/to/ComfyUI python -m unittest discover -s tests -v
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import io
 import json
 import logging
@@ -121,10 +123,12 @@ class KeyTestBase(unittest.TestCase):
         self.session = FakeSession()
         p3 = mock.patch.object(K, "_session", side_effect=lambda: self.session)
         p4 = mock.patch.dict(os.environ, {}, clear=False)
-        p5 = mock.patch.object(folder_paths, "get_system_user_directory",
-                               side_effect=lambda n="system": os.path.join(self.users_root, f"__{n}"))
+        # Each test: its own keys folder (<data folder>/keys) and no other earlier locations than the public one.
+        self.keys_root = os.path.join(self.users_root, "__civicomfy", "keys")
+        p5 = mock.patch.object(K, "_keys_root", return_value=self.keys_root)
+        p6 = mock.patch.object(K, "_legacy_dirs", side_effect=lambda u: [os.path.join(self.users_root, u, "civicomfy")])
         K._moved.clear()
-        for p in (p1, p2, p3, p4, p5):
+        for p in (p1, p2, p3, p4, p5, p6):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop("CIVITAI_API_KEY", None)
@@ -141,7 +145,7 @@ class SecretsNotServed(KeyTestBase):
     def test_key_lives_in_the_private_folder(self):
         K.save_key(None, KEY)
         path = K.credentials_path(None)
-        self.assertEqual(path, os.path.join(self.users_root, "__civicomfy", "default", "credentials.json"))
+        self.assertEqual(path, os.path.join(self.keys_root, "default", "credentials.json"))
         self.assertFalse(os.path.exists(os.path.join(self.users_root, "default", "civicomfy", "credentials.json")))
 
     def test_old_files_move_out_of_the_served_folder(self):
@@ -165,7 +169,7 @@ class SecretsNotServed(KeyTestBase):
 class StoreTests(KeyTestBase):
     def test_save_writes_owner_only_file_in_user_dir(self):
         st = K.save_key(None, "  " + KEY + "\n")
-        path = os.path.join(self.users_root, "__civicomfy", "default", "credentials.json")
+        path = os.path.join(self.users_root, "__civicomfy", "keys", "default", "credentials.json")
         self.assertTrue(os.path.isfile(path))
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)

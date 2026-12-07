@@ -24,8 +24,9 @@ STATES = ("queued", "downloading", "generating", "done", "failed", "cancelled")
 TERMINAL = ("done", "failed", "cancelled")
 KEEP = 200
 
-_PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STORE_PATH = os.path.join(_PLUGIN_DIR, "create_jobs.json")
+from ..utils.data_dir import data_path  # noqa: E402
+
+STORE_PATH = data_path("create_jobs.json")
 
 EVENT = "civicomfy.create"
 _PROGRESS_FLUSH_SECONDS = 2.0

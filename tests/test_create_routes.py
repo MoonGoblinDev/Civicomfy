@@ -3,6 +3,8 @@
 Needs ComfyUI's folder_paths (COMFYUI_PATH), like the other route tests. No network: the resolver gets a fake
 environment, the local runner's background task is stubbed and the Civitai runner is a fake.
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import asyncio
 import json
 import os

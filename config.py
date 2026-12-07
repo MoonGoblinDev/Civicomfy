@@ -26,9 +26,11 @@ PLACEHOLDER_IMAGE_PATH = os.path.join(WEB_DIRECTORY, "images", "placeholder.jpeg
 # ComfyUI base directory (folder_paths resolves --base-directory etc.)
 COMFYUI_ROOT_DIR = folder_paths.base_path
 
-# Plugin-local settings files (gitignored)
-CUSTOM_ROOTS_FILE = os.path.join(PLUGIN_ROOT, "custom_roots.json")
-ROOT_SETTINGS_FILE = os.path.join(PLUGIN_ROOT, "root_settings.json")
+# Settings files, in Civicomfy's data folder (utils/data_dir.py: CIVICOMFY_DATA_DIR, else user/__civicomfy)
+from .utils.data_dir import data_path as _data_path  # noqa: E402
+
+CUSTOM_ROOTS_FILE = _data_path("custom_roots.json")
+ROOT_SETTINGS_FILE = _data_path("root_settings.json")
 
 # --- Model folders ---
 # Folder used when nothing else is known.

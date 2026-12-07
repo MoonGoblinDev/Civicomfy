@@ -1,4 +1,6 @@
 """Create form rules, the sampler map and the Civitai mapping (create/form.py, create/samplers.py). Pure Python."""
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import os
 import sys
 import types

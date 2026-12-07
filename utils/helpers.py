@@ -244,8 +244,25 @@ def save_custom_roots(data: Dict[str, List[str]]) -> bool:
     return _write_json(CUSTOM_ROOTS_FILE, data)
 
 
+def global_root_source() -> Optional[str]:
+    """"env" (CIVICOMFY_MODELS_DIR), "setting" (Settings -> Folders) or None."""
+    from .data_dir import ENV_MODELS_DIR
+    if os.environ.get(ENV_MODELS_DIR, "").strip():
+        return "env"
+    raw = _read_json(ROOT_SETTINGS_FILE).get(GLOBAL_ROOT_KEY)
+    return "setting" if isinstance(raw, str) and raw.strip() else None
+
+
 def get_global_default_root() -> Optional[str]:
-    """The configured global root, or None. An invalid stored value (e.g. a system dir) is ignored."""
+    """The configured global root, or None: CIVICOMFY_MODELS_DIR (a cloud pod's volume) first, then the one saved in
+    Settings. An invalid value (e.g. a system dir) is ignored."""
+    from .data_dir import ENV_MODELS_DIR
+    env = os.environ.get(ENV_MODELS_DIR, "").strip()
+    if env:
+        try:
+            return validate_user_root(os.path.expanduser(env))
+        except PathValidationError as e:
+            logger.warning("[Civicomfy] Ignoring %s=%r: %s", ENV_MODELS_DIR, env, e)
     raw = _read_json(ROOT_SETTINGS_FILE).get(GLOBAL_ROOT_KEY)
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -434,6 +451,12 @@ def _preferred_registered_path(folder: str) -> Optional[str]:
     paths = [p for p in _registered_paths(folder) if not is_forbidden_write_root(p)]
     if not paths:
         return None
+    # On a cloud machine, a folder on a mounted volume (extra_model_paths.yaml -> /workspace, a network volume...)
+    # beats ComfyUI's own models/ on the container disk, which goes away with the container.
+    from .data_dir import on_volume
+    on_vol = [p for p in paths if on_volume(p)]
+    if on_vol:
+        paths = on_vol
     # Skip legacy dirs ComfyUI lists first (models/unet for diffusion_models).
     for p in paths:
         if os.path.basename(os.path.normpath(p)) not in ("unet", "clip", "t2i_adapter"):

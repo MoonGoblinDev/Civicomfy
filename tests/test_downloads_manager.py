@@ -3,6 +3,8 @@ rate-limit wait, and websocket events. Network-free: a local HTTP server with Ra
 
     COMFYUI_PATH=/path/to/ComfyUI python -m unittest discover -s tests -v
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import hashlib
 import http.server
 import json

@@ -4,6 +4,8 @@ comfyui_workflow_templates_json package (it comes with ComfyUI) and is skipped w
 
     CIVICOMFY_UPDATE_GOLDEN=1 python -m unittest tests.test_create_video     # after an intended change
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import asyncio
 import json
 import os

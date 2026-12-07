@@ -1,5 +1,7 @@
 """create/templates_2026.py against ComfyUI's installed templates: every file, text-encoder type, sampler and scheduler
 a recipe uses appears in the template it rebuilds. Skipped when the templates package isn't installed."""
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import json
 import os
 import sys

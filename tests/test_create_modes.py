@@ -1,5 +1,7 @@
 """The Create mode framework (create/modes): registry, dispatch from form / resolve / graph_builder, the Upscale mode,
 and output kinds. Pure Python (no ComfyUI, no network)."""
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import asyncio
 import os
 import sys

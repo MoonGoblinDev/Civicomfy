@@ -23,7 +23,7 @@ _log = logging.getLogger("civicomfy")
 # 2.0 modules (docs/2.0-contracts.md): each session creates its own module; missing ones are skipped quietly.
 _OPTIONAL_2_0 = ("Discover", "Auth", "Library", "Create", "CreateRemote", "Gallery", "Post")
 
-for _name in ("DownloadFiles", "Companions", "HuggingFace", "Workflows") + _OPTIONAL_2_0:
+for _name in ("DownloadFiles", "Companions", "HuggingFace", "Workflows", "Storage") + _OPTIONAL_2_0:
     try:
         importlib.import_module(f".{_name}", __name__)
     except ModuleNotFoundError as e:

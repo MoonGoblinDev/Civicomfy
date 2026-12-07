@@ -5,6 +5,8 @@ Reads the installed `comfyui_workflow_templates_json` package (it comes with Com
 Steps/CFG that the template drives through switch nodes are read from the non-Lightning ("on_false") branch.
 Skipped when the package isn't importable (run with ComfyUI's Python).
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import json
 import os
 import sys

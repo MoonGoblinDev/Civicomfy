@@ -4,6 +4,8 @@ per task so helpers deep in a route pick the right user. Network-free.
 
     COMFYUI_PATH=/path/to/ComfyUI python -m unittest discover -s tests -v
 """
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import asyncio
 import os
 import stat

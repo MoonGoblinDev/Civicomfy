@@ -1,6 +1,8 @@
 """Every field Create shows does something: for each ecosystem, version and target, changing a shown field (negative
 prompt, CFG, steps, sampler, scheduler, seed, CLIP skip, a LoRA) must change the local graph or the Civitai request.
 A field the model ignores is hidden through create/form.py's control overrides (controls_for)."""
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import copy
 import json
 import os

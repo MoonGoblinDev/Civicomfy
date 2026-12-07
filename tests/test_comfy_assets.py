@@ -1,4 +1,6 @@
 """utils/comfy_assets.py: Civicomfy's files onto ComfyUI's Assets tab. No ComfyUI needed."""
+import os as _os  # noqa: E402  Civicomfy's data folder: a temporary one for the whole test run, never the real one
+_os.environ.setdefault("CIVICOMFY_DATA_DIR", _os.path.join(__import__("tempfile").gettempdir(), f"civicomfy-tests-{_os.getpid()}"))
 import os
 import sys
 import tempfile

@@ -84,8 +84,9 @@ Civicomfy 2.0 connects to Civitai with a personal API key.
 
 On RunPod or another server, you can set `CIVITAI_API_KEY` in the server's environment instead.
 
-- **Where the key goes:** it is saved on the ComfyUI server (`user/<user>/civicomfy/credentials.json`, owner-only),
-  never in the browser.
+- **Where the key goes:** it is saved on the ComfyUI server, in Civicomfy's data folder
+  (`user/__civicomfy/keys/<user>/credentials.json`, owner-only). It is never sent back to a browser, and ComfyUI
+  never serves that folder.
 - **Where it is sent:** only to Civitai: `civitai.com`, `civitai.red`, `orchestration.civitai.com` and
   `mcp.civitai.com`.
 - **Upgrading from 1.x:** a key you set in 1.x moves to the server automatically, and is removed from ComfyUI's
@@ -104,11 +105,8 @@ In Create, **Run canvas workflow** and **Enhance** can also use Civitai.
 - Civicomfy asks before any run that costs more than your threshold (default 50 Buzz).
 - It stops at a daily cap (default 500 Buzz).
 
-**Network safety**
-- ComfyUI has no login, so spending Buzz, posting, and changing the key or limits only work from the computer
-  ComfyUI runs on.
-- To allow them from other computers on a private network, turn on the option in Accounts, or set
-  `CIVICOMFY_ALLOW_REMOTE_SPENDING=1` on the server.
+**What a key may do** (download, bookmarks, spend Buzz, post) is up to you: set it in the key's permissions on
+Civitai. Civicomfy's limits apply on top, from any browser that opens your ComfyUI.
 
 Every Civitai run Civicomfy makes is tagged `civicomfy`, so you can tell them apart in your Civitai history.
 
@@ -126,7 +124,8 @@ create a **Read** token on Hugging Face and add it to Civicomfy.
 |---|---|
 | **Civitai site** | `civitai.red` (default, the full catalogue) or `civitai.com` (SFW). Links from civitai.com, civitai.red and civitai.green all work. Server default: `CIVITAI_HOST`. |
 | **Connections per file** | 1–16 parallel connections for large files. |
-| **Default folder, global download root** | Global root example: `/runpod-volume/ComfyUI`. Downloads only ever go into model folders, and only model file types are allowed. |
+| **Default folder, global download root** | Global root example: `/workspace/models`. Downloads only ever go into model folders, and only model file types are allowed. Server default: `CIVICOMFY_MODELS_DIR`. |
+| **Storage** | Where Civicomfy keeps models, its data and keys, and generated images. On a cloud machine it marks each one *On volume* or *Container disk*. Data folder: `CIVICOMFY_DATA_DIR`. |
 | **Blur and hide** | Blur mature thumbnails at or above a rating, and hide explicit results. |
 
 ## Requirements
@@ -139,9 +138,12 @@ create a **Read** token on Hugging Face and add it to Civicomfy.
 
 ## Security note
 
-Like all of ComfyUI's routes, Civicomfy's have no login. Only start ComfyUI with `--listen` on a network you trust,
-and never expose it directly to the internet. Spending, posting and key changes are limited to the local machine
-by default (see above).
+Like all of ComfyUI's routes, Civicomfy's have no login: anyone who can open your ComfyUI can use it, including the
+keys you saved (up to your spending limits). Only start ComfyUI with `--listen` on a network you trust, and put a
+login or a tunnel in front of a cloud pod.
+
+**Running on RunPod, Vast.ai or Modal:** see [docs/cloud.md](docs/cloud.md) for keeping models and data on the
+volume, and for keeping your pod private.
 
 ## Development
 

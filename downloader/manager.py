@@ -56,7 +56,9 @@ except ImportError:
     folder_paths = None
     COMFY_PATHS_AVAILABLE = False
 
-HISTORY_FILE_PATH = os.path.join(PLUGIN_ROOT, "download_history.json")
+from ..utils.data_dir import data_path as _data_path  # noqa: E402
+
+HISTORY_FILE_PATH = _data_path("download_history.json")
 WS_EVENT = "civicomfy.download"
 EMIT_INTERVAL = 0.5            # seconds between progress events per download
 MAX_AUTO_RETRIES = 3           # automatic retries after a 429 with Retry-After
@@ -1455,14 +1457,14 @@ class DownloadManager:
             global_root = get_global_default_root()
         except Exception:
             try:
-                with open(os.path.join(PLUGIN_ROOT, "root_settings.json"), "r", encoding="utf-8") as f:
+                with open(_data_path("root_settings.json"), "r", encoding="utf-8") as f:
                     global_root = (json.load(f) or {}).get("global_default_root")
             except Exception:
                 global_root = None
         if isinstance(global_root, str) and global_root.strip():
             roots.append(global_root.strip())
         try:
-            with open(os.path.join(PLUGIN_ROOT, "custom_roots.json"), "r", encoding="utf-8") as f:
+            with open(_data_path("custom_roots.json"), "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 for lst in data.values():

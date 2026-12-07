@@ -65,8 +65,9 @@ ALLOWED, DENIED, UNKNOWN = "allowed", "denied", "unknown"
 
 SPENDING_DEFAULTS = {"confirm_over": 50, "daily_cap": 500}
 
-_PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-SPENDING_FILE = os.path.join(_PLUGIN_ROOT, "spending.json")
+from ..utils.data_dir import data_path as _data_path  # noqa: E402
+
+SPENDING_FILE = _data_path("spending.json")
 
 _lock = threading.RLock()
 _env_checks: Dict[str, Dict[str, Any]] = {}  # fingerprint of the env key -> last check (memory only)
@@ -187,68 +188,79 @@ def _user_id(request) -> Optional[str]:
 _SECRET_FILES = ("credentials.json", "hf_token.json")
 
 
-def _private_root() -> Optional[str]:
-    """ComfyUI's System User folder for Civicomfy (user/__civicomfy): ComfyUI never serves System User folders over
-    HTTP. A public user folder (user/<user>/) is served by /api/userdata, so keys must never live there."""
-    if folder_paths is None:
-        return None
+def _keys_root() -> Optional[str]:
+    """<data folder>/keys (utils/data_dir.py): user/__civicomfy/keys by default, which ComfyUI never serves over HTTP
+    (a public user folder, user/<user>/, is served by /api/userdata), or CIVICOMFY_DATA_DIR/keys on a volume."""
     try:
-        return folder_paths.get_system_user_directory("civicomfy")
-    except Exception:  # older ComfyUI: same name, which those versions don't serve either (not a known user)
-        try:
-            return os.path.join(folder_paths.get_user_directory(), "__civicomfy")
-        except Exception:
-            return None
-
-
-def _legacy_dir(user: str) -> Optional[str]:
-    try:
-        root = folder_paths.get_public_user_directory(user)
+        from ..utils.data_dir import data_dir
+        return os.path.join(data_dir(), "keys")
     except Exception:
-        root = None
-    return os.path.join(root, "civicomfy") if root else None
+        return None
+
+
+def _legacy_dirs(user: str) -> list:
+    """Where earlier versions kept this user's key and token, newest first."""
+    out = []
+    try:
+        from ..utils.data_dir import _comfy_system_dir, data_dir
+        for base in {data_dir(), _comfy_system_dir() or ""}:
+            if base:
+                out += [os.path.join(base, "keys", user), os.path.join(base, user)]
+    except Exception:
+        pass
+    try:
+        public = folder_paths.get_public_user_directory(user) if folder_paths is not None else None
+    except Exception:
+        public = None
+    if public:
+        out.append(os.path.join(public, "civicomfy"))  # 2.0 betas: served by /api/userdata
+    return out
 
 
 def _move_legacy_secrets(user: str, new_dir: str) -> None:
-    """2.0 betas kept the key and token in user/<user>/civicomfy/, which ComfyUI's /api/userdata hands to any browser.
-    Move them into the private folder (once; a file already there wins) and delete the served copies."""
-    old_dir = _legacy_dir(user)
-    if not old_dir or not os.path.isdir(old_dir):
-        return
-    for name in _SECRET_FILES:
-        old = os.path.join(old_dir, name)
-        if not os.path.isfile(old):
+    """Move this user's key and token from earlier locations (once; a file already in place wins), deleting the old
+    copies: one of them (user/<user>/civicomfy) is served to any browser."""
+    for old_dir in _legacy_dirs(user):
+        if not os.path.isdir(old_dir) or os.path.abspath(old_dir) == os.path.abspath(new_dir):
             continue
-        new = os.path.join(new_dir, name)
+        for name in _SECRET_FILES:
+            old = os.path.join(old_dir, name)
+            if not os.path.isfile(old):
+                continue
+            new = os.path.join(new_dir, name)
+            try:
+                if not os.path.isfile(new):
+                    atomic_write_json(new, _read_json(old), mode=0o600)
+                os.remove(old)
+                log.warning("[Civicomfy] Moved %s into %s.", name, new_dir)
+            except OSError as e:
+                log.warning("[Civicomfy] Couldn't move %s (%s): remove %s by hand.", name, type(e).__name__, old)
         try:
-            if not os.path.isfile(new):
-                atomic_write_json(new, _read_json(old), mode=0o600)
-            os.remove(old)
-            log.warning("[Civicomfy] Moved %s out of ComfyUI's served user folder into %s.", name, new_dir)
-        except OSError as e:
-            log.warning("[Civicomfy] Couldn't move %s out of ComfyUI's served user folder (%s): remove %s by hand.",
-                        name, type(e).__name__, old)
-    try:
-        os.rmdir(old_dir)  # only if now empty
-    except OSError:
-        pass
+            os.rmdir(old_dir)  # only if now empty
+        except OSError:
+            pass
 
 
 _moved: set = set()
 
 
 def credentials_dir(request=None) -> Optional[str]:
-    """Where this ComfyUI user's Civitai key and Hugging Face token are kept: user/__civicomfy/<user>/ (owner-only
+    """Where this ComfyUI user's Civitai key and Hugging Face token are kept: <data folder>/keys/<user>/ (owner-only
     files, never reachable over HTTP)."""
     user = _user_id(request)
-    root = _private_root()
-    if not user or not root or user.startswith("__") or "/" in user or "\\" in user or user in (".", ".."):
+    root = _keys_root()
+    if not user or not root or user.startswith("__") or "/" in user or "\\" in user or user in (".", "..", "keys"):
         return None
     d = os.path.join(root, user)
     if user not in _moved:
         _moved.add(user)
         try:
             os.makedirs(d, mode=0o700, exist_ok=True)
+            for folder in (root, d):
+                try:
+                    os.chmod(folder, 0o700)
+                except OSError:
+                    pass
             _move_legacy_secrets(user, d)
         except OSError:
             log.debug("[Civicomfy] couldn't prepare %s", d, exc_info=True)

@@ -62,7 +62,38 @@ function DownloadsCard({ folders }) {
   <//>`;
 }
 
-function FoldersCard() {
+const SOURCE_LABEL = { env: "Environment variable", comfyui: "ComfyUI user folder", plugin: "Plugin folder",
+  setting: "Set below", comfyui_models: "ComfyUI's model folders" };
+
+/** Where Civicomfy keeps things; on a cloud machine, whether each one outlives the container. */
+function StorageCard({ info, error }) {
+  if (error) return html`<${Card} pad as="section" aria-label="Storage"><span class="cv-strong" style="font-size:15px">Storage</span>
+    <${Callout} tone="danger">${errorText(error)}<//><//>`;
+  if (!info) return null;
+  const vol = (v) => (v === true ? html`<${Badge} tone="success">On volume<//>` : v === false ? html`<${Badge} tone="warning">Container disk<//>` : null);
+  const row = (label, path, source, onVol, note = null) => html`<div class="cvs-store-row">
+      <span class="cvs-store-label">${label}</span>
+      <span class="cvs-store-path cv-mono" title=${path || ""}><bdi>${path || "—"}</bdi></span>
+      <span class="cvs-store-tags">${source ? html`<span class="cv-small cv-muted">${source}</span>` : null}${vol(onVol)}</span>
+      ${note ? html`<span class="cv-small cv-muted cvs-store-note">${note}</span>` : null}
+    </div>`;
+  return html`<${Card} pad as="section" aria-label="Storage">
+    <div class="cv-row"><span class="cv-strong" style="font-size:15px">Storage</span><span class="cv-spacer"></span>
+      ${info.cloud ? html`<${Badge} tone="primary">${info.cloud}<//>` : null}</div>
+    ${(info.warnings || []).map((w) => html`<${Callout} tone="warning" key=${w.code} title=${w.message}>${w.fix}<//>`)}
+    <div class="cvs-store">
+      ${row("Civicomfy data", info.data.path, info.data.source === "env" ? "CIVICOMFY_DATA_DIR" : SOURCE_LABEL[info.data.source], info.data.on_volume,
+        "Spending limits, download history, the Create queue, folder settings and the Library index.")}
+      ${row("Keys", info.keys.path, null, info.data.on_volume, "Your Civitai key and Hugging Face token: owner-only files, never served to a browser.")}
+      ${row("Model downloads", info.models.path, info.models.source === "env" ? "CIVICOMFY_MODELS_DIR"
+        : info.models.source === "setting" ? "Global root (Folders)" : "ComfyUI's model folders", info.models.on_volume)}
+      ${row("Generated images", info.output.path, "ComfyUI output folder", info.output.on_volume)}
+    </div>
+    ${info.volumes?.length ? html`<span class="cv-small cv-muted">Volumes on this machine: <span class="cv-mono">${info.volumes.join(", ")}</span></span>` : null}
+  <//>`;
+}
+
+function FoldersCard({ modelsFromEnv = null }) {
   const [root, setRoot] = useState({ value: "", saved: "", loading: true, busy: false });
   useEffect(() => {
     getJson("/civitai/global_root").then((r) => setRoot({ value: r?.global_root || "", saved: r?.global_root || "", loading: false, busy: false }))
@@ -95,6 +126,8 @@ function FoldersCard() {
   };
   return html`<${Card} pad as="section" aria-label="Folders">
     <span class="cv-strong" style="font-size:15px">Folders</span>
+    ${modelsFromEnv ? html`<${Callout} tone="info" title="Set by CIVICOMFY_MODELS_DIR">Downloads go to
+      <span class="cv-mono">${modelsFromEnv}</span>. Change or unset the environment variable and restart ComfyUI to use another folder.<//>` : html`
     <${Field} label="Global root" hint=${html`Optional. When set, downloads go to <span class="cv-mono">${"<global root>/<folder>"}</span> (e.g. …/loras) instead of ComfyUI's models folder. Saved on the server.`}>
       <${TextInput} mono value=${root.value} placeholder=${root.loading ? "Loading…" : "/path/to/models"} onChange=${(value) => setRoot((x) => ({ ...x, value }))}
         onEnter=${set} disabled=${root.loading} />
@@ -104,7 +137,7 @@ function FoldersCard() {
       ${root.saved ? html`<${Button} variant="ghost" onClick=${clear}>Clear<//>` : null}
       <span class="cv-spacer"></span>
       ${root.saved ? html`<${Badge} tone="primary">In use<//>` : html`<span class="cv-small cv-muted">Using ComfyUI's model folders</span>`}
-    </div>
+    </div>`}
   <//>`;
 }
 
@@ -189,12 +222,16 @@ function AboutCard() {
 
 function Settings() {
   const folders = useFolders();
+  const [storage, setStorage] = useState({ info: null, error: null });
+  useEffect(() => { getJson("/civicomfy/storage").then((info) => setStorage({ info, error: null })).catch((error) => setStorage({ info: null, error })); }, []);
+  const modelsFromEnv = storage.info?.models?.source === "env" ? storage.info.models.path.replace(/\/checkpoints$/, "") : null;
   return html`<div class="cv-view">
     <${ViewHeader} title="Settings" actions=${html`<span class="cv-muted cv-small">Changes save as you make them.</span>`} />
     <div class="cv-scroll"><div class="cv-body">
       <${CivitaiCard} />
       <${DownloadsCard} folders=${folders} />
-      <${FoldersCard} />
+      <${StorageCard} info=${storage.info} error=${storage.error} />
+      <${FoldersCard} modelsFromEnv=${modelsFromEnv} />
       <${ContentCard} />
       <${HuggingFaceCard} />
       <${AboutCard} />
