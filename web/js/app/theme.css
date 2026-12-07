@@ -503,3 +503,6 @@ span.cvd-need-mark { display: flex; align-items: center; justify-content: center
 .cvs-store-path { font-size: 12px; color: var(--cv-muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
 .cvs-store-tags { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
 .cvs-store-note { grid-column: 2 / -1; }
+.cvs-mcp-url { font-size: 12px; padding: 7px 10px; border-radius: 8px; background: var(--cv-secondary); border: 1px solid var(--cv-border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: all; }
+.cvs-mcp-snip { margin: 0; font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 8px; background: var(--cv-secondary); border: 1px solid var(--cv-border);
+  white-space: pre-wrap; word-break: break-all; user-select: all; }

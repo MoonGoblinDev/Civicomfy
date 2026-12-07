@@ -691,20 +691,23 @@ def library_checkpoints(env: Env) -> List[dict]:
     return out
 
 
-def start_form(env: Optional[Env] = None, jobs: Optional[List[Any]] = None) -> dict:
+def start_form(env: Optional[Env] = None, jobs: Optional[List[Any]] = None, ecosystem: Optional[str] = None) -> dict:
     """The form Create opens with on a browser that has none saved:
     1. the model of the most recent local run, if it's still installed (its ecosystem's defaults otherwise);
     2. else an installed checkpoint the library knows (SDXL family first, then SD 1.5);
     3. else a built-in model already on disk (e.g. Z-Image Turbo);
-    4. else the default ecosystem (its model downloads first)."""
+    4. else the default ecosystem (its model downloads first).
+    With `ecosystem`, only that family's models count, and 4. is that family's defaults."""
     env = env or Env()
+    want = ecosystem if ecosystem in F.ECOSYSTEMS else None
     if jobs is None:
         from . import jobs as J
         jobs = J.list_jobs(50, "local")
     for job in jobs or []:
         f = job.form or {}
         if (f.get("mode") in ("upscale", "canvas") or f.get("type") not in (None, "", "image")
-                or not f.get("ecosystem") or f.get("ecosystem") not in F.ECOSYSTEMS):
+                or not f.get("ecosystem") or f.get("ecosystem") not in F.ECOSYSTEMS
+                or (want and f.get("ecosystem") != want)):
             continue
         eco = F.ECOSYSTEMS[f["ecosystem"]]
         if eco.get("local") and _model_installed(env, eco, f.get("model")):
@@ -712,11 +715,13 @@ def start_form(env: Optional[Env] = None, jobs: Optional[List[Any]] = None) -> d
             form["model"] = dict(f["model"])
             return dict(form, start_reason="last_used")
     for hit in library_checkpoints(env):
+        if want and hit["ecosystem"] != want:
+            continue
         form = F.default_form(hit["ecosystem"])
         form["model"] = hit["model"]
         return dict(form, start_reason="installed")
     for eco in F.ECOSYSTEMS.values():
-        if eco.get("local") != "template":
+        if eco.get("local") != "template" or (want and eco["id"] != want):
             continue
         for bm in eco.get("builtin_models") or []:
             if _model_installed(env, eco, {"source": "builtin", "id": bm["id"]}):
@@ -725,7 +730,7 @@ def start_form(env: Optional[Env] = None, jobs: Optional[List[Any]] = None) -> d
                 for k, v in (bm.get("defaults") or {}).items():
                     form[k] = v
                 return dict(form, start_reason="installed")
-    return dict(F.default_form(), start_reason="default")
+    return dict(F.default_form(want) if want else F.default_form(), start_reason="default")
 
 
 async def graph_for_form(raw_form: dict, env: Optional[Env] = None) -> Optional[Dict[str, Any]]:

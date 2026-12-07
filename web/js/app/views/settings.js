@@ -7,7 +7,7 @@ import {
   ViewHeader, Card, Field, Segmented, Select, NumberInput, Checkbox, TextInput, Button, Badge, StatusDot, Callout, toast,
   confirm, Icon,
 } from "../components/index.js";
-import { NSFW_LEVELS } from "../lib/format.js";
+import { NSFW_LEVELS, copyText } from "../lib/format.js";
 import { useFolders, loadFolders } from "./discover/common.js";
 
 function Row({ label, hint, children }) {
@@ -157,6 +157,64 @@ function ContentCard() {
   <//>`;
 }
 
+/** AI access: Civicomfy's MCP server (server/routes/Mcp.py) and how to connect an assistant to it. */
+function McpCard() {
+  const [st, setSt] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [client, setClient] = useState("claude-code");
+  useEffect(() => { getJson("/civicomfy/mcp/settings").then(setSt).catch(() => setSt({ error: true })); }, []);
+  if (!st) return null;
+  if (st.error) return null;
+  const copy = async (text, what) => {
+    const ok = await copyText(text);
+    toast(ok === false ? "Couldn't copy: select the text and copy it yourself." : `${what} copied`, ok === false ? "error" : "success");
+  };
+  const toggle = async (on) => {
+    if (!on && !(await confirm({ title: "Turn off the access token?", message: "Any MCP client that can reach this ComfyUI can then use Civicomfy without one.", confirmLabel: "Turn off" }))) return;
+    setBusy(true);
+    try { setSt(await postJson("/civicomfy/mcp/settings", { require_token: on })); toast(on ? "Access token created" : "Access token turned off", "success"); }
+    catch (e) { toast(errorText(e), "error"); }
+    finally { setBusy(false); }
+  };
+  const token = st.token_required ? (st.token || "<your token>") : null;
+  const auth = token ? ` --header "Authorization: Bearer ${token}"` : "";
+  const header = token ? `,\n      "headers": { "Authorization": "Bearer ${token}" }` : "";
+  const snippets = {
+    "claude-code": { label: "Claude Code", text: `claude mcp add --transport http civicomfy ${st.url}${auth}` },
+    cursor: { label: "Cursor / JSON config", text: `{\n  "mcpServers": {\n    "civicomfy": {\n      "url": "${st.url}"${header}\n    }\n  }\n}` },
+    "claude-desktop": { label: "Claude Desktop", text: `{\n  "mcpServers": {\n    "civicomfy": {\n      "command": "npx",\n      "args": ["-y", "mcp-remote", "${st.url}"${token ? `, "--header", "Authorization: Bearer ${token}"` : ""}]\n    }\n  }\n}` },
+  };
+  const snip = snippets[client];
+  return html`<${Card} pad as="section" aria-label="AI access">
+    <div class="cv-col" style="gap:2px">
+      <span class="cv-strong" style="font-size:15px">AI access (MCP)</span>
+      <span class="cv-muted">Let an AI assistant search, download and generate with Civicomfy on this machine: Claude, Cursor or any MCP client.
+        It gets the same spending limits and Buzz confirmations as you.</span>
+    </div>
+    <${Field} label="Server address">
+      <div class="cv-row" style="gap:8px"><span class="cv-mono cvs-mcp-url cv-grow">${st.url}</span>
+        <${Button} size="sm" variant="secondary" onClick=${() => copy(st.url, "Address")}>Copy<//></div>
+    <//>
+    <div class="cv-col" style="gap:8px">
+      <div class="cv-row" style="gap:8px"><span class="cv-label">Connect</span>
+        <${Segmented} label="Client" value=${client} onChange=${setClient}
+          options=${Object.entries(snippets).map(([value, x]) => ({ value, label: x.label }))} /></div>
+      <pre class="cvs-mcp-snip cv-mono">${snip.text}</pre>
+      <div class="cv-row"><${Button} size="sm" variant="secondary" onClick=${() => copy(snip.text, snip.label + " setup")}>Copy<//>
+        <span class="cv-small cv-muted" style="margin-left:8px">An AI can also read <span class="cv-mono">/api/civicomfy/llms.txt</span> on this server.</span></div>
+    </div>
+    <div class="cv-col" style="gap:6px">
+      ${st.token_source === "env" ? html`<${Callout} tone="info" title="Access token set by CIVICOMFY_MCP_TOKEN">Clients must send it as a Bearer token.<//>` : html`
+        <${Checkbox} fg checked=${st.token_required} disabled=${busy} onChange=${toggle} label="Require an access token" />
+        ${st.token_required ? html`<div class="cv-row" style="gap:8px"><span class="cv-mono cvs-mcp-url cv-grow">${st.token}</span>
+          <${Button} size="sm" variant="secondary" onClick=${() => copy(st.token, "Token")}>Copy<//></div>` : null}`}
+      <span class="cvb-note cv-small cv-muted">${st.token_required
+        ? "Clients without this token are refused. Turn it off and on again for a new one."
+        : "Without a token, anything that can reach this ComfyUI can use it, as with the rest of ComfyUI. Turn it on for a cloud pod or a shared network."}</span>
+    </div>
+  <//>`;
+}
+
 function HuggingFaceCard() {
   const status = useStore((s) => s.hfToken);
   const canChange = useStore((s) => s.account?.can_change !== false);
@@ -234,6 +292,7 @@ function Settings() {
       <${FoldersCard} modelsFromEnv=${modelsFromEnv} />
       <${ContentCard} />
       <${HuggingFaceCard} />
+      <${McpCard} />
       <${AboutCard} />
     </div></div>
   </div>`;

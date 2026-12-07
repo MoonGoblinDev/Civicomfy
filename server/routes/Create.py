@@ -81,7 +81,7 @@ async def route_defaults(request):
 async def route_start(request):
     """The form to open with when this browser has none saved: the last-used installed model, else an installed one."""
     try:
-        form = await asyncio.to_thread(R.start_form, R.Env(request))
+        form = await asyncio.to_thread(R.start_form, R.Env(request), None, request.query.get("ecosystem") or None)
     except Exception:
         log.warning("[Civicomfy] create/start failed", exc_info=True)
         form = F.default_form()

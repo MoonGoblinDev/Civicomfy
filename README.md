@@ -110,6 +110,18 @@ Civitai. Civicomfy's limits apply on top, from any browser that opens your Comfy
 
 Every Civitai run Civicomfy makes is tagged `civicomfy`, so you can tell them apart in your Civitai history.
 
+## Use it from an AI assistant (MCP)
+
+Civicomfy is also an MCP server: Claude, Cursor or any MCP client can search and download models, generate images
+here or on Civitai, and read the prompts and models behind images, with the same spending limits as you. It's served
+by ComfyUI itself, so it works locally and on a cloud pod:
+
+```
+claude mcp add --transport http civicomfy http://127.0.0.1:8188/api/civicomfy/mcp
+```
+
+Settings → **AI access (MCP)** shows the address and setup for each client. See [docs/mcp.md](docs/mcp.md).
+
 ## Hugging Face
 
 Some Hugging Face models require you to sign in or accept a licence before downloading. For those models,
