@@ -813,10 +813,17 @@ async def route_mcp_delete(request):
 # ---------------------------------------------------------------------------------------------------------------
 # settings (Settings -> AI access)
 # ---------------------------------------------------------------------------------------------------------------
+# Password proxies some images put in front of ComfyUI, by the variable that holds the password: clients must send
+# it as `Authorization: Bearer <password>`. Only the variable's name is ever shown, never its value.
+_PROXY_PASSWORD_VARS = ("COMFYUI_PASSWORD",)
+
+
 def _settings(request) -> dict:
     token, source = active_token()
+    proxy = next((v for v in _PROXY_PASSWORD_VARS if os.environ.get(v)), None)
     return {"url": public_base(request) + "/api" + ENDPOINT, "token_required": bool(token), "token_source": source,
-            "token": token if source == "stored" else None, "tools": [t["def"]["name"] for t in TOOLS.values()]}
+            "token": token if source == "stored" else None, "proxy_password_var": proxy,
+            "tools": [t["def"]["name"] for t in TOOLS.values()]}
 
 
 @prompt_server.routes.get("/civicomfy/mcp/settings")

@@ -174,6 +174,11 @@ class McpServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st, 200)
         s = await (await self.client.get("/civicomfy/mcp/settings")).json()
         self.assertEqual(s["token_source"], "env")
+        os.environ["COMFYUI_PASSWORD"] = "secret-proxy-password"
+        s = await (await self.client.get("/civicomfy/mcp/settings")).json()
+        self.assertEqual(s["proxy_password_var"], "COMFYUI_PASSWORD")
+        self.assertNotIn("secret-proxy-password", json.dumps(s))
+        os.environ.pop("COMFYUI_PASSWORD")
         self.assertIsNone(s["token"])  # an environment token is never shown
 
     async def test_cross_site_refused(self):

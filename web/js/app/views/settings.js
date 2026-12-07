@@ -178,12 +178,15 @@ function McpCard() {
   };
   const token = st.token_required ? (st.token || "<your token>") : null;
   // X-Civicomfy-Token, not Authorization: a proxy in front of ComfyUI (Runpod's template) may want Authorization.
-  const auth = token ? ` --header "X-Civicomfy-Token: ${token}"` : "";
-  const header = token ? `,\n      "headers": { "X-Civicomfy-Token": "${token}" }` : "";
+  // Behind a password proxy (Runpod's ComfyUI template: COMFYUI_PASSWORD), every request needs that password too.
+  const proxyAuth = st.proxy_password_var ? `Bearer <your ${st.proxy_password_var}>` : null;
+  const hdrs = [proxyAuth ? ["Authorization", proxyAuth] : null, token ? ["X-Civicomfy-Token", token] : null].filter(Boolean);
+  const auth = hdrs.map(([k, v]) => ` --header "${k}: ${v}"`).join("");
+  const header = hdrs.length ? `,\n      "headers": { ${hdrs.map(([k, v]) => `"${k}": "${v}"`).join(", ")} }` : "";
   const snippets = {
     "claude-code": { label: "Claude Code", text: `claude mcp add --transport http civicomfy ${st.url}${auth}` },
     cursor: { label: "Cursor / JSON config", text: `{\n  "mcpServers": {\n    "civicomfy": {\n      "url": "${st.url}"${header}\n    }\n  }\n}` },
-    "claude-desktop": { label: "Claude Desktop", text: `{\n  "mcpServers": {\n    "civicomfy": {\n      "command": "npx",\n      "args": ["-y", "mcp-remote", "${st.url}"${token ? `, "--header", "X-Civicomfy-Token: ${token}"` : ""}]\n    }\n  }\n}` },
+    "claude-desktop": { label: "Claude Desktop", text: `{\n  "mcpServers": {\n    "civicomfy": {\n      "command": "npx",\n      "args": ["-y", "mcp-remote", "${st.url}"${hdrs.map(([k, v]) => `, "--header", "${k}: ${v}"`).join("")}]\n    }\n  }\n}` },
   };
   const snip = snippets[client];
   return html`<${Card} pad as="section" aria-label="AI access">
@@ -209,6 +212,9 @@ function McpCard() {
         <${Checkbox} fg checked=${st.token_required} disabled=${busy} onChange=${toggle} label="Require an access token" />
         ${st.token_required ? html`<div class="cv-row" style="gap:8px"><span class="cv-mono cvs-mcp-url cv-grow">${st.token}</span>
           <${Button} size="sm" variant="secondary" onClick=${() => copy(st.token, "Token")}>Copy<//></div>` : null}`}
+      ${st.proxy_password_var ? html`<span class="cv-small cv-muted">This ComfyUI is behind a password
+        (<span class="cv-mono">${st.proxy_password_var}</span>): clients send it as <span class="cv-mono">Authorization: Bearer …</span>,
+        which already keeps strangers out.</span>` : null}
       <span class="cvb-note cv-small cv-muted">${st.token_required
         ? "Clients without this token (in the X-Civicomfy-Token header) are refused. Turn it off and on again for a new one."
         : "Without a token, anything that can reach this ComfyUI can use it, as with the rest of ComfyUI. Turn it on for a cloud pod or a shared network."}</span>
