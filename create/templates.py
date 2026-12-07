@@ -49,6 +49,28 @@ TEMPLATE_DEFAULTS: Dict[str, Dict[str, Any]] = {
                      "clip": ["qwen_3_4b.safetensors"], "clip_type": "lumina2", "vae": "ae.safetensors",
                      "shift": 3.0, "steps": 25, "cfg": 4.0, "sampler": "res_multistep", "scheduler": "simple",
                      "width": 1024, "height": 1024},
+    "anima": {"template": "image_anima_base_v1.json", "unet": "anima-base-v1.0.safetensors",
+              "clip": ["qwen_3_06b_base.safetensors"], "clip_type": "stable_diffusion",
+              "vae": "qwen_image_vae.safetensors", "steps": 30, "cfg": 4.0, "sampler": "euler",
+              "scheduler": "simple", "width": 1024, "height": 1024},
+    "chroma": {"template": "image_chroma_text_to_image.json", "unet": "Chroma1-HD-fp8mixed.safetensors",
+               "clip": ["t5xxl_fp8_e4m3fn_scaled.safetensors"], "clip_type": "chroma", "vae": "ae.safetensors",
+               "shift": 1.0, "steps": 26, "cfg": 3.5, "sampler": "euler", "scheduler": "beta",
+               "width": 1024, "height": 1024},
+    "ernie": {"template": "image_ernie_image.json", "unet": "ernie-image.safetensors",
+              "clip": ["ministral-3-3b.safetensors"], "clip_type": "flux2", "vae": "flux2-vae.safetensors",
+              "steps": 20, "cfg": 4.0, "sampler": "euler", "scheduler": "simple", "width": 1024, "height": 1024},
+    "ernie_turbo": {"template": "image_ernie_image_turbo.json", "unet": "ernie-image-turbo.safetensors",
+                    "clip": ["ministral-3-3b.safetensors"], "clip_type": "flux2", "vae": "flux2-vae.safetensors",
+                    "steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "width": 1024, "height": 1024},
+    "krea2": {"template": "image_krea2_turbo_t2i.json", "unet": "krea2_turbo_fp8_scaled.safetensors",
+              "clip": ["qwen3vl_4b_fp8_scaled.safetensors"], "clip_type": "krea2", "vae": "qwen_image_vae.safetensors",
+              "steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "width": 1024, "height": 1024},
+    "minimax_h3_image": {"template": "image_minimax_h3_image_t2i.json",
+                         "unet": "minimax_h3_image_pruned_int8_convrot.safetensors",
+                         "clip": ["qwen3vl_32b_minimax_h3_int8_convrot.safetensors"], "clip_type": "minimax",
+                         "vae": "minimax_h3_image_vae_fp16.safetensors", "steps": 6, "cfg": 1.0, "sampler": "euler",
+                         "scheduler": "simple", "width": 2048, "height": 2048},
     "qwen_image": {"template": "image_qwen_image.json", "unet": "qwen_image_fp8_e4m3fn.safetensors",
                    "clip": ["qwen_2.5_vl_7b_fp8_scaled.safetensors"], "clip_type": "qwen_image",
                    "vae": "qwen_image_vae.safetensors", "shift": 3.1, "steps": 20, "cfg": 4.0,
@@ -370,6 +392,110 @@ def build_z_image(form: dict, files: dict) -> Graph:
     return g
 
 
+def build_anima(form: dict, files: dict) -> Graph:
+    """Anima. Template image_anima_base_v1: UNet + CLIPLoader(qwen_3_06b_base, stable_diffusion) + Qwen Image
+    VAE, EmptyLatentImage, KSampler euler/simple. LoRAs are model-only (LoraLoaderModelOnly)."""
+    d = TEMPLATE_DEFAULTS["anima"]
+    g = Graph()
+    model = model_loras(g, _unet(g, files.get("unet") or d["unet"]), files.get("loras"))
+    clip = _clip_loader(g, files, d)
+    vae = _vae(g, files, d)
+    pos = Graph.o(g.add("CLIPTextEncode", title="Prompt", text=form.get("prompt", ""), clip=clip))
+    neg = Graph.o(g.add("CLIPTextEncode", title="Negative prompt", text=form.get("negative_prompt", ""), clip=clip))
+    latent = Graph.o(g.add("EmptyLatentImage", width=int(form["width"]), height=int(form["height"]),
+                           batch_size=_qty(form)))
+    ks = _ksampler(g, form, d, model, pos, neg, latent, 1.0)
+    dec = g.add("VAEDecode", samples=Graph.o(ks), vae=vae)
+    save_node(g, Graph.o(dec), form, files)
+    return g
+
+
+def build_chroma(form: dict, files: dict) -> Graph:
+    """Chroma 1 HD. Template image_chroma_text_to_image: UNet + CLIPLoader(chroma) through T5TokenizerOptions(0, 0),
+    ModelSamplingAuraFlow(1), CFGGuider, BasicScheduler beta, SamplerCustomAdvanced, EmptySD3LatentImage."""
+    d = TEMPLATE_DEFAULTS["chroma"]
+    g = Graph()
+    model = model_loras(g, _unet(g, files.get("unet") or d["unet"]), files.get("loras"))
+    clip = Graph.o(g.add("T5TokenizerOptions", clip=_clip_loader(g, files, d), min_padding=0, min_length=0))
+    vae = _vae(g, files, d)
+    model = Graph.o(g.add("ModelSamplingAuraFlow", model=model, shift=d["shift"]))
+    pos = Graph.o(g.add("CLIPTextEncode", title="Prompt", text=form.get("prompt", ""), clip=clip))
+    neg = Graph.o(g.add("CLIPTextEncode", title="Negative prompt", text=form.get("negative_prompt", ""), clip=clip))
+    latent = g.add("EmptySD3LatentImage", width=int(form["width"]), height=int(form["height"]), batch_size=_qty(form))
+    sampler, scheduler = _sampler(form, d)
+    guider = g.add("CFGGuider", model=model, positive=pos, negative=neg, cfg=_num(form, "cfg_scale", d["cfg"]))
+    sched = g.add("BasicScheduler", model=model, scheduler=scheduler, steps=int(_num(form, "steps", d["steps"])),
+                  denoise=1.0)
+    s = g.add("SamplerCustomAdvanced", noise=Graph.o(g.add("RandomNoise", noise_seed=_seed(form))),
+              guider=Graph.o(guider), sampler=Graph.o(g.add("KSamplerSelect", sampler_name=sampler)),
+              sigmas=Graph.o(sched), latent_image=Graph.o(latent))
+    dec = g.add("VAEDecode", samples=Graph.o(s), vae=vae)
+    save_node(g, Graph.o(dec), form, files)
+    return g
+
+
+def build_ernie(form: dict, files: dict) -> Graph:
+    """ERNIE-Image and ERNIE-Image Turbo. Templates image_ernie_image / _turbo: UNet + CLIPLoader(flux2, Ministral 3B)
+    + Flux.2 VAE, EmptyFlux2LatentImage, KSampler. Turbo zeroes the negative. The optional prompt-enhancer LLM is
+    left off, as it is by default in the templates."""
+    recipe = files.get("recipe") if files.get("recipe") in ("ernie", "ernie_turbo") else "ernie"
+    d = TEMPLATE_DEFAULTS[recipe]
+    g = Graph()
+    model = model_loras(g, _unet(g, files.get("unet") or d["unet"]), files.get("loras"))
+    clip = _clip_loader(g, files, d)
+    vae = _vae(g, files, d)
+    pos = Graph.o(g.add("CLIPTextEncode", title="Prompt", text=form.get("prompt", ""), clip=clip))
+    if recipe == "ernie_turbo":
+        neg = Graph.o(g.add("ConditioningZeroOut", conditioning=pos))
+    else:
+        neg = Graph.o(g.add("CLIPTextEncode", title="Negative prompt", text=form.get("negative_prompt", ""), clip=clip))
+    latent = Graph.o(g.add("EmptyFlux2LatentImage", width=int(form["width"]), height=int(form["height"]),
+                           batch_size=_qty(form)))
+    ks = _ksampler(g, form, d, model, pos, neg, latent, 1.0)
+    dec = g.add("VAEDecode", samples=Graph.o(ks), vae=vae)
+    save_node(g, Graph.o(dec), form, files)
+    return g
+
+
+def build_krea2(form: dict, files: dict) -> Graph:
+    """Krea 2 Turbo. Template image_krea2_turbo_t2i: UNet + CLIPLoader(krea2, Qwen3-VL 4B) + Qwen Image VAE,
+    EmptyLatentImage, KSampler 8 steps CFG 1, negative zeroed. The optional style LoRA and prompt LLM are left off."""
+    d = TEMPLATE_DEFAULTS["krea2"]
+    g = Graph()
+    model = model_loras(g, _unet(g, files.get("unet") or d["unet"]), files.get("loras"))
+    clip = _clip_loader(g, files, d)
+    vae = _vae(g, files, d)
+    pos = Graph.o(g.add("CLIPTextEncode", title="Prompt", text=form.get("prompt", ""), clip=clip))
+    neg = Graph.o(g.add("ConditioningZeroOut", conditioning=pos))
+    latent = Graph.o(g.add("EmptyLatentImage", width=int(form["width"]), height=int(form["height"]),
+                           batch_size=_qty(form)))
+    ks = _ksampler(g, form, d, model, pos, neg, latent, 1.0)
+    dec = g.add("VAEDecode", samples=Graph.o(ks), vae=vae)
+    save_node(g, Graph.o(dec), form, files)
+    return g
+
+
+def build_minimax_h3_image(form: dict, files: dict) -> Graph:
+    """MiniMax H3 Image. Template image_minimax_h3_image_t2i: UNet + CLIPLoader(minimax, Qwen3-VL 32B) + its VAE;
+    MiniMaxH3ImageConditioning gives the conditioning and the latent, negative zeroed, KSampler 6 steps CFG 1.
+    The optional Qwen 3.5 prompt expander is left off."""
+    d = TEMPLATE_DEFAULTS["minimax_h3_image"]
+    g = Graph()
+    model = model_loras(g, _unet(g, files.get("unet") or d["unet"]), files.get("loras"))
+    clip = _clip_loader(g, files, d)
+    vae = _vae(g, files, d)
+    cond = g.add("MiniMaxH3ImageConditioning", title="Prompt", clip=clip, vae=vae, prompt=form.get("prompt", ""),
+                 width=int(form["width"]), height=int(form["height"]))
+    neg = Graph.o(g.add("ConditioningZeroOut", conditioning=Graph.o(cond, 0)))
+    latent = Graph.o(cond, 1)
+    if _qty(form) > 1:
+        latent = Graph.o(g.add("RepeatLatentBatch", samples=latent, amount=_qty(form)))
+    ks = _ksampler(g, form, d, model, Graph.o(cond, 0), neg, latent, 1.0)
+    dec = g.add("VAEDecode", samples=Graph.o(ks), vae=vae)
+    save_node(g, Graph.o(dec), form, files)
+    return g
+
+
 def build_qwen_image(form: dict, files: dict) -> Graph:
     """Qwen-Image (and 2512), and Qwen-Image-Edit for Edit. Templates: image_qwen_image (UNet + CLIPLoader
     qwen_image + qwen VAE, ModelSamplingAuraFlow 3.1, EmptySD3LatentImage 1328², KSampler euler/simple) and
@@ -486,6 +612,11 @@ BUILDERS = {
     "flux1_kontext": build_flux1_kontext,
     "flux2_klein": build_flux2_klein,
     "z_image": build_z_image,
+    "anima": build_anima,
+    "chroma": build_chroma,
+    "ernie": build_ernie,
+    "krea2": build_krea2,
+    "minimax_h3_image": build_minimax_h3_image,
     "qwen_image": build_qwen_image,
     "wan22_5b": build_wan22_5b,
     "wan22_a14b": build_wan22_a14b,

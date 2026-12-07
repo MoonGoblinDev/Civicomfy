@@ -130,29 +130,97 @@ def sha256_for_path(path: str) -> str:
     return digest
 
 
-def lookup_airs(sha256s: List[str]) -> Dict[str, Dict[str, Any]]:
-    """sha256 -> {"air", "version_id", "model_id", "name", "usage_control"} via POST /model-versions/by-hash."""
+_air_cache: Dict[str, Optional[Dict[str, Any]]] = {}  # sha256 -> Civitai's version for it (None: not on Civitai)
+_air_cache_lock = threading.Lock()
+
+
+def _hit(v: Dict[str, Any], sha: str) -> Dict[str, Any]:
+    return {"air": v.get("air"), "version_id": v.get("id"), "model_id": v.get("modelId"),
+            "name": f"{(v.get('model') or {}).get('name') or ''} {v.get('name') or ''}".strip(),
+            "usage_control": v.get("usageControl"), "status": v.get("status")}
+
+
+def _lookup_one(sha: str) -> Optional[Dict[str, Any]]:
+    """GET /model-versions/by-hash/<sha>: the one version Civitai files this hash under (~2 KB, well under a second).
+    The batch POST returns every upload containing the file in full: tens of MB and minutes for a text encoder or
+    VAE that hundreds of checkpoints bundle."""
+    with _air_cache_lock:
+        if sha in _air_cache:
+            return _air_cache[sha]
+    r = requests.get(f"{BY_HASH_URL}/{sha}", headers=_UA, timeout=(10, 30))
+    if r.status_code == 429:
+        raise orch.OrchestrationError("rate_limited", "Civitai is limiting requests right now.",
+                                      "Try again in a minute.", 429)
+    if r.status_code == 404:
+        hit = None
+    elif r.status_code >= 400:
+        raise orch.OrchestrationError("civitai_error", f"Civitai couldn't look up a model hash (HTTP {r.status_code}).",
+                                      "Try again in a minute.", r.status_code)
+    else:
+        v = r.json() or {}
+        hit = _hit(v, sha) if v.get("air") else None
+    with _air_cache_lock:
+        _air_cache[sha] = hit
+    return hit
+
+
+def _lookup_batch(hashes: List[str], folders: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
+    """POST /model-versions/by-hash, ranking the uploads that contain each file: the one whose AIR type fits the
+    folder it's loaded from, then where it's the primary file, then the one with the fewest files. Slow for files
+    many uploads bundle, so only used when the canonical version's type doesn't fit."""
     out: Dict[str, Dict[str, Any]] = {}
-    want = {s.lower() for s in sha256s if s}
-    if not want:
-        return out
-    hashes = sorted(want)
+    want = set(hashes)
     for i in range(0, len(hashes), 100):
-        r = requests.post(BY_HASH_URL, json=hashes[i:i + 100], headers=_UA, timeout=(10, 60))
-        if r.status_code == 429:
-            raise orch.OrchestrationError("rate_limited", "Civitai is limiting requests right now.",
-                                          "Try again in a minute.", 429)
+        r = requests.post(BY_HASH_URL, json=hashes[i:i + 100], headers=_UA, timeout=(10, 120))
         if r.status_code >= 400:
-            raise orch.OrchestrationError("civitai_error", f"Civitai couldn't look up model hashes (HTTP {r.status_code}).",
-                                          "Try again in a minute.", r.status_code)
+            break
         for v in r.json() or []:
-            for f in v.get("files") or []:
+            files = v.get("files") or []
+            for f in files:
                 sha = ((f.get("hashes") or {}).get("SHA256") or "").lower()
-                if sha in want and sha not in out:
-                    out[sha] = {"air": v.get("air"), "version_id": v.get("id"), "model_id": v.get("modelId"),
-                                "name": f"{(v.get('model') or {}).get('name') or ''} {v.get('name') or ''}".strip(),
-                                "usage_control": v.get("usageControl"), "status": v.get("status")}
+                if sha not in want or not v.get("air"):
+                    continue
+                rank = (0 if _air_fits(v.get("air"), folders.get(sha)) else 1, 0 if f.get("primary") else 1, len(files))
+                if sha in out and out[sha]["_rank"] <= rank:
+                    continue
+                out[sha] = dict(_hit(v, sha), _rank=rank)
+    for hit in out.values():
+        hit.pop("_rank", None)
     return out
+
+
+def lookup_airs(sha256s: List[str], folders: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, Any]]:
+    """sha256 -> {"air", "version_id", "model_id", "name", "usage_control"}: one quick lookup per hash, in parallel
+    and cached for the session. With `folders` (sha -> ComfyUI folder), a hash whose version is the wrong kind for
+    its folder (a VAE filed under a checkpoint) is looked up again among every upload that contains it."""
+    from concurrent.futures import ThreadPoolExecutor
+    folders = {k.lower(): v for k, v in (folders or {}).items()}
+    want = sorted({s.lower() for s in sha256s if s})
+    if not want:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(6, len(want))) as pool:
+        hits = dict(zip(want, pool.map(_lookup_one, want)))
+    out = {sha: hit for sha, hit in hits.items() if hit}
+    misfit = [sha for sha, hit in out.items() if folders.get(sha) and not _air_fits(hit.get("air"), folders[sha])]
+    if misfit:
+        try:
+            out.update(_lookup_batch(misfit, folders))
+        except Exception:
+            log.info("Civicomfy: the full hash lookup failed; keeping Civitai's own matches.", exc_info=True)
+    return out
+
+
+# AIR resource types that belong in each ComfyUI folder.
+_AIR_TYPES = {"text_encoders": ("text_encoders", "textencoder", "clip"), "clip": ("text_encoders", "textencoder", "clip"),
+              "vae": ("vae",), "diffusion_models": ("diffusionmodel", "unet"), "unet": ("diffusionmodel", "unet"),
+              "checkpoints": ("checkpoint",), "loras": ("lora", "locon", "dora"), "upscale_models": ("upscaler",),
+              "controlnet": ("controlnet",), "embeddings": ("embedding", "textualinversion")}
+
+
+def _air_fits(air: Optional[str], folder: Optional[str]) -> bool:
+    """urn:air:<ecosystem>:<type>:... whose type matches the folder the workflow loads the file from."""
+    parts = str(air or "").split(":")
+    return len(parts) > 3 and parts[3].lower() in _AIR_TYPES.get(folder or "", ())
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +339,17 @@ def _clean_prompt(prompt: Dict[str, Any]) -> Dict[str, Any]:
     return clean
 
 
+def _catalog_sha256(name: str) -> Optional[Tuple[str, Optional[str]]]:
+    """(sha256, folder) the catalog knows for this exact file name."""
+    try:
+        from ...utils import workflows as W
+        variants = W.catalog_variants_by_filename().get(os.path.basename(name.replace("\\", "/")).lower(), [])
+    except Exception:
+        return None
+    found = {(str(v.get("sha256") or "").lower(), v.get("folder")) for v in variants if v.get("sha256")}
+    return found.pop() if len(found) == 1 else None
+
+
 def analyze(prompt: Dict[str, Any], hasher=sha256_for_path, air_lookup=lookup_airs) -> Dict[str, Any]:
     """The check result, plus private fields (``_inputs``, ``_resources``) used to prepare the run."""
     if not isinstance(prompt, dict) or not prompt:
@@ -282,20 +361,32 @@ def analyze(prompt: Dict[str, Any], hasher=sha256_for_path, air_lookup=lookup_ai
         models.setdefault((it["folder"], it["name"]), {"name": it["name"], "folder": it["folder"], "air": None,
                                                        "state": "not_on_civitai"})
     hashes: Dict[Tuple[str, str], str] = {}
+    catalog_folders: Dict[str, Optional[str]] = {}
     for key, m in models.items():
         try:
             path = folder_paths.get_full_path(m["folder"], m["name"]) if m["folder"] else None
         except Exception:
             path = None
         if not path or not os.path.isfile(path):
-            m["why"] = "Not found on this computer."
+            # Not on this computer: a file the catalog knows by name has a verified SHA256 to look up instead
+            # (ComfyUI's own repackaged files, e.g. qwen_3_4b.safetensors, are uploaded to Civitai byte for byte).
+            known = _catalog_sha256(m["name"])
+            if known:
+                hashes[key] = m["sha256"] = known[0]
+                catalog_folders[known[0]] = known[1]
+            else:
+                m["why"] = "Not found on this computer, so it can't be matched to Civitai."
             continue
         try:
             hashes[key] = hasher(path)
             m["sha256"] = hashes[key]
         except OSError as e:
             m["why"] = f"Couldn't read the file ({type(e).__name__})."
-    found = air_lookup(list(hashes.values())) if hashes else {}
+    sha_folders = {sha: key[0] or catalog_folders.get(sha) for key, sha in hashes.items()}
+    try:
+        found = air_lookup(list(hashes.values()), sha_folders) if hashes else {}
+    except TypeError:  # an older lookup (tests) takes only the hashes
+        found = air_lookup(list(hashes.values())) if hashes else {}
     for key, sha in hashes.items():
         m = models[key]
         hit = found.get(sha)

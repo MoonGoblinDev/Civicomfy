@@ -12,6 +12,7 @@ import { getJson, errorText } from "../api.js";
 import { useComfyEvent } from "../events.js";
 import { Masonry, MasonrySkeleton } from "./gallery/Masonry.js";
 import { Detail } from "./gallery/Detail.js";
+import { openImageViewer, loadImageDetail, forgetDetail, prefetchDetail } from "./gallery/Viewer.js";
 import { ensureGalleryStyles } from "./gallery/styles.js";
 
 const SORTS = ["Most Reactions", "Most Comments", "Most Collected", "Newest"];
@@ -148,11 +149,13 @@ function GalleryView({ params, active }) {
     if (items && items.length && !selected) setSelected(items[0]);
   }, [items]);
 
-  const loadDetail = useCallback(async (id) => {
+  // One detail cache with the viewer and the model images page (hovering a tile already fetches it).
+  const loadDetail = useCallback(async (id, fresh = false) => {
     const rid = ++detailReq.current;
     setDetailError(null);
+    if (fresh) forgetDetail(id);
     try {
-      const d = await getJson(`/civicomfy/gallery/image/${id}`, { civitai_host: store.get().prefs.civitaiHost });
+      const d = await loadImageDetail(id);
       if (rid === detailReq.current) setDetail(d);
     } catch (e) {
       if (rid === detailReq.current) setDetailError(e);
@@ -176,7 +179,7 @@ function GalleryView({ params, active }) {
     if (!selected?.id || !d || d.status !== "completed") return;
     const id = selected.id;
     refreshTimers.current.forEach(clearTimeout);
-    refreshTimers.current = [1500, 6000].map((ms) => setTimeout(() => loadDetail(id), ms));
+    refreshTimers.current = [1500, 6000].map((ms) => setTimeout(() => loadDetail(id, true), ms));
   });
 
   const pickView = (v) => {
@@ -240,7 +243,7 @@ function GalleryView({ params, active }) {
       text=${query ? "Try other words, or fewer filters." : view === "mine" ? "Post results from Create, and they'll show up here." : "Try another period or base model."}>
       ${base || type || query ? html`<${Button} onClick=${() => { setBase(null); setType(null); setQ(""); setQuery(""); }}>Clear filters<//>` : null}<//>`;
   } else {
-    body = html`<${Masonry} items=${items} selectedId=${selected?.id} onPick=${setSelected}
+    body = html`<${Masonry} items=${items} selectedId=${selected?.id} onPick=${setSelected} onHover=${prefetchDetail}
       onMore=${() => load(true)} hasMore=${!!cursor} loading=${loading} />`;
   }
 
@@ -270,8 +273,10 @@ function GalleryView({ params, active }) {
         <div class="cvg-scroll">${body}</div>
       </div>
       <aside class="cvg-aside" aria-label="Image details">
-        ${selected ? html`<${Detail} detail=${detail && detail.id === selected.id ? detail : null} error=${detailError}
-            onRetry=${() => loadDetail(selected.id)} onRefresh=${() => setTimeout(() => loadDetail(selected.id), 1500)} />`
+        ${selected ? html`<${Detail} detail=${detail && detail.id === selected.id ? detail : null} preview=${selected} error=${detailError}
+            onRetry=${() => loadDetail(selected.id, true)} onRefresh=${() => setTimeout(() => loadDetail(selected.id, true), 1500)}
+            onExpand=${() => { const list = items || []; const i = list.findIndex((x) => x.id === selected.id);
+              openImageViewer({ items: i >= 0 ? list : [selected], index: Math.max(0, i) }); }} />`
           : html`<div class="cvg-empty-aside"><${EmptyState} icon="image" title="Pick an image"
               text="See its prompt, settings and the models that made it." /></div>`}
       </aside>

@@ -1,0 +1,182 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "Chroma1-HD-fp8mixed.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "cfg": 3.5,
+   "model": [
+    "6",
+    0
+   ],
+   "negative": [
+    "8",
+    0
+   ],
+   "positive": [
+    "7",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "6",
+    0
+   ],
+   "scheduler": "beta",
+   "steps": 26
+  }
+ },
+ "12": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 1234
+  }
+ },
+ "13": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "14": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "10",
+    0
+   ],
+   "latent_image": [
+    "9",
+    0
+   ],
+   "noise": [
+    "12",
+    0
+   ],
+   "sampler": [
+    "13",
+    0
+   ],
+   "sigmas": [
+    "11",
+    0
+   ]
+  }
+ },
+ "15": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "14",
+    0
+   ],
+   "vae": [
+    "5",
+    0
+   ]
+  }
+ },
+ "16": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "15",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "lora_name": "style_lora.safetensors",
+   "model": [
+    "1",
+    0
+   ],
+   "strength_model": 0.8
+  }
+ },
+ "3": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+   "device": "default",
+   "type": "chroma"
+  }
+ },
+ "4": {
+  "class_type": "T5TokenizerOptions",
+  "inputs": {
+   "clip": [
+    "3",
+    0
+   ],
+   "min_length": 0,
+   "min_padding": 0
+  }
+ },
+ "5": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "ae.safetensors"
+  }
+ },
+ "6": {
+  "class_type": "ModelSamplingAuraFlow",
+  "inputs": {
+   "model": [
+    "2",
+    0
+   ],
+   "shift": 1.0
+  }
+ },
+ "7": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "8": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": "blurry, low quality"
+  }
+ },
+ "9": {
+  "class_type": "EmptySD3LatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ }
+}

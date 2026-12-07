@@ -52,9 +52,15 @@ AUX_NODE = "AIO_Preprocessor"
 # ecosystem -> recipe builder key for the template families.
 TEMPLATE_RECIPES = {
     "flux1": "flux1", "flux1_kontext": "flux1_kontext", "flux2_klein_4b": "flux2_klein",
-    "flux2_klein_9b": "flux2_klein", "z_image": "z_image", "qwen_image": "qwen_image",
+    "flux2_klein_9b": "flux2_klein", "z_image": "z_image", "anima": "anima", "chroma": "chroma", "ernie": "ernie", "krea2": "krea2", "minimax_h3_image": "minimax_h3_image", "qwen_image": "qwen_image",
     "wan22_5b": "wan22_5b", "wan22_a14b": "wan22_a14b",
 }
+
+
+# 2026 open families (create/templates_2026.py): one builder per eco, picking its recipe from the plan.
+from . import templates_2026 as _T26  # noqa: E402
+templates.BUILDERS.update(_T26.BUILDERS)
+TEMPLATE_RECIPES.update({eco: eco for eco in _T26.BUILDERS})
 
 
 class BuildError(ValueError):

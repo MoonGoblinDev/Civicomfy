@@ -1,0 +1,121 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "hidream_i1_dev_fp8.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "9",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "shift": 6.0
+  }
+ },
+ "3": {
+  "class_type": "QuadrupleCLIPLoader",
+  "inputs": {
+   "clip_name1": "clip_l_hidream.safetensors",
+   "clip_name2": "clip_g_hidream.safetensors",
+   "clip_name3": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+   "clip_name4": "llama_3.1_8b_instruct_fp8_scaled.safetensors"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "3",
+    0
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "3",
+    0
+   ],
+   "text": "bad ugly jpeg artifacts"
+  }
+ },
+ "6": {
+  "class_type": "EmptySD3LatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ },
+ "7": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 1.0,
+   "denoise": 1.0,
+   "latent_image": [
+    "6",
+    0
+   ],
+   "model": [
+    "2",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "sampler_name": "lcm",
+   "scheduler": "normal",
+   "seed": 1234,
+   "steps": 28
+  }
+ },
+ "8": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "ae.safetensors"
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "7",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ]
+  }
+ }
+}

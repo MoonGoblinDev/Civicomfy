@@ -20,21 +20,39 @@ const CSS = `
 .cvg-aside-body > * { flex-shrink: 0; }
 .cvg-hero { border-radius: 10px; overflow: hidden; background: var(--cv-muted); height: 260px; }
 .cvg-hero .cv-thumb { width: 100%; height: 100%; }
+.cvg-hero--zoom { cursor: zoom-in; position: relative; }
+.cvg-hero-zoom { position: absolute; right: 8px; top: 8px; z-index: 3; width: 28px; height: 28px; border-radius: 9999px;
+  background: rgb(0 0 0 / 0.55); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 14px;
+  pointer-events: none; }
 .cvg-hero img { object-fit: contain !important; }
 .cvg-prompt { margin: 0; line-height: 1.5; background: var(--cv-secondary); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap;
   word-break: break-word; max-height: 168px; overflow: auto; user-select: text; }
 .cvg-settings { font-size: 11.5px; color: var(--cv-muted-fg); line-height: 1.6; }
-.cvg-res { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--cv-border); min-height: 34px; }
-.cvg-res-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.cvg-res-name > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cvg-res-sub { font-size: 11.5px; color: var(--cv-muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cvg-res { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--cv-border);
+  background: color-mix(in srgb, var(--cv-fg) 2%, transparent); }
+.cvg-res-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.cvg-res-name { font-size: 13px; font-weight: 500; color: var(--cv-fg); line-height: 1.35; text-align: left; background: none; border: 0;
+  padding: 0; font-family: inherit; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; }
+button.cvg-res-name { cursor: pointer; }
+button.cvg-res-name:hover { text-decoration: underline; text-underline-offset: 2px; }
+.cvg-res-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.cvg-res-tag { font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 9999px; background: var(--cv-secondary);
+  color: var(--cv-muted-fg); white-space: nowrap; }
+.cvg-res-meta { font-size: 11.5px; color: var(--cv-muted-fg); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cvg-res-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 1px; }
+.cvg-act { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; border: 0; font-size: 11.5px;
+  font-weight: 600; color: var(--cv-fg); background: color-mix(in srgb, var(--cv-fg) 8%, transparent); cursor: pointer;
+  text-decoration: none; font-family: inherit; }
+.cvg-act:hover { background: color-mix(in srgb, var(--cv-fg) 15%, transparent); }
 .cvg-res-state { font-size: 12px; font-weight: 600; white-space: nowrap; }
 .cvg-res-state--success { color: var(--cv-success); }
 .cvg-res-state--warning { color: var(--cv-warning); }
 .cvg-res-state--muted { color: var(--cv-muted-fg); }
 .cvg-res-state--danger { color: var(--cv-destructive); }
-.cvg-linkbtn { background: none; border: 0; padding: 0 4px; color: var(--cv-primary); font-size: 12px; font-weight: 500; cursor: pointer; }
-.cvg-linkbtn:hover { text-decoration: underline; }
+.cvg-linkbtn { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; border: 0; font-size: 11.5px;
+  font-weight: 600; color: var(--cv-fg); background: color-mix(in srgb, var(--cv-fg) 8%, transparent); cursor: pointer; font-family: inherit; }
+.cvg-linkbtn:hover { background: color-mix(in srgb, var(--cv-fg) 15%, transparent); }
 .cvg-who { display: flex; align-items: center; gap: 8px; }
 .cvg-empty-aside { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; }
 .cvg-more { display: flex; justify-content: center; padding: 16px 0 4px; }

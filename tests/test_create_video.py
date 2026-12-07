@@ -32,8 +32,10 @@ IMG = {"filename": "start.png", "subfolder": "", "type": "input"}
 
 def build(eco, op=V.T2V, **over):
     raw = {"type": "video", "ecosystem": eco, "operation": op, "prompt": "a red fox running through snow", "seed": 7}
-    if op == V.I2V:
+    if op in (V.I2V, V.FLF):
         raw["image"] = IMG
+    if op == V.FLF:
+        raw["end_image"] = dict(IMG, filename="last.png")
     raw.update(over)
     res = asyncio.run(R.resolve(raw, "local", FakeEnv(hf_token=True, nodes=None)))
     assert res["plan"], res["blockers"]

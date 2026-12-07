@@ -1,0 +1,143 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "hidream_o1_image_bf16.safetensors"
+  }
+ },
+ "10": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "9",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "11": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "10",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "ModelNoiseScale",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "noise_scale": 8.0
+  }
+ },
+ "3": {
+  "class_type": "HiDreamO1PatchSeamSmoothing",
+  "inputs": {
+   "blend": "median",
+   "end_percent": 1.0,
+   "model": [
+    "2",
+    0
+   ],
+   "passes": "ramp_2_4",
+   "pattern": "single_shift",
+   "start_percent": 0.8,
+   "strength": 1.0
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "text": "blurry"
+  }
+ },
+ "6": {
+  "class_type": "EmptyHiDreamO1LatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ },
+ "7": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "dpmpp_2m_sde_gpu"
+  }
+ },
+ "8": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "2",
+    0
+   ],
+   "scheduler": "normal",
+   "steps": 28
+  }
+ },
+ "9": {
+  "class_type": "SamplerCustom",
+  "inputs": {
+   "add_noise": true,
+   "cfg": 1.0,
+   "latent_image": [
+    "6",
+    0
+   ],
+   "model": [
+    "3",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "noise_seed": 1234,
+   "positive": [
+    "4",
+    0
+   ],
+   "sampler": [
+    "7",
+    0
+   ],
+   "sigmas": [
+    "8",
+    0
+   ]
+  }
+ }
+}

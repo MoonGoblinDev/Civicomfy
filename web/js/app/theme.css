@@ -102,6 +102,8 @@
   border: 0; width: 100%; text-align: left; margin-top: 8px; flex-shrink: 0;
 }
 .cv-nav-account:hover { background: var(--cv-accent); }
+.cv-nav-account[aria-current="page"] { background: var(--cv-accent); }
+.cv-nav-item + .cv-nav-account { margin-top: 6px; }
 .cv-avatar {
   width: 28px; height: 28px; border-radius: 50%; background: var(--cv-muted); display: flex; align-items: center;
   justify-content: center; font-weight: 600; flex-shrink: 0; overflow: hidden;
@@ -114,6 +116,7 @@
   display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--cv-border); min-height: 61px;
 }
 .cv-header h1 { font-size: 16px; font-weight: 600; }
+.cv-header-close { margin-left: auto; display: inline-flex; flex-shrink: 0; } /* the window's close button: always top right */
 .cv-crumb { display: flex; align-items: center; gap: 6px; color: var(--cv-muted-fg); font-weight: 500; background: none; border: 0; padding: 4px 2px; }
 .cv-crumb:hover { color: var(--cv-fg); }
 .cv-footer { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--cv-border); }
@@ -187,7 +190,7 @@ a.cv-btn--primary { color: var(--cv-on-primary); }
 .cv-input::placeholder, .cv-textarea::placeholder { color: var(--cv-muted-fg); opacity: 1; }
 .cv-input[aria-invalid="true"] { border-color: var(--cv-destructive); }
 .cv-textarea { height: auto; min-height: 72px; padding: 8px 10px; resize: vertical; line-height: 1.5; }
-.cv-select { appearance: none; padding-right: 28px; background-image: linear-gradient(45deg, transparent 50%, var(--cv-muted-fg) 50%), linear-gradient(135deg, var(--cv-muted-fg) 50%, transparent 50%); background-position: calc(100% - 15px) 16px, calc(100% - 10px) 16px; background-size: 5px 5px; background-repeat: no-repeat; }
+.cv-select, select.cvc-fld { appearance: none; -webkit-appearance: none; padding-right: 34px; background-image: linear-gradient(45deg, transparent 50%, var(--cv-muted-fg) 50%), linear-gradient(135deg, var(--cv-muted-fg) 50%, transparent 50%); background-position: calc(100% - 19px) calc(50% + 1px), calc(100% - 14px) calc(50% + 1px); background-size: 5px 5px; background-repeat: no-repeat; }
 .cv-select option { background: var(--cv-bg); color: var(--cv-fg); }
 .cv-search {
   display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; background: var(--cv-input); border-radius: var(--cv-radius);
@@ -326,6 +329,12 @@ a.cv-btn--primary { color: var(--cv-on-primary); }
   color: #fff; background: rgb(0 0 0 / 0.25); font-size: 12px; font-weight: 600; border: 0; width: 100%; cursor: pointer;
 }
 .cv-thumb-veil:hover { background: rgb(0 0 0 / 0.35); }
+.cv-thumb-hide { position: absolute; top: 8px; left: 8px; z-index: 2; width: 28px; height: 28px; border-radius: 9999px; border: 0;
+  display: flex; align-items: center; justify-content: center; color: #fff; background: rgb(0 0 0 / 0.55); cursor: pointer;
+  opacity: 0; transition: opacity .12s; }
+.cv-thumb:hover > .cv-thumb-hide, .cv-thumb-hide:focus-visible { opacity: 1; }
+.cv-thumb-hide:hover { background: rgb(0 0 0 / 0.75); }
+@media (hover: none) { .cv-thumb-hide { opacity: 1; } }
 .cv-thumb-badges { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; gap: 4px; flex-wrap: wrap; pointer-events: none; }
 .cv-thumb-badges-top { position: absolute; left: 8px; right: 8px; top: 8px; display: flex; gap: 4px; justify-content: flex-end; flex-wrap: wrap; pointer-events: none; }
 .cv-thumb-empty { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; color: var(--cv-muted-fg); }
@@ -428,3 +437,60 @@ a.cv-btn--primary { color: var(--cv-on-primary); }
   background: var(--primary, var(--p-primary-color, #0b8ce9)); color: #fff;
 }
 .cv-actionbar-badge[hidden] { display: none; }
+
+/* An inline link that is a button (navigates inside Civicomfy). */
+.cv-textlink { padding: 0; border: 0; background: none; font: inherit; color: var(--cv-primary); cursor: pointer; }
+.cv-textlink:hover { text-decoration: underline; }
+
+/* Discover model page: the last image tile, darkened, with how many more there are */
+.cvd-more { position: relative; padding: 0; border: 0; border-radius: 10px; overflow: hidden; background: none; cursor: pointer; }
+.cvd-more .cv-thumb > img { transition: transform .25s ease; }
+.cvd-more:hover .cv-thumb > img { transform: scale(1.04); }
+.cvd-more-veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 2px; color: #fff; background: rgb(0 0 0 / 0.55); font-size: 13px; font-weight: 500; transition: background .15s; }
+.cvd-more:hover .cvd-more-veil { background: rgb(0 0 0 / 0.45); }
+.cvd-more-n { font-size: 26px; font-weight: 700; line-height: 1; letter-spacing: -0.01em; }
+
+/* Model page: description and licence as cards */
+.cv-section--card { background: color-mix(in srgb, var(--cv-fg) 3%, transparent); border: 1px solid var(--cv-border);
+  border-radius: 12px; padding: 14px 18px 16px; gap: 12px; }
+.cv-section--card .cv-prose { color: color-mix(in srgb, var(--cv-fg) 82%, transparent); font-size: 13.5px; line-height: 1.6; }
+.cv-section--card .cv-prose a { word-break: break-all; }
+.cv-section--card .cv-prose > *:last-child { margin-bottom: 0; }
+.cv-section--card .cv-prose hr { border: 0; border-top: 1px solid var(--cv-border); margin: 12px 0; }
+/* The "+N / See all" tile only navigates: its blurred image needs no "Click to show" */
+.cvd-more .cv-thumb-veil, .cvd-more .cv-thumb-hide { display: none; }
+
+/* Discover: "Needed to run" rows */
+.cvd-needs { display: flex; flex-direction: column; gap: 8px; }
+.cvd-need { display: flex; align-items: flex-start; gap: 12px; padding: 11px 14px; border: 1px solid var(--cv-border); border-radius: 10px;
+  background: color-mix(in srgb, var(--cv-fg) 2%, transparent); cursor: pointer; transition: border-color .12s, background .12s; min-width: 0; }
+label.cvd-need:hover { border-color: color-mix(in srgb, var(--cv-fg) 22%, var(--cv-border)); }
+.cvd-need--on { border-color: color-mix(in srgb, var(--cv-primary) 55%, var(--cv-border));
+  background: color-mix(in srgb, var(--cv-primary) 7%, transparent); }
+.cvd-need--ok { cursor: default; }
+.cvd-need-mark { flex-shrink: 0; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--cv-primary); }
+span.cvd-need-mark { display: flex; align-items: center; justify-content: center; border-radius: 9999px;
+  background: color-mix(in srgb, var(--cv-success) 22%, transparent); color: var(--cv-success); }
+.cvd-need-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cvd-need-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.cvd-need-name { font-weight: 500; color: var(--cv-fg); }
+.cvd-need-kind { font-size: 10.5px; font-weight: 600; letter-spacing: .02em; padding: 1px 7px; border-radius: 9999px;
+  background: var(--cv-secondary); color: var(--cv-muted-fg); white-space: nowrap; }
+.cvd-need-file { font-family: var(--cv-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--cv-muted-fg);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cvd-need-src { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--cv-muted-fg); min-width: 0; margin-top: 2px; }
+.cvd-need-src > span + span::before { content: "·"; margin-right: 8px; }
+.cvd-need-variant { height: 24px; font-size: 11.5px; border-radius: 6px; border: 1px solid var(--cv-border); background: var(--cv-secondary);
+  color: var(--cv-fg); padding: 0 6px; max-width: 100%; }
+.cvd-need-state { flex-shrink: 0; font-size: 12px; font-weight: 600; color: var(--cv-warning); white-space: nowrap; margin-top: 1px; }
+.cvd-need-state--ok { color: var(--cv-success); }
+
+/* Discover: a search running over the results already shown */
+.cv-loadbar { height: 2px; margin: 0 16px; position: relative; overflow: hidden; border-radius: 2px; opacity: 0; transition: opacity .15s; }
+.cv-loadbar--on { opacity: 1; background: color-mix(in srgb, var(--cv-primary) 18%, transparent); }
+.cv-loadbar--on::after { content: ""; position: absolute; inset: 0; width: 35%; background: var(--cv-primary); border-radius: 2px;
+  animation: cv-loadbar 1.1s ease-in-out infinite; }
+@keyframes cv-loadbar { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+.cv-stale { opacity: .45; transition: opacity .15s; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .cv-loadbar--on::after { animation: none; width: 100%; opacity: .6; } }

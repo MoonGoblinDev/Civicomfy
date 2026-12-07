@@ -31,7 +31,9 @@ function span(item, colWidth) {
   return Math.max(1, Math.ceil((h + GAP) / (ROW + GAP)));
 }
 
-export function Masonry({ items, selectedId, onPick, onMore, hasMore, loading }) {
+/** onPick(item): select (click and arrow keys, Gallery's detail panel). onActivate(item): when set, a click or Enter
+ * opens the item instead, and arrow keys only move focus. */
+export function Masonry({ items, selectedId, onPick, onActivate = null, onHover = null, onMore, hasMore, loading }) {
   const ref = useRef(null);
   const sentinel = useRef(null);
   const { cols, colWidth } = useColumns(ref);
@@ -49,7 +51,7 @@ export function Masonry({ items, selectedId, onPick, onMore, hasMore, loading })
     e.preventDefault();
     const next = items[Math.max(0, Math.min(items.length - 1, i + step))];
     if (next) {
-      onPick(next);
+      if (!onActivate) onPick(next);
       ref.current?.querySelector(`[data-id="${next.id}"]`)?.focus();
     }
   };
@@ -59,7 +61,8 @@ export function Masonry({ items, selectedId, onPick, onMore, hasMore, loading })
       ${items.map((it, i) => html`<button type="button" role="listitem" key=${it.id} data-id=${it.id} class="cvg-tile"
           aria-current=${it.id === selectedId ? "true" : "false"} style=${`grid-row:span ${span(it, colWidth)}`}
           aria-label=${`Image by ${it.username || "unknown"}${it.base_model ? `, ${it.base_model}` : ""}${it.has_workflow ? ", has a ComfyUI workflow" : ""}`}
-          onClick=${() => onPick(it)} onKeyDown=${(e) => onKey(e, i)}>
+          onClick=${() => (onActivate || onPick)(it)} onKeyDown=${(e) => onKey(e, i)}
+          onPointerEnter=${onHover ? () => onHover(it) : undefined}>
         <${Thumb} src=${it.thumb || it.url} type=${it.type === "audio" ? "image" : it.type} nsfwLevel=${it.nsfw_level} revealKey=${`gal-${it.id}`}
           width=${450} height="100%" />
         ${it.type === "video" || it.type === "audio" || it.has_workflow ? html`<span class="cvg-tile-foot">

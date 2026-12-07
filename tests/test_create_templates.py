@@ -126,11 +126,11 @@ class MatchesOfficialTemplates(unittest.TestCase):
             ends = [int(t.value(gg, nn, "end_at_step", 8)) for gg, nn in ksa]
             self.assertIn(d["switch_at"], ends)
         else:
-            sched = list(t.nodes("Flux2Scheduler"))
+            sched = list(t.nodes("Flux2Scheduler")) or list(t.nodes("BasicScheduler"))
             guid = list(t.nodes("CFGGuider"))
             sel = list(t.nodes("KSamplerSelect"))
             self.assertTrue(sched and guid and sel)
-            vals = [(int(t.value(g, n, "steps", 0))) for g, n in sched]
+            vals = [(int(t.value(g, n, "steps", 0 if n["type"] == "Flux2Scheduler" else 1))) for g, n in sched]
             self.assertIn(d["steps"], vals)
             cfgs = [float(t.value(g, n, "cfg", 0)) for g, n in guid]
             self.assertTrue(any(abs(c - d["cfg"]) < 1e-3 for c in cfgs), cfgs)

@@ -118,9 +118,11 @@ function Nav({ current }) {
   return html`<nav class="cv-nav" aria-label="Civicomfy">
     <div class="cv-brand"><${Mark} size=${24} /><span>Civicomfy</span></div>
     ${main.map(item)}
-    ${settings.length ? html`<div class="cv-nav-group">Settings</div>${settings.map(item)}` : null}
     <span class="cv-spacer"></span>
+    ${/* Accounts opens from the account card below, so only Settings is listed, just above it. */ ""}
+    ${settings.filter((d) => d.id !== "accounts").map(item)}
     ${accountTarget ? html`<button type="button" class="cv-nav-account" onClick=${() => navigate(accountTarget)}
+        aria-current=${current === accountTarget ? "page" : undefined}
         aria-label=${user ? `Civitai account ${user.username}` : "Connect your Civitai account"}>
       <span class="cv-avatar">${user?.image ? html`<img src=${user.image} alt="" referrerpolicy="no-referrer" />`
         : user?.username ? user.username.slice(0, 1).toUpperCase() : html`<${Icon} name="user" size=${14} />`}</span>

@@ -121,6 +121,23 @@ function HfResult({ item, onOpen }) {
   </button></li>`;
 }
 
+// The last first page of results, kept in this browser: the next time Discover opens with the same search it shows
+// them at once and refreshes underneath (Civitai's search takes 1 to 5 s).
+const LAST_KEY = "civicomfy.discover.last";
+const LAST_TTL = 24 * 3600 * 1000;
+function readLast(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST_KEY) || "null");
+    return v && v.key === key && Date.now() - v.t < LAST_TTL && Array.isArray(v.items) && v.items.length ? v : null;
+  } catch (_) { return null; }
+}
+function writeLast(snapshot) {
+  try {
+    localStorage.setItem(LAST_KEY, JSON.stringify({ key: snapshot.key, source: snapshot.source, items: snapshot.items.slice(0, 48),
+      cursor: snapshot.cursor, notice: snapshot.notice, t: Date.now() }));
+  } catch (_) { /* storage full or off */ }
+}
+
 export function DiscoverSearch({ active, seed = null }) {
   const prefs = useStore((s) => s.prefs);
   const saved = store.get().ui.discover || {};
@@ -187,10 +204,12 @@ export function DiscoverSearch({ active, seed = null }) {
         return;
       }
     }
+    const last = !cursor && !force ? readLast(requestKey) : null;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     const save = saveDiscoverSnapshot(key);
     setState((s) => (cursor ? { ...s, more: true, error: null }
+      : last ? { ...last, more: false, loading: true, error: null }
       : { ...s, items: s.source === source ? s.items : [], source, cursor: null, loading: true, error: null, notice: null }));
     try {
       const data = await getJson("/civicomfy/discover/search", { ...JSON.parse(requestKey), cursor }, { signal: ctrl.signal });
@@ -211,6 +230,7 @@ export function DiscoverSearch({ active, seed = null }) {
       };
       loaded.current = snapshot;
       save(snapshot);
+      if (!cursor) writeLast(snapshot);
       setState(snapshot);
     } catch (e) {
       if (e?.name === "AbortError") return;
@@ -275,6 +295,10 @@ export function DiscoverSearch({ active, seed = null }) {
     else navigate("discover", { model: item.id, version: item.version?.id || undefined });
   };
 
+  // A new search over results already shown: they stay (dimmed) under a progress bar until the new ones arrive.
+  const refreshing = state.loading && state.items.length > 0 && state.source === source;
+  // Dimmed only when what's shown is for other filters; remembered results for this search stay bright.
+  const stale = refreshing && state.key !== requestKey;
   let body;
   if (state.source !== source || (state.loading && !state.items.length)) body = source === "hf"
     ? html`<div class="cv-hf-results" aria-busy="true" aria-label="Loading results">
@@ -342,7 +366,10 @@ export function DiscoverSearch({ active, seed = null }) {
       `}
     </div>
     ${state.notice ? html`<div style="padding:0 16px 8px"><${Callout} tone="info">${state.notice}<//></div>` : null}
-    <section ref=${resultsRef} class="cv-scroll" aria-label="Results" style="padding:4px 16px 16px">
+    <div class=${`cv-loadbar${refreshing ? " cv-loadbar--on" : ""}`} role="progressbar" aria-hidden=${refreshing ? "false" : "true"}
+      aria-label="Searching"></div>
+    <section ref=${resultsRef} class=${`cv-scroll${stale ? " cv-stale" : ""}`} aria-label="Results" aria-busy=${refreshing ? "true" : "false"}
+      style="padding:4px 16px 16px">
       ${body}
     </section>
     <${DownloadsFooter} />

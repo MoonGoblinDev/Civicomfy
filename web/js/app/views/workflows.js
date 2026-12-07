@@ -6,8 +6,8 @@ import { html, useEffect, useMemo, useState } from "../html.js";
 import { store, useStore, navigate, actions } from "../store.js";
 import { getJson, postJson, errorText } from "../api.js";
 import {
-  ViewHeader, Tabs, Button, Section, EmptyState, StatusDot, Badge, Checkbox, TextInput, Field, Callout, Spinner,
-  Skeleton, SearchInput, Icon, toast, confirm,
+  ViewHeader, Button, Section, EmptyState, StatusDot, Badge, Checkbox, TextInput, Field, Callout, Spinner,
+  Skeleton, Icon, toast, confirm,
 } from "../components/index.js";
 import { currentCanvasWorkflow, openWorkflowOnCanvas, refreshWorkflowsSidebar, workflowTabsSupported } from "../comfy.js";
 import { formatBytes, plural } from "../lib/format.js";
@@ -83,7 +83,7 @@ function WorkflowPanel({ source, mode, onRecheck }) {
   const [picks, setPicks] = useState({});
   const [wfPicks, setWfPicks] = useState({});
   const [compPicks, setCompPicks] = useState({});
-  const [subdir, setSubdir] = useState("civitai");
+  const [subdir, setSubdir] = useState(source?.source === "hf" ? "huggingface" : "civitai");
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState([]);
@@ -278,33 +278,12 @@ function WorkflowPanel({ source, mode, onRecheck }) {
   </div>`;
 }
 
-async function sourceFromLink(text) {
-  const t = text.trim();
-  if (!t) return null;
-  const r = await getJson("/civicomfy/discover/search", { q: t, limit: 1 });
-  const link = r?.link;
-  if (!link) throw new Error("Paste a Civitai model link, an AIR, or a Hugging Face link to a .json workflow.");
-  if (link.kind === "hf") {
-    if (!link.path || !/\.(json|zip)$/i.test(link.path)) throw new Error("Hugging Face workflows are .json or .zip files: link to the file itself.");
-    return { source: "hf", repo: link.repo, revision: link.revision || "main", path: link.path };
-  }
-  let vid = link.version_id;
-  if (!vid && link.model_id) {
-    const d = await getJson(`/civicomfy/discover/model/${link.model_id}`);
-    vid = d?.version?.id;
-  }
-  if (!vid) throw new Error("Couldn't find a version of that model.");
-  return { source: "civitai", model_version_id: vid };
-}
-
+// Workflows checks the workflow on the canvas. A workflow from Civitai or Hugging Face comes from Discover
+// ("Open in Workflows" on a Workflow model, or on a .json in a Hugging Face repo) and is shown here in its place.
 function Workflows({ params = {}, active }) {
-  const [tab, setTab] = useState(params.source ? "link" : "canvas");
   const [canvasSource, setCanvasSource] = useState(null);
   const [canvasError, setCanvasError] = useState(null);
-  const [link, setLink] = useState("");
   const [linkSource, setLinkSource] = useState(params.source || null);
-  const [linkError, setLinkError] = useState(null);
-  const [resolving, setResolving] = useState(false);
 
   const checkCanvas = () => {
     const wf = currentCanvasWorkflow();
@@ -318,51 +297,35 @@ function Workflows({ params = {}, active }) {
   };
   useEffect(() => {
     if (params.analyzeCanvas) {
-      setTab("canvas");
+      setLinkSource(null);
       checkCanvas();
     }
   }, [params.analyzeCanvas]);
   useEffect(() => {
-    if (params.source) {
-      setTab("link");
-      setLinkSource(params.source);
-    }
+    if (params.source) setLinkSource(params.source);
   }, [JSON.stringify(params.source || null)]);
   useEffect(() => {
-    if (active && tab === "canvas" && !canvasSource && !canvasError) checkCanvas();
-  }, [active, tab]);
+    if (active && !linkSource && !canvasSource && !canvasError) checkCanvas();
+  }, [active, linkSource]);
 
-  const resolve = async () => {
-    setResolving(true);
-    setLinkError(null);
-    try {
-      setLinkSource(await sourceFromLink(link));
-    } catch (e) {
-      setLinkError(errorText(e));
-    } finally {
-      setResolving(false);
-    }
-  };
-
+  if (linkSource) {
+    const where = linkSource.source === "hf" ? "Hugging Face" : "Civitai";
+    return html`<div class="cv-view">
+      <${ViewHeader} back=${{ label: "This canvas", onClick: () => { setLinkSource(null); checkCanvas(); } }} title=${`Workflow from ${where}`} />
+      <div class="cv-scroll"><div class="cv-body" style="max-width:980px">
+        <p class="cv-muted">Civicomfy saves it to your workflows folder and downloads the models it uses.</p>
+        <${WorkflowPanel} key=${JSON.stringify(linkSource)} source=${linkSource} mode="full" />
+      </div></div>
+    </div>`;
+  }
   const panelSource = canvasSource ? { source: "graph", workflow: canvasSource.workflow, name: canvasSource.name } : null;
   return html`<div class="cv-view">
     <${ViewHeader} title="Workflows" />
-    <div style="padding:0 24px"><${Tabs} label="Workflow source" value=${tab} onChange=${setTab}
-      tabs=${[{ id: "canvas", label: "This canvas" }, { id: "link", label: "From Civitai or Hugging Face" }]} /></div>
     <div class="cv-scroll"><div class="cv-body" style="max-width:980px">
-      ${tab === "canvas" ? html`
-        <p class="cv-muted">Every model the open workflow loads, whether it's installed, and where to get what's missing.${canvasSource ? html` Checking <span style="color:var(--cv-fg)">${canvasSource.name}</span>.` : null}</p>
-        ${canvasError ? html`<${EmptyState} icon="workflows" title=${canvasError} text="Open or build a workflow, then check it here."><${Button} icon="refresh" onClick=${checkCanvas}>Check again<//><//>`
-          : panelSource ? html`<${WorkflowPanel} key=${canvasSource._nonce} source=${panelSource} mode="canvas" onRecheck=${checkCanvas} />` : null}`
-      : html`
-        <p class="cv-muted">Paste a workflow from Civitai (a model of type Workflow) or a .json workflow on Hugging Face. Civicomfy saves it to your workflows folder and downloads the models it uses.</p>
-        <div class="cv-row">
-          <${SearchInput} value=${link} onChange=${setLink} onEnter=${resolve} placeholder="https://civitai.com/models/… or https://huggingface.co/…/workflow.json" label="Workflow link" />
-          <${Button} variant="primary" busy=${resolving} disabled=${!link.trim()} onClick=${resolve}>Read workflow<//>
-        </div>
-        ${linkError ? html`<${Callout} tone="danger">${linkError}<//>` : null}
-        ${linkSource ? html`<${WorkflowPanel} key=${JSON.stringify(linkSource)} source=${linkSource} mode="full" />`
-          : !linkError ? html`<${EmptyState} icon="workflows" title="No workflow yet" text="Paste a link above, or open a Workflow model from Discover." />` : null}`}
+      <p class="cv-muted">Every model the open workflow loads, whether it's installed, and where to get what's missing.${canvasSource ? html` Checking <span style="color:var(--cv-fg)">${canvasSource.name}</span>.` : null}
+        To get a workflow from Civitai or Hugging Face, find it in <button type="button" class="cv-textlink" onClick=${() => navigate("discover")}>Discover</button>.</p>
+      ${canvasError ? html`<${EmptyState} icon="workflows" title=${canvasError} text="Open or build a workflow, then check it here."><${Button} icon="refresh" onClick=${checkCanvas}>Check again<//><//>`
+        : panelSource ? html`<${WorkflowPanel} key=${canvasSource._nonce} source=${panelSource} mode="canvas" onRecheck=${checkCanvas} />` : null}
     </div></div>
   </div>`;
 }

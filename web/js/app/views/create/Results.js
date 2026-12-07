@@ -47,9 +47,25 @@ function Media({ job, index, size = "thumb" }) {
       <${Icon} name="box" size=${size === "thumb" ? 22 : 36} /><span class="cv-small">${(o.format || "glb").toUpperCase()} 3D model</span>
       ${size !== "thumb" ? html`<a class="cvc-lnk" href=${url} download=${o.filename}>Download ${o.filename}</a>` : null}</div>`;
   }
-  return size === "thumb"
-    ? html`<img src=${url} alt="" loading="lazy" onError=${(e) => { e.currentTarget.closest(".cvc-img")?.classList.add("cvc-img--broken"); }} />`
-    : html`<img class="cvc-lightbox" src=${url} alt=${o.filename || "Result"} />`;
+  return size === "thumb" ? html`<${RetryImg} key=${url} src=${url} />`
+    : html`<${RetryImg} key=${url} src=${url} cls="cvc-lightbox" alt=${o.filename || "Result"} />`;
+}
+
+/** An image that retries (2, 4, 8… s) when its first loads fail: a Civitai result can take a while to reach
+ * Create's cache, and its URL switches to the saved file once it's saved (the key change remounts this). */
+function RetryImg({ src, cls = "", alt = "" }) {
+  const [attempt, setAttempt] = useState(0);
+  const [broken, setBroken] = useState(false);
+  const url = attempt ? `${src}${src.includes("?") ? "&" : "?"}retry=${attempt}` : src;
+  const onError = (e) => {
+    if (attempt >= 5) {
+      setBroken(true);
+      e.currentTarget.closest(".cvc-img")?.classList.add("cvc-img--broken");
+      return;
+    }
+    setTimeout(() => setAttempt((n) => n + 1), 2000 * 2 ** attempt);
+  };
+  return broken ? null : html`<img class=${cls} src=${url} alt=${alt} loading="lazy" decoding="async" onError=${onError} />`;
 }
 
 let postDialog;
@@ -69,7 +85,6 @@ function meta(job, schema) {
     : f.width && f.height ? `${f.width}×${f.height}` : null;
   if (job.state === "done") {
     const parts = [];
-    if (job.target === "local") parts.push("Free");
     if (f.mode === "upscale") parts.push(`Upscale ${f.upscaler?.scale || 4}×`);
     else if (f.operation && f.operation !== "createImage") parts.push(OPS[f.operation]);
     const counts = {};
@@ -262,68 +277,74 @@ function Batch({ job, schema, onReuse, onRetry }) {
   const open = (i) => showDialog((close) => html`<${Lightbox} job=${job} index=${i} close=${close} onReuse=${onReuse} />`,
     { title: `${(KIND_WORD[outs[i]?.kind || "image"] || "result").replace(/^./, (c) => c.toUpperCase())} ${i + 1} of ${outs.length}`, width: 880 });
 
+  // Actions: small icon buttons; Delete is an icon on the far right, away from the rest.
+  const act = (label, icon, onClick, extra = {}) => html`<button type="button" class="cvc-act" key=${label}
+    disabled=${extra.disabled} aria-pressed=${extra.pressed} onClick=${onClick}><${Icon} name=${icon} size=${14} />${label}</button>`;
   const actions = [];
+  const reusable = !isUpscale && !isCanvas && !remoteOnly;
+  let canDelete = false;
   if (remoteOnly) {
     // Made on civitai.com (or by an earlier Civicomfy): view only.
   } else if (running) {
-    actions.push(html`<button type="button" class="cvc-act" disabled=${busy} onClick=${cancel}>Cancel</button>`);
-    if (job.state === "downloading") actions.push(html`<button type="button" class="cvc-act" onClick=${() => navigate("downloads")}>Show in Downloads</button>`);
+    actions.push(act("Cancel", "x", cancel, { disabled: busy }));
+    if (job.state === "downloading") actions.push(act("Show in Downloads", "download", () => navigate("downloads")));
   } else if (job.state === "done" && outs.length) {
     const imageIdx = outs.map((o, i) => ((o.kind || "image") === "image" ? i : -1)).filter((i) => i >= 0);
-    if (imageIdx.length) actions.push(html`<button type="button" class="cvc-act" onClick=${() => toCanvas(job, imageIdx)}>To canvas</button>`);
-    actions.push(html`<button type="button" class="cvc-act" onClick=${() => save(job)}>Save all</button>`);
-    actions.push(html`<button type="button" class="cvc-act" onClick=${() => openPost({ jobId: job.id })}>Post</button>`);
-    if (!isUpscale && imageIdx.length === outs.length) actions.push(html`<button type="button" class="cvc-act" onClick=${() => upscale(job)}>Upscale</button>`);
-    if (!isUpscale) actions.push(html`<button type="button" class="cvc-act" onClick=${() => onReuse(job)}>Reuse settings</button>`);
-    actions.push(html`<button type="button" class="cvc-act cvc-act--danger" onClick=${del}>Delete</button>`);
+    if (imageIdx.length) actions.push(act("To canvas", "workflows", () => toCanvas(job, imageIdx)));
+    actions.push(act(outs.length > 1 ? "Save all" : "Save", "download", () => save(job)));
+    actions.push(act("Post", "send", () => openPost({ jobId: job.id })));
+    if (!isUpscale && imageIdx.length === outs.length) actions.push(act("Upscale", "sparkles", () => upscale(job)));
+    if (reusable) actions.push(act("Reuse", "copy", () => onReuse(job)));
+    canDelete = true;
   } else {
-    actions.push(html`<button type="button" class="cvc-act" onClick=${() => (isUpscale
+    actions.push(act("Retry", "retry", () => (isUpscale
       ? upscale({ id: job.form.source_job }, job.form.source_indexes?.length === 1 ? job.form.source_indexes[0] : null, { target: job.target })
-      : onRetry(job))}>Retry</button>`);
-    if (!isUpscale) actions.push(html`<button type="button" class="cvc-act" onClick=${() => onReuse(job)}>Reuse settings</button>`);
-    actions.push(html`<button type="button" class="cvc-act cvc-act--danger" onClick=${del}>Delete</button>`);
+      : onRetry(job))));
+    if (reusable) actions.push(act("Reuse", "copy", () => onReuse(job)));
+    canDelete = true;
   }
   if (isCanvas && job.target === "civitai" && !remoteOnly) {
-    actions.push(html`<button type="button" class="cvc-act" aria-pressed=${showLog ? "true" : "false"}
-      onClick=${() => setShowLog(!showLog)}>${showLog ? "Hide log" : "Show log"}</button>`);
+    actions.push(act(showLog ? "Hide log" : "Show log", "file", () => setShowLog(!showLog), { pressed: showLog ? "true" : "false" }));
   }
-  if (isCanvas || remoteOnly) {
-    // Reuse settings doesn't apply to canvas runs or to runs made elsewhere.
-    const i = actions.findIndex((a) => String(a?.props?.children || "").includes("Reuse"));
-    if (i >= 0) actions.splice(i, 1);
-  }
+  const prompt = isUpscale ? `Upscale ${job.form?.upscaler?.scale || 4}× (${job.form?.upscaler?.name || "upscaler"})${job.form?.prompt ? ` · ${job.form.prompt}` : ""}`
+    : isCanvas ? `Canvas workflow: ${job.form?.name || "workflow"}`
+    : (typeof job.form?.prompt === "string" && job.form.prompt) || "(no prompt)";
+  // Images keep their shape: a portrait stays a portrait instead of a cropped square.
+  const ratio = (o) => (o.width && o.height ? `${o.width} / ${o.height}` : "1 / 1");
 
   return html`<article class="cvc-batch" aria-label=${`${st.label}: ${job.form?.prompt || ""}`}>
-    <div class="cvc-row cvc-batch-head">
-      <span class="cvc-dot" style=${`width:8px;height:8px;background:${COLOR[st.tone]}`}></span>
-      <span class="cvc-batch-state" style=${`color:${COLOR[st.tone]}`}>${st.label}</span>
-      <span class="cv-small cv-muted cvc-ell" title=${meta(job, schema)}>${meta(job, schema)}</span>
-      <span class="cvc-where">${job.target === "local" ? "This machine" : "Civitai"}</span>
-      <span class="cv-small cv-muted" style="white-space:nowrap">${timeAgo(job.created_at)}</span>
+    <div class="cvc-batch-head">
+      <span class=${`cvc-pill-state cvc-pill-state--${st.tone}`}><span class="cvc-dot"></span>${st.label}</span>
+      <span class="cvc-where">${job.target === "local" ? html`<${Icon} name="cpu" size=${12} />Local` : html`<${Icon} name="zap" size=${12} />Civitai`}</span>
+      <span class="cvc-batch-meta cvc-ell" title=${meta(job, schema)}>${meta(job, schema)}</span>
+      <span class="cvc-batch-time">${timeAgo(job.created_at)}</span>
     </div>
-    <span class="cv-muted cv-ellipsis" title=${job.form?.prompt}>${isUpscale ? `Upscale ${job.form?.upscaler?.scale || 4}× (${job.form?.upscaler?.name || "upscaler"})${job.form?.prompt ? ` · ${job.form.prompt}` : ""}`
-      : isCanvas ? `Canvas workflow: ${job.form?.name || "workflow"}`
-      : (typeof job.form?.prompt === "string" && job.form.prompt) || "(no prompt)"}</span>
+    <div class="cvc-batch-body">
+    <p class="cvc-batch-prompt" title=${prompt}>${prompt}</p>
     ${running ? html`<${ProgressBar} value=${progressValue(job)} thin label=${job.progress?.label || st.label} />` : null}
     ${job.state === "failed" && job.error?.fix ? html`<span class="cvc-err"><b>Fix:</b> ${job.error.fix}</span>` : null}
     ${job.state === "failed" && job.error?.details?.length ? html`<span class="cvc-err">${job.error.details.join(" · ")}</span>` : null}
-    ${outs.length || showSlots ? html`<div class="cvc-imgs">
-      ${outs.map((o, i) => o.available === false || o.blocked ? html`<div class="cvc-img cvc-img--ph cvc-img--note" key=${o.filename || o.url || i}>
-          <span>${o.blocked ? "Blocked by Civitai" : "Civitai didn't release this image"}</span></div>`
-        : html`<div class=${`cvc-img cvc-img--${o.kind || "image"}`} key=${o.filename || o.url || i}>
+    ${outs.length || showSlots ? html`<div class=${`cvc-imgs ${outs.length + (showSlots ? qty - outs.length : 0) === 1 ? "cvc-imgs--one" : ""}`}>
+      ${outs.map((o, i) => o.available === false || o.blocked ? html`<div class="cvc-img cvc-img--ph cvc-img--note" style=${`aspect-ratio:${ratio(o)}`} key=${o.filename || o.url || i}>
+          ${o.blocked ? html`<span>Blocked by Civitai</span>` : running ? html`<${Spinner} label="Civitai is preparing this image" />`
+            : html`<span>Civitai didn't release this image</span>`}</div>`
+        : html`<div class=${`cvc-img cvc-img--${o.kind || "image"}`} style=${(o.kind || "image") === "audio" ? "" : `aspect-ratio:${ratio(o)}`} key=${o.filename || o.url || i}>
         ${(o.kind || "image") === "audio" ? html`<${Media} job=${job} index=${i} />`
           : html`<button type="button" style="all:unset;display:block;width:100%;height:100%;cursor:zoom-in"
           aria-label=${`Open ${KIND_WORD[o.kind || "image"] || "result"} ${i + 1}`} onClick=${() => open(i)}><${Media} job=${job} index=${i} /></button>`}
         ${job.state === "done" && !remoteOnly ? html`<span class="cvc-img-acts">
-          ${(o.kind || "image") === "image" ? html`<button type="button" class="cvc-img-act" onClick=${() => toCanvas(job, [i])}>To canvas</button>` : null}
-          <button type="button" class="cvc-img-act" onClick=${() => save(job, i)}>Save</button>
-          <button type="button" class="cvc-img-act" onClick=${() => openPost({ jobId: job.id, index: i })}>Post</button>
+          ${(o.kind || "image") === "image" ? html`<button type="button" class="cvc-img-act" title="To canvas" aria-label="To canvas" onClick=${() => toCanvas(job, [i])}><${Icon} name="workflows" size=${14} /></button>` : null}
+          <button type="button" class="cvc-img-act" title="Save" aria-label="Save" onClick=${() => save(job, i)}><${Icon} name="download" size=${14} /></button>
+          <button type="button" class="cvc-img-act" title="Post" aria-label="Post" onClick=${() => openPost({ jobId: job.id, index: i })}><${Icon} name="send" size=${14} /></button>
         </span>` : null}
       </div>`)}
-      ${showSlots ? Array.from({ length: Math.min(4, qty - outs.length) }, (_, i) => html`<div class="cvc-img cvc-img--ph" key=${`ph${i}`}></div>`) : null}
+      ${showSlots ? Array.from({ length: Math.min(4, qty - outs.length) }, (_, i) => html`<div class="cvc-img cvc-img--ph" style=${`aspect-ratio:${job.form?.width || 1} / ${job.form?.height || 1}`} key=${`ph${i}`}></div>`) : null}
     </div>` : null}
     ${showLog ? html`<${TraceLog} job=${job} />` : null}
-    ${actions.length ? html`<div class="cvc-acts">${actions}</div>` : null}
+    </div>
+    ${actions.length || canDelete ? html`<div class="cvc-acts">${actions}<span class="cv-spacer"></span>
+      ${canDelete ? html`<button type="button" class="cvc-act cvc-act--icon cvc-act--danger" title="Delete" aria-label="Delete" onClick=${del}><${Icon} name="trash" size=${14} /></button>` : null}
+    </div>` : null}
   </article>`;
 }
 
@@ -382,9 +403,9 @@ export function Results({ schema, jobs, jobsError, onReuse, onRetry }) {
         trigger=${(o, toggle) => html`<button type="button" class="cvc-pill" aria-haspopup="menu" aria-expanded=${o ? "true" : "false"}
           onClick=${toggle}>${order === "newest" ? "Newest" : "Oldest"} ▾</button>`} />
       <${MenuTrigger} label="Filters" align="end" items=${[{ value: "all", label: "Everywhere", checked: where === "all" },
-        { value: "local", label: "This machine", checked: where === "local" }, { value: "civitai", label: "Civitai", checked: where === "civitai" }]}
+        { value: "local", label: "Local", checked: where === "local" }, { value: "civitai", label: "Civitai", checked: where === "civitai" }]}
         onSelect=${setWhere} trigger=${(o, toggle) => html`<button type="button" class="cvc-pill" aria-haspopup="menu"
-          aria-expanded=${o ? "true" : "false"} onClick=${toggle}>${where === "all" ? "Filters" : where === "local" ? "This machine" : "Civitai"} ▾</button>`} />
+          aria-expanded=${o ? "true" : "false"} onClick=${toggle}>${where === "all" ? "Filters" : where === "local" ? "Local" : "Civitai"} ▾</button>`} />
     </header>
     <div class="cvc-results">
       ${jobsError ? html`<${Callout} tone="danger" title="Couldn't load the queue">${errorText(jobsError)}<//>` : null}

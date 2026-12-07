@@ -61,6 +61,9 @@ class Env:
         self._versions: Dict[int, dict] = {}
 
     # --- Civitai -------------------------------------------------------------------------------
+    async def can_generate(self, version_id: int) -> Optional[bool]:
+        return await asyncio.to_thread(_can_generate, int(version_id), self._key())
+
     async def version_info(self, version_id: int) -> Optional[dict]:
         return await asyncio.to_thread(_cached_version, int(version_id), self._key())
 
@@ -161,6 +164,51 @@ def _cached_version(version_id: int, key: Optional[str]) -> Optional[dict]:
     if isinstance(data, dict) and not data.get("error"):
         _VERSION_CACHE[ck] = (time.time(), data)
     return data
+
+
+_GEN_CACHE: Dict[int, tuple] = {}
+_GEN_TTL = 900.0
+
+
+def _can_generate(version_id: int, key: Optional[str]) -> Optional[bool]:
+    """Civitai's own canGenerate for a version (GET /api/generation/data?type=modelVersion): whether its creator lets
+    Civitai's generator use it. Cached 15 min. None when Civitai couldn't say (then the run's estimate decides)."""
+    hit = _GEN_CACHE.get(version_id)
+    if hit and time.time() - hit[0] < _GEN_TTL:
+        return hit[1]
+    try:
+        import requests
+        from ..api.civitai import USER_AGENT
+        headers = {"User-Agent": USER_AGENT, **({"Authorization": f"Bearer {key}"} if key else {})}
+        r = requests.get("https://civitai.com/api/generation/data", params={"type": "modelVersion", "id": version_id},
+                         headers=headers, timeout=(5, 15))
+        if not r.ok:
+            return None
+        res = next((x for x in (r.json() or {}).get("resources") or [] if x.get("id") == version_id), None)
+        val = None if res is None or res.get("canGenerate") is None else bool(res["canGenerate"])
+    except Exception:
+        return None
+    _GEN_CACHE[version_id] = (time.time(), val)
+    return val
+
+
+async def civitai_refusals(form: dict, env: "Env") -> List[dict]:
+    """The Civitai-picked model and resources Civitai's generator won't run: [{version_id, name, kind}]."""
+    picks = []
+    m = form.get("model") if isinstance(form.get("model"), dict) else {}
+    if m.get("source") == "civitai" and m.get("version_id"):
+        picks.append({"version_id": int(m["version_id"]), "name": m.get("name") or "The model", "kind": "model"})
+    for r in form.get("resources") or []:
+        if r.get("version_id"):
+            picks.append({"version_id": int(r["version_id"]), "name": r.get("name") or "A resource",
+                          "kind": r.get("type") or "lora"})
+    if not picks:
+        return []
+    check = getattr(env, "can_generate", None)
+    if check is None:  # test environments: nothing to ask
+        return []
+    vals = await asyncio.gather(*[check(p["version_id"]) for p in picks])
+    return [p for p, ok in zip(picks, vals) if ok is False]
 
 
 def loader_name(folder: str, path: str) -> Optional[str]:
@@ -451,6 +499,14 @@ async def resolve(raw_form: dict, target: str = "local", env: Optional[Env] = No
     support = F.target_support(form, version_info, family_class)
     local_ok, local_why = support["local"]
     civ_ok, civ_why = support["civitai"]
+    refused = await civitai_refusals(form, env) if civ_ok else []
+    if refused:
+        names = [p["name"] for p in refused]
+        listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+        civ_ok = False
+        civ_why = (f"Civitai's generator can't use {listed}: "
+                   f"{'its creator hasn' if len(names) == 1 else 'their creators haven'}'t enabled on-site generation. "
+                   "This can only run locally.")
 
     # ---------------- machine checks (local) ----------------
     download = [f for f in files if f["state"] == "download"]
@@ -546,6 +602,7 @@ async def resolve(raw_form: dict, target: str = "local", env: Optional[Env] = No
         "blockers": blockers,
         "warnings": warnings,
         "can_run": {"local": bool(local_can), "civitai": bool(civ_can), "why": why},
+        "civitai_refused": [p["version_id"] for p in refused],
         "form": form,
         "plan": _plan_for_build(plan) if graph_ok else None,
         "downloads": [f["download"] for f in files if f["state"] == "download" and f.get("download")],
@@ -819,8 +876,13 @@ def _recipe_for(eco: dict, form: dict, version_name: str, filename: str) -> Opti
         return "flux2_klein_4b_base" if "base" in text else "flux2_klein_4b"
     if eco["id"] == "z_image":
         return "z_image_base" if ("base" in text and "turbo" not in text) else "z_image_turbo"
+    if eco["id"] == "ernie":
+        return "ernie_turbo" if "turbo" in text else "ernie"
     if eco["id"] == "qwen_image":
         return "qwen_image_edit" if form.get("operation") == "editImage" else "qwen_image"
+    from . import templates_2026 as T26
+    if eco["id"] in T26.ECO_RECIPES:
+        return T26.recipe_for(eco["id"], text)
     return eco["id"] if eco["local"] == "template" else "sd"
 
 

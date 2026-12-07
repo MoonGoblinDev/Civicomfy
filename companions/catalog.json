@@ -11396,7 +11396,7 @@
      "key": "gemma4_e4b",
      "note": "",
      "prefer": [],
-     "required": true,
+     "required": false,
      "unless": [],
      "when": []
     }
@@ -11602,6 +11602,21 @@
       "revision": "main",
       "type": "hf"
      }
+    },
+    {
+     "default": false,
+     "filename": "hunyuan3d-dit-v2-mini_fp16.safetensors",
+     "folder": "checkpoints",
+     "id": "main:hunyuan3d:hunyuan3d-dit-v2-mini_fp16.safetensors",
+     "precision": "fp16",
+     "sha256": "3cc66f3bea33e4062b7dbc875ffe1d70c4888914aec3e91b60f94e9bd01b522b",
+     "size": 3819958234,
+     "source": {
+      "path": "hunyuan3d-dit-v2-mini/model.fp16.safetensors",
+      "repo": "tencent/Hunyuan3D-2mini",
+      "revision": "main",
+      "type": "hf"
+     }
     }
    ],
    "notes": "Image-to-3D checkpoints (ImageOnlyCheckpointLoader); self-contained.",
@@ -11613,7 +11628,8 @@
     "Comfy-Org/Hunyuan-3D-2.0",
     "Comfy-Org/Hunyuan-3D-2.1",
     "Comfy-Org/hunyuan3D_2.0_repackaged",
-    "Comfy-Org/hunyuan3D_2.1_repackaged"
+    "Comfy-Org/hunyuan3D_2.1_repackaged",
+    "tencent/Hunyuan3D-2mini"
    ],
    "self_contained": true
   },
@@ -16945,6 +16961,66 @@
       "revision": "main",
       "type": "hf"
      }
+    },
+    {
+     "default": false,
+     "filename": "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors",
+     "folder": "upscale_models",
+     "id": "main:upscaler:2x-AnimeSharpV4_Fast_RCAN_PU.safetensors",
+     "precision": "default",
+     "sha256": "b641c9eb10b43f26538177aa8f0fef8b9fc2a153afd1431d0a062a84c49ce6d0",
+     "size": 31359158,
+     "source": {
+      "path": "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors",
+      "repo": "Kim2091/2x-AnimeSharpV4",
+      "revision": "main",
+      "type": "hf"
+     }
+    },
+    {
+     "default": false,
+     "filename": "2x-AnimeSharpV4_RCAN.safetensors",
+     "folder": "upscale_models",
+     "id": "main:upscaler:2x-AnimeSharpV4_RCAN.safetensors",
+     "precision": "default",
+     "sha256": "6470bb91d6622d6acdff81132c1a8615b961b919ce2b9a01ce993378500cfbe1",
+     "size": 31053198,
+     "source": {
+      "path": "2x-AnimeSharpV4_RCAN.safetensors",
+      "repo": "Kim2091/2x-AnimeSharpV4",
+      "revision": "main",
+      "type": "hf"
+     }
+    },
+    {
+     "default": false,
+     "filename": "RealESRGAN_x4plus_anime_6B.pth",
+     "folder": "upscale_models",
+     "id": "main:upscaler:RealESRGAN_x4plus_anime_6B.pth",
+     "precision": "default",
+     "sha256": "f872d837d3c90ed2e05227bed711af5671a6fd1c9f7d7e91c911a61f155e99da",
+     "size": 17938799,
+     "source": {
+      "path": "RealESRGAN_x4plus_anime_6B.pth",
+      "repo": "amd/realesrgan-x4plus-anime-6b",
+      "revision": "main",
+      "type": "hf"
+     }
+    },
+    {
+     "default": false,
+     "filename": "4x_foolhardy_Remacri.pth",
+     "folder": "upscale_models",
+     "id": "main:upscaler:4x_foolhardy_Remacri.pth",
+     "precision": "default",
+     "sha256": "e1a73bd89c2da1ae494774746398689048b5a892bd9653e146713f9df8bca86a",
+     "size": 67025055,
+     "source": {
+      "path": "4x_foolhardy_Remacri.pth",
+      "repo": "FacehugmanIII/4x_foolhardy_Remacri",
+      "revision": "main",
+      "type": "hf"
+     }
     }
    ],
    "notes": "Pixel-space upscale models (UpscaleModelLoader); nothing else is needed.",
@@ -16954,7 +17030,10 @@
    ],
    "repos": [
     "Comfy-Org/Real-ESRGAN",
-    "Comfy-Org/Real-ESRGAN_repackaged"
+    "Comfy-Org/Real-ESRGAN_repackaged",
+    "FacehugmanIII/4x_foolhardy_Remacri",
+    "Kim2091/2x-AnimeSharpV4",
+    "amd/realesrgan-x4plus-anime-6b"
    ],
    "self_contained": true
   },
@@ -18414,6 +18493,27 @@
   "polygen"
  ],
  "files": {
+  "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors": [
+   {
+    "component_key": null,
+    "family": "upscaler",
+    "role": "main"
+   }
+  ],
+  "2x-AnimeSharpV4_RCAN.safetensors": [
+   {
+    "component_key": null,
+    "family": "upscaler",
+    "role": "main"
+   }
+  ],
+  "4x_foolhardy_Remacri.pth": [
+   {
+    "component_key": null,
+    "family": "upscaler",
+    "role": "main"
+   }
+  ],
   "Chroma1-HD-fp8mixed.safetensors": [
    {
     "component_key": null,
@@ -18585,6 +18685,13 @@
     "component_key": "real_esrgan_x4",
     "family": "z_image",
     "role": "companion"
+   }
+  ],
+  "RealESRGAN_x4plus_anime_6B.pth": [
+   {
+    "component_key": null,
+    "family": "upscaler",
+    "role": "main"
    }
   ],
   "Wan21-WanMove_fp8_scaled_e4m3fn_KJ.safetensors": [
@@ -19919,6 +20026,13 @@
    {
     "component_key": null,
     "family": "humo",
+    "role": "main"
+   }
+  ],
+  "hunyuan3d-dit-v2-mini_fp16.safetensors": [
+   {
+    "component_key": null,
+    "family": "hunyuan3d",
     "role": "main"
    }
   ],

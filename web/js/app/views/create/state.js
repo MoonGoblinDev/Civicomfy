@@ -38,6 +38,42 @@ export function ecoOf(schema, id) {
   return list.find((e) => e.id === id) || list.find((e) => e.id === schema?.default_ecosystem) || list[0] || null;
 }
 
+/** The controls for this ecosystem, model version and target: create/form.py controls_for, mirrored. Overrides are
+ * {all, local, civitai} on the ecosystem, the built-in model, or eco.model_control_overrides (version id, base model,
+ * a word in the version name, "*"). negative: "cfg>1" shows the negative prompt only above CFG 1. */
+export function controlsFor(eco, form, target) {
+  const c = { ...(eco?.controls || {}) };
+  const model = form?.model;
+  let bm = builtinOf(eco, model);
+  if (!bm && model?.version_id != null) bm = (eco?.builtin_models || []).find((b) => b.civitai_version === model.version_id) || null;
+  let mo = bm ? bm.control_overrides || {} : {};
+  if (!bm && model) {
+    const table = eco?.model_control_overrides || {};
+    const name = String(model.version_name || model.name || model.filename || "").toLowerCase();
+    mo = table[String(model.version_id)] || table[model.base_model || ""]
+      || Object.entries(table).find(([k]) => k !== "*" && !/^\d+$/.test(k) && name.includes(k.toLowerCase()))?.[1]
+      || table["*"] || {};
+  }
+  for (const ov of [eco?.control_overrides || {}, mo]) Object.assign(c, ov.all || {}, ov[target] || {});
+  if (c.negative === "cfg>1") c.negative = Number(form?.cfg_scale) > 1;
+  return c;
+}
+
+/** A model's note for this target: eco.notes plus notes_local or notes_civitai. */
+export function notesFor(eco, target) {
+  return [eco?.notes, target === "civitai" ? eco?.notes_civitai : eco?.notes_local].filter(Boolean).join(" ");
+}
+
+/** Resources Civitai's generator refused ("<model> - <version> is not enabled for generation"), for the session. */
+const refusedOnCivitai = new Set();
+export function noteRefused(name) { if (name) refusedOnCivitai.add(String(name).trim().toLowerCase()); }
+export function isRefused(r) {
+  if (!r?.name || !refusedOnCivitai.size) return false;
+  const full = `${r.name}${r.version_name ? ` - ${r.version_name}` : ""}`.trim().toLowerCase();
+  return refusedOnCivitai.has(full) || [...refusedOnCivitai].some((n) => n.startsWith(`${String(r.name).trim().toLowerCase()} - `)
+    && (!r.version_name || n.endsWith(` - ${String(r.version_name).trim().toLowerCase()}`)));
+}
+
 export function builtinOf(eco, model) {
   if (!eco || !model || model.source !== "builtin") return null;
   return (eco.builtin_models || []).find((m) => m.id === model.id) || null;
@@ -222,7 +258,9 @@ export function outputUrl(job, index, { preview = false } = {}) {
   const o = (job.outputs || [])[index];
   if (!o) return "";
   if (job.remote_only) return o.thumb && preview ? o.thumb : o.url || "";
-  if (COMFY_TYPES.includes(o.type) && !o.saved) return viewUrl(o, { preview });
+  // Saved (a Civitai result once it's in output/civicomfy): ComfyUI's own /view, the file the Assets tab shows.
+  if (o.saved?.filename && COMFY_TYPES.includes(o.saved.type || "output")) return viewUrl(o.saved, { preview });
+  if (COMFY_TYPES.includes(o.type)) return viewUrl(o, { preview });
   return api.apiURL(`/civicomfy/create/jobs/${encodeURIComponent(job.id)}/outputs/${index}`);
 }
 

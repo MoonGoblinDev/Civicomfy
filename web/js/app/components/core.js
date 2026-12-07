@@ -170,6 +170,6 @@ export function ViewHeader({ back: backTo = null, title = null, actions: right =
     ${title ? html`<h1 class="cv-ellipsis">${title}</h1>` : null}
     ${children}
     ${right ? html`<span class="cv-spacer"></span>${right}` : (children ? null : html`<span class="cv-spacer"></span>`)}
-    <${IconButton} icon="x" label="Close Civicomfy" onClick=${() => actions.close()} />
+    <span class="cv-header-close"><${IconButton} icon="x" label="Close Civicomfy" onClick=${() => actions.close()} /></span>
   </header>`;
 }

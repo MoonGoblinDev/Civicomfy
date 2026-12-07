@@ -7,7 +7,7 @@ import { Model3DTile } from "../../../components/model3d.js";
 import { Field } from "./generic.js";
 import { modeEcosystem } from "./index.js";
 import { pickImage } from "../Picker.js";
-import { viewUrl, localRef, outputUrl } from "../state.js";
+import { viewUrl, localRef, outputUrl, notesFor } from "../state.js";
 import { postJson } from "../../../api.js";
 import { MenuTrigger } from "../Generator.js";
 
@@ -119,7 +119,7 @@ function Panel({ schema, mode, form, setForm, target, resolved }) {
           trigger=${(open, toggle) => html`<button type="button" class="cvc-lnk" aria-haspopup="menu" aria-expanded=${open ? "true" : "false"}
             onClick=${toggle}>Change ▾</button>`} />` : null}
       </div>
-      ${eco.notes ? html`<div class="cvc-hint" style="padding:8px 12px 10px">${eco.notes}</div>` : null}
+      ${notesFor(eco, target) ? html`<div class="cvc-hint" style="padding:8px 12px 10px">${notesFor(eco, target)}</div>` : null}
     </div>
 
     ${op === "text_to_3d" ? F(fields.prompt) : op === "multiview_to_3d" ? html`<div class="cvc-sec">

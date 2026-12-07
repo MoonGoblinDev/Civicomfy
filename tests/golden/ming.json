@@ -1,0 +1,145 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "ming_image_0.2_design_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "5",
+    0
+   ],
+   "latent_image": [
+    "7",
+    0
+   ],
+   "noise": [
+    "8",
+    0
+   ],
+   "sampler": [
+    "9",
+    0
+   ],
+   "sigmas": [
+    "6",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "ming_image_vae_bf16.safetensors"
+  }
+ },
+ "12": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "10",
+    0
+   ],
+   "vae": [
+    "11",
+    0
+   ]
+  }
+ },
+ "13": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "12",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "ModelSamplingFlux",
+  "inputs": {
+   "base_shift": 0.5,
+   "height": 1024,
+   "max_shift": 1.15,
+   "model": [
+    "1",
+    0
+   ],
+   "width": 1024
+  }
+ },
+ "3": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
+   "device": "default",
+   "type": "qwen_image"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "3",
+    0
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "5": {
+  "class_type": "BasicGuider",
+  "inputs": {
+   "conditioning": [
+    "4",
+    0
+   ],
+   "model": [
+    "2",
+    0
+   ]
+  }
+ },
+ "6": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "2",
+    0
+   ],
+   "scheduler": "simple",
+   "steps": 12
+  }
+ },
+ "7": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ },
+ "8": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 1234
+  }
+ },
+ "9": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ }
+}

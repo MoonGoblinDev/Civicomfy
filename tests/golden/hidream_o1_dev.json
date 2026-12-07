@@ -1,0 +1,130 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "hidream_o1_image_dev_fp8_scaled.safetensors"
+  }
+ },
+ "10": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "9",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "ModelNoiseScale",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "noise_scale": 7.6
+  }
+ },
+ "3": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "1",
+    1
+   ],
+   "text": ""
+  }
+ },
+ "5": {
+  "class_type": "EmptyHiDreamO1LatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ },
+ "6": {
+  "class_type": "SamplerLCM",
+  "inputs": {
+   "noise_clip_std": 2.5,
+   "s_noise": 1.0,
+   "s_noise_end": 1.0
+  }
+ },
+ "7": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "2",
+    0
+   ],
+   "scheduler": "normal",
+   "steps": 28
+  }
+ },
+ "8": {
+  "class_type": "SamplerCustom",
+  "inputs": {
+   "add_noise": true,
+   "cfg": 1.0,
+   "latent_image": [
+    "5",
+    0
+   ],
+   "model": [
+    "2",
+    0
+   ],
+   "negative": [
+    "4",
+    0
+   ],
+   "noise_seed": 1234,
+   "positive": [
+    "3",
+    0
+   ],
+   "sampler": [
+    "6",
+    0
+   ],
+   "sigmas": [
+    "7",
+    0
+   ]
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ }
+}

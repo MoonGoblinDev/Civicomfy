@@ -121,21 +121,51 @@ class KeyTestBase(unittest.TestCase):
         self.session = FakeSession()
         p3 = mock.patch.object(K, "_session", side_effect=lambda: self.session)
         p4 = mock.patch.dict(os.environ, {}, clear=False)
-        for p in (p1, p2, p3, p4):
+        p5 = mock.patch.object(folder_paths, "get_system_user_directory",
+                               side_effect=lambda n="system": os.path.join(self.users_root, f"__{n}"))
+        K._moved.clear()
+        for p in (p1, p2, p3, p4, p5):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop("CIVITAI_API_KEY", None)
-        os.environ.pop("CIVICOMFY_ALLOW_REMOTE_SPENDING", None)
         K._env_checks.clear()
 
 
 # --------------------------------------------------------------------------------------------------------------
 # store
 # --------------------------------------------------------------------------------------------------------------
+class SecretsNotServed(KeyTestBase):
+    """ComfyUI's /api/userdata serves user/<user>/ to any browser: the key and the HF token must live in the System
+    User folder user/__civicomfy/<user>/, which ComfyUI never serves."""
+
+    def test_key_lives_in_the_private_folder(self):
+        K.save_key(None, KEY)
+        path = K.credentials_path(None)
+        self.assertEqual(path, os.path.join(self.users_root, "__civicomfy", "default", "credentials.json"))
+        self.assertFalse(os.path.exists(os.path.join(self.users_root, "default", "civicomfy", "credentials.json")))
+
+    def test_old_files_move_out_of_the_served_folder(self):
+        old = os.path.join(self.users_root, "default", "civicomfy")
+        os.makedirs(old)
+        with open(os.path.join(old, "credentials.json"), "w") as fh:
+            json.dump({"key": KEY}, fh)
+        with open(os.path.join(old, "hf_token.json"), "w") as fh:
+            json.dump({"token": "hf_abcdefghijklmnop"}, fh)
+        d = K.credentials_dir(None)
+        self.assertEqual(K._read_json(os.path.join(d, "credentials.json")).get("key"), KEY)
+        self.assertEqual(K._read_json(os.path.join(d, "hf_token.json")).get("token"), "hf_abcdefghijklmnop")
+        self.assertFalse(os.path.exists(old))  # the served copies are gone
+        self.assertEqual(oct(os.stat(os.path.join(d, "credentials.json")).st_mode & 0o777), "0o600")
+
+    def test_no_folder_for_odd_users(self):
+        with mock.patch.object(K, "_user_id", return_value="__system"):
+            self.assertIsNone(K.credentials_dir(None))
+
+
 class StoreTests(KeyTestBase):
     def test_save_writes_owner_only_file_in_user_dir(self):
         st = K.save_key(None, "  " + KEY + "\n")
-        path = os.path.join(self.users_root, "default", "civicomfy", "credentials.json")
+        path = os.path.join(self.users_root, "__civicomfy", "default", "credentials.json")
         self.assertTrue(os.path.isfile(path))
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
@@ -388,7 +418,8 @@ class SpendingTests(KeyTestBase):
 
     def test_defaults(self):
         s = K.get_spending()
-        self.assertEqual((s["confirm_over"], s["daily_cap"], s["allow_remote"], s["spent_today"]), (50, 500, False, 0))
+        self.assertEqual((s["confirm_over"], s["daily_cap"], s["spent_today"]), (50, 500, 0))
+        self.assertNotIn("allow_remote", s)
 
     def test_under_threshold_passes(self):
         K.check_spend(_req(), 10)
@@ -436,32 +467,21 @@ class SpendingTests(KeyTestBase):
             K.check_spend(_req(), 1)
 
     def test_set_spending_validates_and_persists(self):
-        s = K.set_spending({"confirm_over": "75", "daily_cap": 1000, "allow_remote": True})
-        self.assertEqual((s["confirm_over"], s["daily_cap"], s["allow_remote"]), (75, 1000, True))
+        s = K.set_spending({"confirm_over": "75", "daily_cap": 1000, "allow_remote": True})  # an old beta field: ignored
+        self.assertEqual((s["confirm_over"], s["daily_cap"]), (75, 1000))
         with open(K.SPENDING_FILE) as fh:
             self.assertEqual(json.load(fh)["daily_cap"], 1000)
         for bad in (-1, "abc", True, float("nan")):
             with self.assertRaises(ValueError):
                 K.set_spending({"daily_cap": bad})
 
-    def test_remote_client_refused_unless_allowed(self):
-        lan = _req("192.168.1.20")
-        with self.assertRaises(K.SpendRefused) as cm:
-            K.check_spend(lan, 1)
-        self.assertEqual(cm.exception.reason, "remote_client")
-        with self.assertRaises(K.SpendRefused):
-            K.require_writes_allowed(lan)
-        with self.assertRaises(K.RemoteRefused):
-            K.require_settings_change_allowed(lan)
-        K.set_spending({"allow_remote": True})
-        K.check_spend(lan, 1)
-        K.require_writes_allowed(lan)
-        K.require_settings_change_allowed(lan)
-
-    def test_env_allows_remote(self):
-        os.environ["CIVICOMFY_ALLOW_REMOTE_SPENDING"] = "1"
-        K.check_spend(_req("10.0.0.5"), 1)
-        self.assertTrue(K.get_spending()["allow_remote_forced"])
+    def test_any_computer_may_spend_and_post(self):
+        """A cloud pod is used through its web link: other computers are the owner. The key's own permissions on
+        Civitai and these limits decide what's spent, not where the browser is."""
+        for where in (_req("192.168.1.20"), _req("10.0.0.5"), _req("127.0.0.1", {"X-Forwarded-For": "203.0.113.9"})):
+            K.check_spend(where, 1)
+            K.require_writes_allowed(where)
+        self.assertFalse(hasattr(K, "require_settings_change_allowed"))
 
     def test_no_key(self):
         K.remove_key(None)
@@ -471,16 +491,6 @@ class SpendingTests(KeyTestBase):
         with self.assertRaises(K.SpendRefused) as cm:
             K.require_writes_allowed(_req())
         self.assertEqual(cm.exception.reason, "no_key")
-
-    def test_is_loopback(self):
-        self.assertTrue(K.is_loopback(_req("127.0.0.1")))
-        self.assertTrue(K.is_loopback(_req("::1")))
-        self.assertTrue(K.is_loopback(_req("::ffff:127.0.0.1")))
-        self.assertTrue(K.is_loopback(_req("127.0.0.53")))
-        self.assertFalse(K.is_loopback(_req("192.168.1.2")))
-        self.assertFalse(K.is_loopback(_req("")))
-        self.assertFalse(K.is_loopback(_req("127.0.0.1", {"X-Forwarded-For": "203.0.113.9"})))
-        self.assertTrue(K.is_loopback(None))
 
     def test_refusal_to_dict(self):
         try:
@@ -548,18 +558,16 @@ class RouteTests(KeyTestBase, unittest.IsolatedAsyncioTestCase):
         r = await self.client.get("/civicomfy/settings/spending")
         self.assertEqual((await r.json())["confirm_over"], 20)
 
-    async def test_remote_cannot_change_key_or_limits(self):
-        r = await self.client.get("/civicomfy/auth/status")
-        self.assertEqual(((await r.json())["is_local"], (await r.json())["can_change"]), (True, True))
-        with mock.patch.object(K, "is_loopback", return_value=False):
-            r = await self.client.get("/civicomfy/auth/status")
-            self.assertFalse((await r.json())["can_change"])
-            r = await self.client.post("/civicomfy/auth/key", json={"key": KEY})
-            self.assertEqual(r.status, 403)
-            self.assertEqual((await r.json())["code"], "remote_client")
-            r = await self.client.post("/civicomfy/settings/spending", json={"allow_remote": True})
-            self.assertEqual(r.status, 403)
-            self.assertFalse(K.get_spending()["allow_remote"])
+    async def test_key_and_limits_from_another_computer(self):
+        """Through a proxy (RunPod's link) the key and the limits can be set like on the computer itself."""
+        r = await self.client.post("/civicomfy/settings/spending", json={"daily_cap": 77},
+                                   headers={"X-Forwarded-For": "203.0.113.9"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(K.get_spending()["daily_cap"], 77)
+        r = await self.client.get("/civicomfy/auth/status", headers={"X-Forwarded-For": "203.0.113.9"})
+        body = await r.json()
+        self.assertNotIn("can_change", body)
+        self.assertNotIn("key", body)
 
     async def test_buzz_hidden_without_key(self):
         r = await self.client.get("/civicomfy/account/buzz")

@@ -17,9 +17,13 @@ GET /civicomfy/gallery/image/{id}/workflow    -> {"workflow": <UI graph>} or {"p
 """
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
+import re
+import unicodedata
+import urllib.parse
 import threading
 import time
 from collections import OrderedDict
@@ -29,10 +33,12 @@ import requests
 from aiohttp import web
 
 import server  # ComfyUI server instance
-from ..utils import json_error, resolve_civitai_host
+from ..utils import json_error, resolve_civitai_host, resolve_hf_token
 from ...api.civitai import get_session, resize_cdn_url
 from ...api.civitai_key import auth_headers, get_civitai_key
 from ...api.civitai_mcp import CivitaiMCP, MCPError
+from ...utils import comfy_hub
+from ...utils import workflows as W
 
 log = logging.getLogger("civicomfy")
 prompt_server = server.PromptServer.instance
@@ -70,8 +76,9 @@ class _LRU:
 
 
 _images = _LRU(600, 1800)     # image id -> raw REST item (with meta)
-_versions = _LRU(800, 3600)   # version id -> REST model-version (or {"_error"})
-_hashes = _LRU(800, 3600)     # short/long hash -> version id or 0
+_versions = _LRU(800, 3600)   # (site, version id) -> model version
+_hashes = _LRU(800, 3600)     # (site, short/long hash) -> version id or 0
+_generation = _LRU(600, 600)  # access-scoped generation resource references
 
 
 class GalleryError(Exception):
@@ -221,6 +228,8 @@ def named_files(meta: Dict[str, Any]) -> List[Dict[str, Any]]:
     out: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
     def add(name, kind, weight=None):
+        if isinstance(name, str) and "%" in name:
+            name = urllib.parse.unquote(name)  # "Vibrant%20VAE%20SDXL.safetensors"
         if isinstance(name, str) and name.strip():
             out.setdefault(name.strip().lower(), {"filename": name.strip(), "type": kind, "weight": weight})
 
@@ -236,6 +245,36 @@ def named_files(meta: Dict[str, Any]) -> List[Dict[str, Any]]:
     for n in meta.get("upscalers") or []:
         add(n, "Upscaler")
     return list(out.values())
+
+
+# Model folders a workflow's core loaders read from, and the type label Gallery shows for each.
+_WORKFLOW_FOLDERS = {"checkpoints": "Checkpoint", "diffusion_models": "Checkpoint", "loras": "LORA", "vae": "VAE",
+                     "text_encoders": "Text encoder", "upscale_models": "Upscaler", "latent_upscale_models": "Upscaler",
+                     "clip_vision": "CLIP vision", "controlnet": "Controlnet", "embeddings": "TextualInversion",
+                     "audio_encoders": "Audio encoder"}
+
+
+def workflow_files(meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Model files the embedded ComfyUI graph loads. Civitai's metadata often leaves some out (a MiniMax H3 video
+    names its VAEs but not its text encoder). Files from custom nodes' own folders (preview VAEs, frame
+    interpolation) are skipped: they aren't models Civicomfy can find or download."""
+    parsed = parse_comfy(meta) if meta.get("comfy") else {"workflow": None, "prompt": None}
+    doc, fmt = (parsed["prompt"], "api") if isinstance(parsed["prompt"], dict) else (parsed["workflow"], "ui")
+    if not isinstance(doc, dict):
+        return []
+    try:
+        refs = W.walk_workflow(doc, fmt, W.default_resolver()).refs
+    except Exception as e:
+        logger.debug("gallery: couldn't walk the embedded workflow: %s", e)
+        return []
+    out: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+    for ref in refs:
+        if ref.kind != "loader" or ref.disabled or ref.folder not in _WORKFLOW_FOLDERS:
+            continue
+        name = W.model_basename(urllib.parse.unquote(ref.name) if "%" in ref.name else ref.name)
+        out.setdefault(name.lower(), {"filename": name, "type": _WORKFLOW_FOLDERS[ref.folder], "weight": None,
+                                      "folder": ref.folder})
+    return list(out.values())[:20]
 
 
 def _map_common(item: Dict[str, Any], host: str, meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -279,6 +318,8 @@ def map_item(item: Dict[str, Any], host: str = "civitai.com") -> Dict[str, Any]:
         "stats": {"reactions": reactions, "comments": stats.get("commentCount", 0), **stats},
         "has_workflow": has_wf,
         "has_meta": bool(meta.get("prompt")),
+        # Prompt and settings with the card: the detail panel shows them at once, before "Made with" is resolved.
+        "meta": settings_from_meta(meta, item) if meta else None,
         "base_model": item.get("baseModel"),
         "created_at": item.get("createdAt"),
         "post_id": item.get("postId"),
@@ -291,8 +332,8 @@ def map_item(item: Dict[str, Any], host: str = "civitai.com") -> Dict[str, Any]:
 # REST
 # ---------------------------------------------------------------------------
 def _rest(host: str, path: str, params: Optional[Dict[str, Any]] = None, key: Optional[str] = None,
-          method: str = "GET", json_body: Any = None) -> Any:
-    url = f"https://{host}/api/v1/{path.lstrip('/')}"
+          method: str = "GET", json_body: Any = None, *, api_prefix: str = "/api/v1") -> Any:
+    url = f"https://{host}{api_prefix}/{path.lstrip('/')}"
     try:
         r = get_session().request(method, url, params=params, json=json_body, headers=auth_headers(key),
                                   timeout=TIMEOUT)
@@ -340,41 +381,88 @@ def list_images(host: str, params: Dict[str, Any], key: Optional[str]) -> Dict[s
 
 
 def fetch_version(host: str, vid: int) -> Optional[Dict[str, Any]]:
-    cached = _versions.get(vid)
+    cache_key = (host, vid)
+    cached = _versions.get(cache_key)
     if cached is not None:
         return None if cached.get("_error") else cached
     try:
         v = _rest(host, f"model-versions/{vid}")
     except GalleryError as e:
         if e.code == "not_found":
-            _versions.put(vid, {"_error": True})
+            _versions.put(cache_key, {"_error": True})
         return None
-    _versions.put(vid, v)
+    _versions.put(cache_key, v)
     return v
 
 
 def version_for_hash(host: str, h: str) -> Optional[int]:
-    cached = _hashes.get(h)
+    cache_key = (host, h)
+    cached = _hashes.get(cache_key)
     if cached is not None:
         return cached or None
     try:
         v = _rest(host, f"model-versions/by-hash/{h}")
     except GalleryError as e:
         if e.code == "not_found":
-            _hashes.put(h, 0)
+            _hashes.put(cache_key, 0)
         return None
     vid = v.get("id") if isinstance(v, dict) else None
-    _hashes.put(h, vid or 0)
+    _hashes.put(cache_key, vid or 0)
     if vid:
-        _versions.put(vid, v)
+        _versions.put((host, vid), v)
     return vid
+
+
+def generation_refs(host: str, image_id: int, media_type: str, key: Optional[str]) -> List[Dict[str, Any]]:
+    """The resource versions shown on the Civitai image page, often omitted from the REST feed."""
+    scope = hashlib.sha256(key.encode()).digest() if key else None
+    cache_key = (host, image_id, media_type, scope)
+    cached = _generation.get(cache_key)
+    if cached is not None:
+        return cached
+    params = {"type": media_type, "id": image_id}
+    for credential in (key, None) if key else (None,):
+        try:
+            data = _rest(host, "generation/data", params, credential, api_prefix="/api")
+            break
+        except GalleryError as e:
+            # Some Gallery keys have Media Read but lack the generation endpoint's Models Read permission.
+            if not credential or e.status not in (401, 403):
+                return []
+    resources = data.get("resources") if isinstance(data, dict) else None
+    refs = []
+    for r in resources[:20] if isinstance(resources, list) else []:
+        if not isinstance(r, dict) or not isinstance(r.get("id"), int):
+            continue
+        model = r.get("model") if isinstance(r.get("model"), dict) else {}
+        strength = r.get("strength")
+        refs.append({"version_id": r["id"], "weight": strength if isinstance(strength, (int, float)) else None,
+                     "type": model.get("type"), "name": model.get("name") or r.get("name")})
+    _generation.put(cache_key, refs)
+    return refs
 
 
 # ---------------------------------------------------------------------------
 # Resolving resources against the library
 # ---------------------------------------------------------------------------
-def _primary_file(v: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _file_key(filename: str) -> Tuple[str, str]:
+    # Example: the workflow spells anima-turbo-v1.1.safetensors as anima_turboV11.safetensors.
+    stem, ext = os.path.splitext(W.model_basename(filename).casefold())
+    return re.sub(r"[\W_]+", "", stem), ext
+
+
+# Civitai file types that come next to a model in an upload but aren't the model ("Model", "Pruned Model" and
+# "Diffusion Model" are).
+_SIDE_FILES = {"VAE", "Text Encoder", "Training Data", "Config", "Archive", "Negative", "Image"}
+
+
+def _primary_file(v: Dict[str, Any], named: Optional[Dict[Tuple[str, str], str]] = None) -> Optional[Dict[str, Any]]:
     files = [f for f in v.get("files") or [] if isinstance(f, dict)]
+    # Only the upload's model files: a bundled VAE / text encoder the workflow also names isn't the model.
+    models = [f for f in files if f.get("type") not in _SIDE_FILES] or files
+    matches = [f for f in models if _file_key(f.get("name") or "") in (named or {})]
+    if matches:
+        files = matches
     return next((f for f in files if f.get("primary")), None) or (files[0] if files else None)
 
 
@@ -466,7 +554,8 @@ def _precheck(host: str, key: Optional[str], vid: int, fid: Optional[int], usage
         return {"ok": True, "checked": False}
 
 
-def resolve_resource(host: str, ref: Dict[str, Any], key: Optional[str] = None) -> Dict[str, Any]:
+def resolve_resource(host: str, ref: Dict[str, Any], key: Optional[str] = None,
+                     named: Optional[Dict[Tuple[str, str], str]] = None) -> Dict[str, Any]:
     vid = ref["version_id"]
     v = fetch_version(host, vid)
     if not v:
@@ -474,10 +563,14 @@ def resolve_resource(host: str, ref: Dict[str, Any], key: Optional[str] = None) 
                 "type": ref.get("type"), "weight": ref.get("weight"), "installed": False, "download": None,
                 "state": "unavailable", "why": "No longer on Civitai."}
     model = v.get("model") or {}
-    f = _primary_file(v) or {}
+    f = _primary_file(v, named) or {}
     sha = ((f.get("hashes") or {}).get("SHA256") or "") or None
     folder = _folder_for(v, f) if f else None
-    path = _installed(vid, sha, folder, f.get("name"))
+    filename = f.get("name")
+    alias = (named or {}).get(_file_key(filename or ""))
+    path = _installed(vid, sha, folder, alias or filename)
+    if not path and alias and alias != filename:
+        path = _installed(vid, sha, folder, filename)
     usage = v.get("usageControl") or "Download"
     download = None
     why = None
@@ -492,7 +585,9 @@ def resolve_resource(host: str, ref: Dict[str, Any], key: Optional[str] = None) 
                         "size_bytes": int(float(f.get("sizeKB") or 0) * 1024) or None,
                         "name": f"{model.get('name') or ''} · {v.get('name') or ''}".strip(" ·"),
                         "model_name": model.get("name"), "version_name": v.get("name"),
-                        "early_access": bool(v.get("earlyAccessEndsAt") or v.get("availability") == "EarlyAccess")}
+                         "early_access": bool(v.get("earlyAccessEndsAt") or v.get("availability") == "EarlyAccess")}
+            if alias and alias != filename:
+                download["save_as"] = alias
     gate = None
     if download and _gated(v):
         pc = _precheck(host, key, vid, f.get("id"), usage)
@@ -526,7 +621,501 @@ def resolve_resource(host: str, ref: Dict[str, Any], key: Optional[str] = None) 
     }
 
 
-def image_detail(host: str, image_id: int, key: Optional[str]) -> Dict[str, Any]:
+_UPSCALE_FOLDERS = ("upscale_models", "latent_upscale_models")
+
+
+def _catalog_source(filename: str, sha256: Optional[str] = None,
+                    folders: Optional[Tuple[str, ...]] = None) -> Optional[Dict[str, Any]]:
+    """An exact, verified catalog file (VAE, text encoder, upscaler...): by file name, or by the SHA256 Civitai
+    publishes. Workflows name these files, but Civitai rarely lists them as resources."""
+    if sha256:
+        sha256 = sha256.lower()
+        variants = [v for vs in W.catalog_variants_by_filename().values() for v in vs
+                    if str(v.get("sha256") or "").lower() == sha256]
+    else:
+        variants = W.catalog_variants_by_filename().get(W.model_basename(filename).lower(), [])
+    for v in variants:
+        source = v.get("source") or {}
+        if ((folders is None or v.get("folder") in folders) and v.get("folder") and v.get("sha256")
+                and source.get("type") == "hf"):
+            return {"source": "catalog", "variant_id": v["id"], "folder": v["folder"], "size_bytes": v.get("size"),
+                    "repo": source["repo"], "revision": source.get("revision") or "main", "path": source["path"]}
+    return None
+
+
+_civitai_upscalers = _LRU(300, 3600)  # (site, filename) -> version ref or {}
+_TYPE_GROUP = {"Checkpoint": "model", "UNet": "model", "LORA": "lora", "LoCon": "lora", "DoRA": "lora",
+               "TextualInversion": "embedding", "VAE": "vae", "Upscaler": "upscaler"}
+
+
+def _civitai_upscaler(host: str, filename: str) -> Optional[Dict[str, Any]]:
+    """A Civitai upscaler whose download name is the workflow's file name.
+
+    Civitai saves downloads as <model name>_<version>, e.g. realesrganX4plusAnime_v1.pt. Only a single
+    candidate with the same extension, version and name prefix counts; otherwise the user searches."""
+    base = W.model_basename(filename)
+    cache_key = (host, base.lower())
+    cached = _civitai_upscalers.get(cache_key)
+    if cached is not None:
+        return cached or None
+    stem, ext = os.path.splitext(base)
+    m = re.match(r"^(.+?)[_-](v[\w.]+)$", stem, re.IGNORECASE)
+    if not m or not ext:
+        _civitai_upscalers.put(cache_key, {})
+        return None
+    name_key, version_key = _file_key(m.group(1))[0], _file_key(m.group(2))[0]
+    try:
+        words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", W.search_hint(m.group(1)))  # realesrganX4plusAnime
+        data = _rest(host, "models", {"query": words, "types": "Upscaler", "limit": 10})
+    except GalleryError:
+        return None
+    hits = []
+    for model in (data or {}).get("items") or []:
+        model_key = _file_key(str(model.get("name") or ""))[0]
+        for v in model.get("modelVersions") or []:
+            if _file_key(str(v.get("name") or ""))[0] != version_key:
+                continue
+            files = [f for f in v.get("files") or [] if os.path.splitext(str(f.get("name") or ""))[1].lower() == ext.lower()]
+            if len(files) == 1 and name_key and (model_key.startswith(name_key) or _file_key(files[0]["name"])[0].startswith(name_key)):
+                hits.append({"version_id": v.get("id"), "type": "Upscaler", "name": model.get("name"),
+                             "weight": None, "_file": files[0]["name"]})
+    ref = hits[0] if len(hits) == 1 and isinstance(hits[0]["version_id"], int) else {}
+    _civitai_upscalers.put(cache_key, ref)
+    return ref or None
+
+
+def _apply_alias(r: Dict[str, Any], filename: str) -> None:
+    """Save (or find) the Civitai file under the name the workflow loads."""
+    alias = W.model_basename(filename)
+    real_ext = os.path.splitext(r.get("filename") or "")[1]
+    if not os.path.splitext(alias)[1] and real_ext:
+        alias += real_ext
+    if alias == r.get("filename") or os.path.splitext(alias)[1].lower() != real_ext.lower():
+        return
+    if not r.get("installed") and r.get("folder"):
+        local = _installed(r["version_id"], None, r["folder"], alias)
+        if local:
+            r.update(installed=True, download=None, state="installed")
+            return
+    if r.get("download"):
+        r["download"]["save_as"] = alias
+
+
+def _use_workflow_weight(r: Dict[str, Any], nf: Dict[str, Any]) -> None:
+    """The strength the workflow actually used. Civitai's resource list often shows a different one
+    (a LoRA at 0.3 in the graph listed as 0.9)."""
+    if isinstance(nf.get("weight"), (int, float)):
+        r["weight"] = nf["weight"]
+
+
+# Civitai file types that ship next to a model in the same upload, and the Gallery row type / folder for each.
+_BUNDLED = {"Text encoder": ("Text Encoder", "text_encoders"), "VAE": ("VAE", "vae")}
+
+
+def _bundled_file(host: str, resources: List[Dict[str, Any]], nf: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A text encoder / VAE the workflow names that comes inside one of the image's Civitai uploads.
+
+    Civitai renames downloads after the model and version, so Anima base-v1.0's qwen_3_06b_base.safetensors
+    arrives as anima_baseV10_txt.safetensors. Only a single file of that type across the image's uploads counts."""
+    want = _BUNDLED.get(nf["type"])
+    if not want:
+        return None
+    ftype, folder = want
+    name_key = _file_key(nf["filename"])[0]
+    hits = []
+    for r in resources:
+        if not r.get("version_id") or r.get("bundled"):
+            continue
+        # Civitai's rename: the extra file is named after the upload's main file as the workflow loads it
+        # (anima_baseV10.safetensors -> anima_baseV10_txt.safetensors).
+        main_key = _file_key((r.get("download") or {}).get("save_as") or r.get("filename") or "")[0]
+        if len(main_key) < 4 or not name_key.startswith(main_key) or name_key == main_key:
+            continue
+        for f in (fetch_version(host, r["version_id"]) or {}).get("files") or []:
+            if isinstance(f, dict) and f.get("type") == ftype and not f.get("primary"):
+                hits.append((r, f))
+    if len(hits) != 1:
+        return None
+    return _side_file_row(*hits[0], nf)
+
+
+def _side_file_row(r: Dict[str, Any], f: Dict[str, Any], nf: Dict[str, Any]) -> Dict[str, Any]:
+    """Row for an extra file (text encoder, VAE) of the Civitai upload `r`, saved under the workflow's name."""
+    folder = _BUNDLED[nf["type"]][1] if nf["type"] in _BUNDLED else (r.get("folder") or "vae")
+    alias = W.model_basename(nf["filename"])
+    sha = (f.get("hashes") or {}).get("SHA256")
+    # Not the version id: that finds the upload's main file, not this one.
+    path = _installed(0, sha, folder, alias) or _installed(0, None, folder, f.get("name"))
+    size = int(float(f.get("sizeKB") or 0) * 1024) or None
+    downloadable = r.get("state") in ("installed", "missing")  # the upload itself can be downloaded
+    download = None if path or not downloadable else {
+        "source": "civitai", "model_version_id": r["version_id"], "file_id": f.get("id"), "folder": folder,
+        "size_bytes": size, "early_access": False, **({"save_as": alias} if alias != f.get("name") else {})}
+    return {"bundled": True, "version_id": r["version_id"], "model_id": r.get("model_id"), "name": f.get("name") or alias,
+            "version_name": r.get("version_name"), "type": nf["type"], "weight": None, "installed": bool(path),
+            "folder": folder, "filename": alias, "size_bytes": size, "download": download,
+            "state": "installed" if path else ("missing" if download else (r.get("state") if r.get("state") not in
+                                                                           ("installed", "missing") else "unavailable")),
+            "why": f"Comes with {r.get('name')} {r.get('version_name') or ''}".strip() + " on Civitai."}
+
+
+_AIR_RE = re.compile(r"^urn:air:[^:]+:[^:]+:civitai:(\d+)@(\d+)", re.IGNORECASE)
+
+
+def _air_version(name: str) -> Optional[int]:
+    """Workflows made with Civitai's generator load models by AIR: urn:air:<eco>:<type>:civitai:<model>@<version>."""
+    m = _AIR_RE.match(str(name or "").strip())
+    return int(m.group(2)) if m else None
+
+
+def _file_row(host: str, key: Optional[str], nf: Dict[str, Any], resources: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """A row for a workflow file no Civitai resource of the image covers: an exact catalog file, a file bundled
+    with one of the image's Civitai uploads, a Civitai upload with that exact file name, or "Find"."""
+    fn = nf["filename"]
+    is_upscaler = nf["type"] == "Upscaler"
+    source = nf.get("_catalog") or _catalog_source(fn)
+    if not source:
+        extra = _bundled_file(host, resources, nf)
+        if extra:
+            return extra
+        source = _hub_source(fn, nf)
+    if not source and not _installed_by_name(nf.get("folder") or nf["type"], fn):
+        ref = _civitai_by_filename(host, fn, nf["type"]) or (_civitai_upscaler(host, fn) if is_upscaler else None)
+        if ref and ref.get("_side"):
+            upload = resolve_resource(host, ref, key)
+            f = next((x for x in (fetch_version(host, ref["version_id"]) or {}).get("files") or []
+                      if x.get("name") == ref["_file"]), None)
+            if f and upload.get("state") in ("installed", "missing"):
+                return _side_file_row(upload, f, nf)
+            ref = None
+        if not ref:
+            source = _hf_by_filename(fn, nf)
+        if ref:
+            r = resolve_resource(host, ref, key, {_file_key(ref["_file"]): W.model_basename(fn)})
+            if r.get("state") in ("installed", "missing"):
+                _use_workflow_weight(r, nf)
+                return r
+            if is_upscaler:
+                # Civitai may allow generation only; the same file (same SHA256) can still come from the catalog.
+                f = next((x for x in (fetch_version(host, ref["version_id"]) or {}).get("files") or []
+                          if x.get("name") == ref["_file"]), {})
+                source = _catalog_source(fn, (f.get("hashes") or {}).get("SHA256"), _UPSCALE_FOLDERS)
+                if source:
+                    source["save_as"] = W.model_basename(fn)
+    local = _installed_by_name(source["folder"] if source else nf.get("folder") or nf["type"], fn)
+    return {"version_id": None, "model_id": None, "name": W.model_basename(fn), "type": nf["type"],
+            "weight": nf["weight"], "installed": bool(local), "download": source if not local else None,
+            "state": "installed" if local else ("missing" if source else "unmatched"),
+            "filename": fn, "search": W.search_hint(fn),
+            "why": ("Official file from Comfy's model list." if source.get("hub") else
+                    f"Same file name on Hugging Face: {source['repo']}" if source.get("source") == "hf" else
+                    "Exact file available on Hugging Face.") if source else
+                   ("Search OpenModelDB for this upscaler." if is_upscaler else
+                    "Civitai didn't match this file to a model. Search for it in Discover.")}
+
+
+def _workflow_subdir(name: str) -> Optional[str]:
+    """"Flux\\Chroma1-HD.safetensors" -> "Flux". Absolute paths, '..' and AIR names give nothing."""
+    if not name or _air_version(name) or "%" in name:
+        return None
+    parts = [p for p in W.clean_model_name(name).split("/") if p]
+    sub = "/".join(parts[:-1])
+    return sub if sub and len(sub) <= 120 and all(re.fullmatch(r"[\w .\-()\[\]]+", p) for p in parts[:-1]) else None
+
+
+def _match_files(host: str, key: Optional[str], files: List[Dict[str, Any]], resources: List[Dict[str, Any]]) -> None:
+    """Pair the files the image's workflow loads with the Civitai resources Civitai lists for it, in place.
+
+    1. Exact: the AIR version, the file name, or the name without its extension.
+    2. Unambiguous: per kind (model / LoRA / VAE...), one file left and one resource left. A file the catalog
+       knows by name keeps its exact catalog download and the resource (Civitai's attribution, or a placeholder
+       with no files) is folded into it; otherwise the resource is saved under the workflow's file name.
+    3. Everything else gets its own row (_file_row)."""
+    by_key = {_file_key(r["filename"]): r for r in resources if r.get("filename")}
+    by_stem = {_file_key(r["filename"])[0]: r for r in resources if r.get("filename")}
+    by_version = {r["version_id"]: r for r in resources if r.get("version_id")}
+    claimed: set = set()
+    pending = []
+    for nf in files:
+        k = _file_key(nf["filename"])
+        r = by_version.get(nf.get("air_version")) or by_key.get(k) or (None if k[1] else by_stem.get(k[0]))
+        if r is not None:
+            claimed.add(id(r))
+            r.setdefault("_wf", nf["filename"])
+            _use_workflow_weight(r, nf)
+        else:
+            pending.append(nf)
+    for nf in pending:
+        nf["_catalog"] = _catalog_source(nf["filename"])
+    rest = []
+    for group in dict.fromkeys(_TYPE_GROUP.get(nf["type"]) for nf in pending):
+        mine = [nf for nf in pending if _TYPE_GROUP.get(nf["type"]) == group]
+        free = [r for r in resources if group and r.get("version_id") and id(r) not in claimed
+                and _TYPE_GROUP.get(r.get("type")) == group]
+        if group and len(mine) == 1 and len(free) == 1:
+            nf, r = mine[0], free[0]
+            claimed.add(id(r))
+            if nf["_catalog"] or not r.get("filename"):
+                r["_drop"] = True  # the workflow's exact file replaces Civitai's entry for it
+                rest.append(nf)
+            else:
+                r["_wf"] = nf["filename"]
+                _apply_alias(r, nf["filename"])
+                _use_workflow_weight(r, nf)
+            continue
+        rest += _pair_by_name(mine, free, claimed)
+    # A Civitai placeholder with nothing to download, next to the real file the workflow loads.
+    for r in resources:
+        if (r.get("version_id") and id(r) not in claimed and not r.get("filename") and r.get("state") == "unavailable"
+                and any(_TYPE_GROUP.get(nf["type"]) == _TYPE_GROUP.get(r.get("type")) and nf["_catalog"] for nf in rest)):
+            r["_drop"] = True
+    rows = list(_pool.map(lambda nf: _file_row(host, key, nf, resources), rest))
+    for nf, row in zip(rest, rows):
+        row.setdefault("_wf", nf["filename"])
+    resources.extend(rows)
+    # Save into the subfolder the workflow loads from (krea2\model.safetensors -> loras/krea2/).
+    for r in resources:
+        sub = _workflow_subdir(r.get("_wf") or "")
+        if sub and r.get("download"):
+            r["download"]["subdir"] = sub
+
+
+def _name_key(text: str) -> str:
+    """Letters and digits only, accents stripped: "KreaBenício" -> "kreabenicio"."""
+    text = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "", text.casefold())
+
+
+_VERSION_TAIL = re.compile(r"[_\-. ]+v?\d[\w.\-]*$", re.IGNORECASE)
+
+
+def _names_agree(nf: Dict[str, Any], r: Dict[str, Any]) -> bool:
+    """A workflow file and a Civitai resource whose names say they are the same model: one file name extends the
+    other (flux-2-klein-9b -> flux-2-klein-9b-int8-ConvRot), or the model's name is inside the file name
+    (JuggernautXL_Ragnarok <- "Juggernaut XL"), or the file name minus its version is inside the model's name
+    (animaxAnimaFinetune_v05 -> "Animax - Anima Finetune Model")."""
+    stem = os.path.splitext(W.model_basename(nf["filename"]))[0]
+    fk, fbase = _name_key(stem), _name_key(_VERSION_TAIL.sub("", stem))
+    rf = _name_key(os.path.splitext(r.get("filename") or "")[0])
+    rm = _name_key(r.get("name") or "")
+    return bool((len(rf) >= 6 and (fk.startswith(rf) or rf.startswith(fk)))
+                or (len(rm) >= 6 and rm in fk) or (len(fbase) >= 6 and fbase in rm))
+
+
+def _pair_by_name(mine: List[Dict[str, Any]], free: List[Dict[str, Any]], claimed: set) -> List[Dict[str, Any]]:
+    """Pair files and resources whose names agree, when each has exactly one partner. Returns the leftovers."""
+    free = [r for r in free if id(r) not in claimed]
+    cand = {id(nf): [r for r in free if _names_agree(nf, r)] for nf in mine}
+    left = []
+    for nf in mine:
+        rs = cand[id(nf)]
+        if len(rs) == 1 and sum(1 for other in mine if rs[0] in cand[id(other)]) == 1:
+            r = rs[0]
+            claimed.add(id(r))
+            if nf.get("_catalog"):
+                r["_drop"] = True  # the exact catalog file the workflow loads stands in for Civitai's entry
+                left.append(nf)
+                continue
+            r["_wf"] = nf["filename"]
+            _apply_alias(r, nf["filename"])
+            _use_workflow_weight(r, nf)
+        else:
+            left.append(nf)
+    return left
+
+
+_hf_files = _LRU(500, 3600)  # filename -> HF hit or {}
+_HF_QUANT = re.compile(r"^(int8|int4|fp8|fp16|bf16|fp32|nvfp4|mxfp4|e4m3fn|e5m2|scaled|convrot|int8convrot|awq|gguf|"
+                       r"q\d\w*|hf|te|only|comfyui?|pruned|ema|v\d+(\.\d+)*|\d{3,})$", re.IGNORECASE)
+_HF_FORMAT = re.compile(r"^(int8|fp8|nvfp4|gguf|convrot|int8convrot)$", re.IGNORECASE)
+_KIND_FOLDER = {"Checkpoint": "checkpoints", "LORA": "loras", "VAE": "vae", "Text encoder": "text_encoders",
+                "Upscaler": "upscale_models", "TextualInversion": "embeddings", "CLIP vision": "clip_vision",
+                "Controlnet": "controlnet", "Audio encoder": "audio_encoders"}
+
+
+_hf_gate = _LRU(300, 3600)  # repo -> gated ("auto" / "manual") or ""
+
+
+def _hf_gated(repo: str) -> bool:
+    cached = _hf_gate.get(repo)
+    if cached is None:
+        try:
+            r = get_session().get(f"https://huggingface.co/api/models/{repo}", params={"expand[]": "gated"}, timeout=15)
+            cached = str((r.json() or {}).get("gated") or "") if r.ok else ""
+        except Exception:
+            return False  # unknown: let the download report it
+        _hf_gate.put(repo, cached)
+    return bool(cached) and cached != "False"
+
+
+def _mark_hf_gated(resources: List[Dict[str, Any]], has_token: bool) -> None:
+    """Hugging Face repos behind a license click-through (black-forest-labs/FLUX.2-klein-9B). Without a token the
+    row can't download, so it leaves "Download missing" and links to the repo; with one, it says to accept first."""
+    hf = [r for r in resources if (r.get("download") or {}).get("source") == "hf"]
+    gated = dict(zip([r["download"]["repo"] for r in hf], _pool.map(_hf_gated, [r["download"]["repo"] for r in hf])))
+    for r in hf:
+        repo = r["download"]["repo"]
+        if not gated.get(repo):
+            continue
+        url = f"https://huggingface.co/{repo}"
+        if has_token:
+            r["why"] = f"{r.get('why') or ''} Accept its license on Hugging Face first ({repo}).".strip()
+            r["download"]["gated"] = True
+        else:
+            r.update(state="gated", download=None,
+                     gate={"code": "hf_gated", "message": f"{repo} asks you to accept its license on Hugging Face.",
+                           "fix": "Accept it there, then add your Hugging Face token in Settings.",
+                           "action": {"url": url, "label": "Accept license"}})
+
+
+def _hub_source(filename: str, nf: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The official download for a file on Comfy's model list (comfy.org/hub/models/local)."""
+    try:
+        hit = comfy_hub.lookup(filename)
+    except Exception:
+        hit = None
+    if not hit:
+        return None
+    base = W.model_basename(filename)
+    return {"source": "hf", "repo": hit["repo"], "revision": hit["revision"], "path": hit["path"],
+            "folder": hit["folder"], "size_bytes": hit.get("size"), "hub": hit["page"],
+            **({"filename": base} if hit["path"].rsplit("/", 1)[-1] != base else {})}
+
+
+def _hf_queries(stem: str) -> List[str]:
+    """Hugging Face searches repo names, so turn a file name into likely repo-name prefixes:
+    qwen3vl-4b-heretic_int8 -> "qwen3-vl-4b-heretic", "qwen3-vl-4b-heretic-int8", "qwen3-vl-4b"..."""
+    out = []
+    for split_camel in (False, True):
+        t = re.sub(r"(?<=[a-z])(?=[A-Z][a-z])", "-", stem) if split_camel else stem
+        t = re.sub(r"(?i)(qwen\d(?:\.\d)?)(vl)", r"\1-\2", t)
+        parts: List[str] = []
+        for x in (x for x in re.split(r"[_\-\s]+", t) if x):
+            if parts and re.fullmatch(r"\d+(\.\d+)?", x) and not re.search(r"\d$", parts[-1]):
+                parts[-1] += x  # qwen_3_8b -> qwen3, 8b
+            else:
+                parts.append(x)
+        core = [x for x in parts if not _HF_QUANT.match(x)]
+        fmt = [x for x in parts if _HF_FORMAT.match(x)]
+        for n in range(min(len(core), 4), 0, -1):
+            if n == 1 and len(core[0]) < 6:
+                break
+            out.append("-".join(core[:n]))
+            if fmt and n >= 2:
+                out.append("-".join(core[:n] + fmt[:1]))
+    return list(dict.fromkeys(q for q in out if len(q) >= 4))[:6]
+
+
+def _hf_by_filename(filename: str, nf: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A Hugging Face file with exactly this name (heretic text encoders, int8 / GGUF builds, community LoRAs),
+    from the most-downloaded repo that has one. Returns a download item for /civicomfy/download_files."""
+    base = W.model_basename(filename)
+    stem, ext = os.path.splitext(base)
+    if not ext or len(stem) < 4:
+        return None
+    want = base.lower()
+    hit = _hf_files.get(want)
+    if hit is None:
+        hit = {}
+        for q in _hf_queries(stem):
+            try:
+                r = get_session().get("https://huggingface.co/api/models", timeout=20,
+                                      params={"search": q, "limit": 100, "full": "true", "sort": "downloads"})
+                models = r.json() if r.ok else []
+            except Exception:
+                models = []
+            found = [(m.get("downloads") or 0, m["id"], sib["rfilename"]) for m in models if isinstance(m, dict)
+                     for sib in m.get("siblings") or [] if str(sib.get("rfilename", "")).rsplit("/", 1)[-1].lower() == want]
+            if found:
+                _dl, repo, path = max(found)
+                hit = {"repo": repo, "path": path}
+                try:  # size for the download total
+                    info = get_session().post(f"https://huggingface.co/api/models/{repo}/paths-info/main",
+                                              json={"paths": [path]}, timeout=15).json()
+                    hit["size"] = (info[0] or {}).get("size") if isinstance(info, list) and info else None
+                except Exception:
+                    pass
+                break
+        _hf_files.put(want, hit)
+    if not hit:
+        return None
+    folder = nf.get("folder") or _KIND_FOLDER.get(nf["type"])
+    if not folder:
+        return None
+    return {"source": "hf", "repo": hit["repo"], "revision": "main", "path": hit["path"], "folder": folder,
+            "size_bytes": hit.get("size"), **({"filename": base} if hit["path"].rsplit("/", 1)[-1] != base else {})}
+
+
+_by_filename = _LRU(500, 3600)  # (site, filename, kind) -> version ref or {}
+_KIND_TYPES = {"LORA": "LORA,LoCon,DoRA", "Checkpoint": "Checkpoint", "VAE": "VAE", "TextualInversion": "TextualInversion",
+               "Upscaler": "Upscaler", "Text encoder": "Checkpoint"}
+# Civitai names a model upload's extra files <model>_<version>_<suffix>: anima_baseV10_txt.safetensors is the text
+# encoder inside Anima base-v1.0. Suffix -> the Civitai file type it stands for.
+_SIDE_SUFFIX = {"txt": "Text Encoder", "vae": "VAE"}
+
+
+def _civitai_by_filename(host: str, filename: str, kind: str) -> Optional[Dict[str, Any]]:
+    """The Civitai upload whose file has exactly this name (more_details.safetensors), found by searching the
+    name's words. Only one matching version counts."""
+    types = _KIND_TYPES.get(kind)
+    base = W.model_basename(filename)
+    stem, ext = os.path.splitext(base)
+    if not types or len(stem) < 3:
+        return None
+    cache_key = (host, base.lower(), kind)
+    cached = _by_filename.get(cache_key)
+    if cached is not None:
+        return cached or None
+    side = None
+    if kind in ("Text encoder", "VAE"):
+        m = re.match(r"^(.+)_(txt|vae)$", stem, re.IGNORECASE)
+        if not m:
+            if kind == "Text encoder":
+                return None  # text encoders are only found as a model upload's extra file
+        else:
+            stem, side = m.group(1), _SIDE_SUFFIX[m.group(2).lower()]
+            types = "Checkpoint"
+    split = lambda t: re.sub(r"(?<=[a-z])(?=[A-Z])", " ", W.search_hint(t))  # noqa: E731
+    queries = list(dict.fromkeys([split(stem), split(re.split(r"[_]", stem)[0])]))
+    want, want_key = stem.casefold(), _name_key(stem)
+    hits = {}
+    for query in queries:
+        if len(query) < 3:
+            continue
+        try:
+            data = _rest(host, "models", {"query": query, "types": types.split(","), "limit": 20})
+        except GalleryError:
+            return None
+        for model in (data or {}).get("items") or []:
+            for v in model.get("modelVersions") or []:
+                files = [f for f in v.get("files") or [] if isinstance(f, dict)]
+                # Civitai saves downloads as <model name>_<version name>: 4x-Ultrasharp "4x-UltraSharp v1.0" ->
+                # 4xUltrasharp_4xUltrasharpV10.pt
+                renamed = want_key == _name_key(model.get("name")) + _name_key(v.get("name"))
+                if side:
+                    extra = [f for f in files if f.get("type") == side]
+                    if renamed and len(extra) == 1 and isinstance(v.get("id"), int):
+                        hits[v["id"]] = {"version_id": v["id"], "type": model.get("type"), "name": model.get("name"),
+                                         "weight": None, "_file": extra[0]["name"], "_side": side}
+                    continue
+                for f in files:
+                    fstem, fext = os.path.splitext(str(f.get("name") or ""))
+                    same_ext = not ext or fext.lower() == ext.lower()
+                    if (same_ext and (fstem.casefold() == want or (renamed and (f.get("primary") or len(files) == 1)))
+                            and isinstance(v.get("id"), int)):
+                        hits[v["id"]] = {"version_id": v["id"], "type": model.get("type"), "name": model.get("name"),
+                                         "weight": None, "_file": f["name"]}
+        if hits:
+            break
+    ref = next(iter(hits.values())) if len(hits) == 1 else {}
+    _by_filename.put(cache_key, ref)
+    return ref or None
+
+
+def image_detail(host: str, image_id: int, key: Optional[str], has_hf_token: bool = False) -> Dict[str, Any]:
+    # Civitai's "Resources used" (generation data) lists what the post tagged (often a LoRA the image's own
+    # metadata leaves out): asked for every image, alongside the image itself.
+    gen_image = _pool.submit(generation_refs, host, image_id, "image", key)
     item = fetch_image(host, image_id, key)
     if not item:
         raise GalleryError(404, "Civitai couldn't find this image (it may be hidden by your filters or deleted).",
@@ -534,27 +1123,52 @@ def image_detail(host: str, image_id: int, key: Optional[str]) -> Dict[str, Any]
     meta = unwrap_meta(item.get("meta"))
     refs, hashes = resource_refs(meta, item)
     known = {r["version_id"] for r in refs}
-    for h in hashes[:12]:
-        vid = version_for_hash(host, h)
+    files = named_files(meta)
+    seen = {_file_key(f["filename"]): f for f in files}
+    for f in workflow_files(meta):
+        if _file_key(f["filename"]) in seen:
+            seen[_file_key(f["filename"])].setdefault("folder", f["folder"])
+        else:
+            files.append(f)
+    # The hash lookups run alongside the generation data (Civitai takes up to seconds on either), not after it.
+    hash_jobs = [(h, _pool.submit(version_for_hash, host, h)) for h in hashes[:12]]
+    media_type = item.get("type") if item.get("type") in ("video", "audio") else "image"
+    try:
+        gen = gen_image.result() if media_type == "image" else generation_refs(host, image_id, media_type, key)
+    except Exception:
+        gen = []
+    for ref in gen:
+        if ref["version_id"] not in known:
+            refs.append(ref)
+            known.add(ref["version_id"])
+        else:  # the generation data knows the weight and type the metadata may not
+            for r in refs:
+                if r["version_id"] == ref["version_id"]:
+                    r["weight"] = r.get("weight") if r.get("weight") is not None else ref.get("weight")
+                    r["type"] = r.get("type") or ref.get("type")
+    for h, job in hash_jobs:
+        try:
+            vid = job.result()
+        except Exception:
+            vid = None
         if vid and vid not in known:
             known.add(vid)
             refs.append({"version_id": vid, "weight": None, "type": None, "name": None})
+    for nf in files:
+        vid = _air_version(nf["filename"])
+        if vid:
+            nf["air_version"] = vid
+            if vid not in known:
+                known.add(vid)
+                refs.append({"version_id": vid, "weight": nf.get("weight"), "type": None, "name": None})
     refs = refs[:20]
-    resources = list(_pool.map(lambda r: resolve_resource(host, r, key), refs))
+    names = {_file_key(f["filename"]): W.model_basename(f["filename"]) for f in files}
+    resources = list(_pool.map(lambda r: resolve_resource(host, r, key, names), refs))
     order = {"Checkpoint": 0, "LORA": 1, "LoCon": 1, "DoRA": 1, "TextualInversion": 2, "VAE": 3}
     resources.sort(key=lambda r: order.get(r.get("type") or "", 5))
-    have = {(r.get("filename") or "").lower() for r in resources}
-    have_stems = {os.path.splitext(n)[0] for n in have}
-    for nf in named_files(meta):
-        fn = nf["filename"]
-        if fn.lower() in have or os.path.splitext(fn.lower())[0] in have_stems:
-            continue
-        local = _installed_by_name(nf["type"], fn)
-        resources.append({"version_id": None, "model_id": None, "name": fn, "type": nf["type"],
-                          "weight": nf["weight"], "installed": bool(local), "download": None,
-                          "state": "installed" if local else "unmatched",
-                          "filename": fn, "search": os.path.splitext(fn)[0],
-                          "why": "Civitai didn't match this file to a model. Search for it in Discover."})
+    _match_files(host, key, files, resources)
+    resources = [{k: v for k, v in r.items() if not k.startswith("_")} for r in resources if not r.get("_drop")]
+    _mark_hf_gated(resources, has_hf_token)
     comfy = parse_comfy(meta)
     missing = [r for r in resources if r["download"]]
     out = map_item(item, host)
@@ -729,7 +1343,8 @@ async def route_gallery_image(request):
         return json_error(400, "Invalid image id.", code="invalid_id")
     host = resolve_civitai_host({"civitai_host": request.query.get("civitai_host")})
     try:
-        out = await asyncio.to_thread(image_detail, host, image_id, get_civitai_key(request))
+        has_hf = bool(resolve_hf_token(None, request))
+        out = await asyncio.to_thread(image_detail, host, image_id, get_civitai_key(request), has_hf)
     except GalleryError as e:
         return e.response()
     except Exception as e:

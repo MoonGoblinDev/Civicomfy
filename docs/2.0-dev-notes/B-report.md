@@ -35,7 +35,7 @@ Nothing committed. Files (all B-owned):
 ## Decisions to know
 - `/me` returns `tokenScope` and `buzzLimit`, so capabilities come from the scope bits, confirmed by the favorites
   probe and the free whatif probe. `post` is known from MediaWrite when tokenScope is present, otherwise "unknown".
-- Key and spending-limit changes are loopback-only unless remote spending is on (403 `remote_client`).
+- Key and spending-limit changes work from any browser (2.0 beta: the loopback-only rule was removed for cloud pods).
   - `CIVICOMFY_ALLOW_REMOTE_SPENDING=1` forces it on.
   - A proxied request (`X-Forwarded-For` / `Forwarded` / `X-Real-IP`) counts as remote.
 - `spending.json` and `library_cache.json` sit in the plugin root (both already gitignored).

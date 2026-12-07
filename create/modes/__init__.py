@@ -164,6 +164,7 @@ def normalize(mode, raw: dict, target: str = "local"):
     form, problems = mode.normalize(raw or {}, target)
     form = dict(form)
     form["type"] = mode.MODE["id"]
+    form["save_to_output"] = True  # every result is saved to the output folder
     return form, list(problems or [])
 
 

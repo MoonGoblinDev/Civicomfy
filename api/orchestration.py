@@ -14,6 +14,7 @@ Synchronous (``requests``); async routes call it through ``asyncio.to_thread``.
 
 The key is only ever sent to orchestration.civitai.com, never logged.
 """
+import re
 import logging
 import math
 import random
@@ -134,6 +135,19 @@ def map_http_error(status: int, body: Any, text: str = "", retry_after: Optional
             return OrchestrationError("content_blocked", "Civitai blocked this prompt or image.",
                                       "Rework the prompt or image; the same input will be blocked again.",
                                       status, msg)
+        m = re.search(r"(?:messages:\s*)?([^·]+?) is not enabled for generation", msg or "")
+        if m:  # a LoRA / checkpoint its creator hasn't opened to Civitai's generator
+            name = re.sub(r"^\s*messages:\s*", "", m.group(1)).strip()
+            return OrchestrationError(
+                "resource_disabled", f"Civitai's generator can't use {name}.",
+                "Its creator hasn't enabled it for on-site generation. Remove it to run on Civitai, or run locally.",
+                status, name)
+        m = re.search(r"does not have access to resource (urn:air:[^:\s]+:[^:\s]+:civitai:(\d+)@(\d+))", msg or "")
+        if m:  # e.g. the official Flux.3 Klein weights, refused for this account by the orchestrator
+            return OrchestrationError(
+                "resource_access", "Your Civitai account can't generate with this model yet.",
+                f"Open it on Civitai (civitai.com/models/{m.group(2)}?modelVersionId={m.group(3)}) and generate "
+                "once there; Civitai may ask you to accept its licence. Then try again here.", status, msg)
         return OrchestrationError("invalid_request", f"Civitai rejected the settings: {msg or 'bad request'}",
                                   "Change the highlighted setting and try again.", status, body if isinstance(body, dict) else msg)
     if status >= 500:

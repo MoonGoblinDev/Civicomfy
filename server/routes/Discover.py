@@ -736,7 +736,15 @@ def _image(img: Dict[str, Any]) -> Dict[str, Any]:
     url = img.get("url")
     return {"url": resize_cdn_url(url, width=450, poster=is_video), "full": resize_cdn_url(url, width=1200, poster=is_video),
             "type": "image", "video": is_video, "nsfw_level": _levels(img.get("nsfwLevel")),
-            "width": img.get("width"), "height": img.get("height"), "has_meta": bool(img.get("hasMeta") or img.get("meta"))}
+            "width": img.get("width"), "height": img.get("height"), "has_meta": bool(img.get("hasMeta") or img.get("meta")),
+            # Civitai's image id (the file name on its CDN when the API leaves it out): opens the image viewer
+            "id": img.get("id") if isinstance(img.get("id"), int) else _image_id(url),
+            "original": url if is_video else None}
+
+
+def _image_id(url: Any) -> Optional[int]:
+    m = re.search(r"/(\d{3,})\.[a-z0-9]+$", str(url or ""), re.I)
+    return int(m.group(1)) if m else None
 
 
 def _version_gating(summary: Dict[str, Any], full: Optional[Dict[str, Any]], model: Dict[str, Any]) -> Dict[str, Any]:

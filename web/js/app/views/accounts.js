@@ -2,7 +2,7 @@
 // The key itself never reaches the browser: the server answers with a hint ("••••3f9a") and what the key may do.
 import { html, useState, useEffect, useCallback } from "../html.js";
 import {
-  ViewHeader, Button, Card, Callout, Checkbox, Field, TextInput, Skeleton, Spinner, StatusDot, toast, confirm,
+  ViewHeader, Button, Card, Callout, Field, TextInput, Skeleton, Spinner, StatusDot, toast, confirm,
 } from "../components/index.js";
 import { store, useStore, navigate } from "../store.js";
 import { getJson, postJson, fetchJson, errorText } from "../api.js";
@@ -24,7 +24,7 @@ function combine(...states) {
 // ---------------------------------------------------------------------------------------------------------------
 // The key form (no key yet, or replacing one)
 // ---------------------------------------------------------------------------------------------------------------
-function KeyForm({ onSaved, onCancel = null, locked = false }) {
+function KeyForm({ onSaved, onCancel = null }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -49,16 +49,16 @@ function KeyForm({ onSaved, onCancel = null, locked = false }) {
   return html`<div class="cv-col" style="gap:6px">
     <div class="cv-row">
       <${TextInput} type="password" value=${value} onChange=${(v) => { setValue(v); setError(null); }} onEnter=${save}
-        aria-label="Civitai API key" placeholder="Paste your Civitai API key" class="cv-grow" disabled=${locked}
+        aria-label="Civitai API key" placeholder="Paste your Civitai API key" class="cv-grow"
         autoFocus=${!!onCancel} aria-invalid=${error ? "true" : undefined} />
-      <${Button} variant="primary" busy=${busy} onClick=${save} disabled=${locked}>Save and check<//>
+      <${Button} variant="primary" busy=${busy} onClick=${save}>Save and check<//>
       ${onCancel ? html`<${Button} variant="ghost" onClick=${onCancel} disabled=${busy}>Cancel<//>` : null}
     </div>
     ${error ? html`<span class="cv-small cv-danger-text" role="alert">${error}</span>` : null}
   </div>`;
 }
 
-function NoKey({ onSaved, locked }) {
+function NoKey({ onSaved }) {
   return html`
     <div class="cv-col" style="gap:4px">
       <span class="cvb-h2">Connect your Civitai account</span>
@@ -70,7 +70,7 @@ function NoKey({ onSaved, locked }) {
       <li>Give it full access, or at least what you'll use: models, collections, Buzz, AI services, media.</li>
       <li>Paste it here. Civitai shows a key only once.</li>
     </ol>
-    <${KeyForm} onSaved=${onSaved} locked=${locked} />
+    <${KeyForm} onSaved=${onSaved} />
     <span class="cvb-note">Running ComfyUI on RunPod or a server? You can set <span class="cv-mono">CIVITAI_API_KEY</span> there instead.</span>`;
 }
 
@@ -144,7 +144,7 @@ function Capabilities({ caps }) {
   </div>`;
 }
 
-function KeySaved({ status, onStatus, locked }) {
+function KeySaved({ status, onStatus }) {
   const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [summary, setSummary] = useState({});
@@ -203,10 +203,10 @@ function KeySaved({ status, onStatus, locked }) {
         <span class="cv-muted cv-ellipsis">API key <span class="cv-mono">${status.key_hint}</span> · ${where} · ${checked}</span>
       </div>
       ${replacing ? null : html`
-        <${Button} variant="secondary" onClick=${() => setReplacing(true)} disabled=${locked}>Replace key<//>
-        ${fromEnv ? null : html`<${Button} variant="secondary" class="cv-btn--danger" busy=${busy} onClick=${remove} disabled=${locked}>Remove<//>`}`}
+        <${Button} variant="secondary" onClick=${() => setReplacing(true)}>Replace key<//>
+        ${fromEnv ? null : html`<${Button} variant="secondary" class="cv-btn--danger" busy=${busy} onClick=${remove}>Remove<//>`}`}
     </div>
-    ${replacing ? html`<${KeyForm} onCancel=${() => setReplacing(false)} locked=${locked}
+    ${replacing ? html`<${KeyForm} onCancel=${() => setReplacing(false)}
       onSaved=${(s) => { setReplacing(false); onStatus(s); }} />` : null}
     ${fromEnv && !replacing ? html`<span class="cvb-note">This key comes from the server's <span class="cv-mono">CIVITAI_API_KEY</span>.
       Replace key saves another one here, which then takes priority.</span>` : null}
@@ -250,7 +250,7 @@ function BuzzInput({ label, value, onCommit, disabled }) {
   <//>`;
 }
 
-function Spending({ locked }) {
+function Spending() {
   const [s, setS] = useState(null);
   const [error, setError] = useState(null);
   useEffect(() => {
@@ -264,7 +264,6 @@ function Spending({ locked }) {
       toast(errorText(e), "error");
     }
   };
-  const readOnly = locked || (s && s.can_change === false);
   return html`<${Card} pad as="section" aria-label="Spending">
     <div class="cv-col" style="gap:2px">
       <span class="cvb-title">Spending Buzz</span>
@@ -272,24 +271,20 @@ function Spending({ locked }) {
     </div>
     ${error ? html`<${Callout} tone="danger">${error}<//>` : !s ? html`<div class="cvb-grid2"><${Skeleton} height=${58} /><${Skeleton} height=${58} /></div>` : html`
       <div class="cvb-grid2">
-        <${BuzzInput} label="Ask me first when one run costs more than" value=${s.confirm_over} disabled=${readOnly}
+        <${BuzzInput} label="Ask me first when one run costs more than" value=${s.confirm_over}
           onCommit=${(v) => save({ confirm_over: v })} />
-        <${BuzzInput} label="Stop at this much in one day" value=${s.daily_cap} disabled=${readOnly}
+        <${BuzzInput} label="Stop at this much in one day" value=${s.daily_cap}
           onCommit=${(v) => save({ daily_cap: v })} />
       </div>
       <span class="cvb-note">Spent today through Civicomfy: <span class="cv-mono" style="color:var(--cv-fg)">${formatCount(s.spent_today || 0)} Buzz</span>${s.daily_cap !== null && s.daily_cap !== undefined ? ` of ${formatCount(s.daily_cap)}` : ""}.</span>
-      <${Checkbox} fg checked=${!!s.allow_remote} disabled=${readOnly || s.allow_remote_forced}
-        onChange=${(v) => save({ allow_remote: v })} label="Allow spending and posting from other computers on the network" />
-      ${s.allow_remote_forced ? html`<span class="cvb-note">Turned on by <span class="cv-mono">CIVICOMFY_ALLOW_REMOTE_SPENDING</span> on the server.</span>` : null}
-      <span class="cvb-note">ComfyUI has no login, so anyone who can open it could use your key. Leave this off unless
-        your network is private. If your key's settings on Civitai offer a Buzz limit, set one there too.</span>`}
+      <span class="cvb-note">What your key may do is set on Civitai, in its permissions. These limits are Civicomfy's own on top.</span>`}
   <//>`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Hugging Face (session A's /civicomfy/hf/token)
 // ---------------------------------------------------------------------------------------------------------------
-function HuggingFace({ locked }) {
+function HuggingFace() {
   const [hf, setHf] = useState(undefined);
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState("");
@@ -337,8 +332,8 @@ function HuggingFace({ locked }) {
       <span class="cv-muted">${line}</span>
     </div>
     ${hf && !hf.error ? html`${has ? html`<span class="cv-strong cv-success-text">Connected</span>` : html`<span class="cv-muted cv-strong">Not connected</span>`}
-      ${editing ? null : html`<${Button} variant="secondary" disabled=${locked} onClick=${() => setEditing(true)}>${has ? "Change" : "Add token"}<//>`}
-      ${has && hf.source === "stored" && !editing ? html`<${Button} variant="ghost" class="cv-btn--danger" disabled=${locked} onClick=${remove}>Remove<//>` : null}` : null}
+      ${editing ? null : html`<${Button} variant="secondary" onClick=${() => setEditing(true)}>${has ? "Change" : "Add token"}<//>`}
+      ${has && hf.source === "stored" && !editing ? html`<${Button} variant="ghost" class="cv-btn--danger" onClick=${remove}>Remove<//>` : null}` : null}
     ${editing ? html`<div class="cv-row" style="flex-basis:100%;margin-top:6px">
       <${TextInput} type="password" class="cv-grow" value=${value} onChange=${setValue} onEnter=${save} autoFocus
         aria-label="Hugging Face token" placeholder="hf_…" />
@@ -363,8 +358,6 @@ function Accounts({ active }) {
     getJson("/civicomfy/auth/status").then((s) => { setError(null); setStatus(s); }).catch((e) => setError(e));
   }, [active]);
 
-  // Another computer (LAN, RunPod proxy) can't change the key or limits unless the server allows it.
-  const locked = !!account && account.can_change === false;
 
   let civitai;
   if (error && !account) {
@@ -375,9 +368,9 @@ function Accounts({ active }) {
       <div class="cv-col cv-grow" style="gap:6px"><${Skeleton} width=${160} /><${Skeleton} width=${300} height=${12} /></div></div>
       <${Skeleton} height=${70} />`;
   } else if (!account.has_key) {
-    civitai = html`<${NoKey} onSaved=${setStatus} locked=${locked} />`;
+    civitai = html`<${NoKey} onSaved=${setStatus} />`;
   } else {
-    civitai = html`<${KeySaved} status=${account} onStatus=${setStatus} locked=${locked} />`;
+    civitai = html`<${KeySaved} status=${account} onStatus=${setStatus} />`;
   }
 
   return html`<div class="cv-view">
@@ -385,14 +378,9 @@ function Accounts({ active }) {
       <span class="cv-muted cv-ellipsis">Keys are saved on the ComfyUI server, never in the browser.</span>
     <//>
     <div class="cv-scroll"><div class="cv-body"><div class="cvb-stack">
-      ${locked ? html`<${Callout} tone="warning" icon="lock" title="Keys can only be set on the server">
-        This ComfyUI is reached over the network, so the API key and spending limits can't be changed from this browser.
-        On the server, set <span class="cv-mono">CIVITAI_API_KEY</span>, or allow changes from other computers with${" "}<span class="cv-mono">CIVICOMFY_ALLOW_REMOTE_SPENDING=1</span>, then restart ComfyUI.<//>`
-        : account && account.is_local === false ? html`<${Callout} tone="info" title="Changes from other computers are on">
-        This browser is on another computer. The server allows it to change the key, the limits and spending.<//>` : null}
       <${Card} pad as="section" aria-label="Civitai">${civitai}<//>
-      <${Spending} locked=${locked} />
-      <${HuggingFace} locked=${locked} />
+      <${Spending} />
+      <${HuggingFace} />
     </div></div></div>
   </div>`;
 }

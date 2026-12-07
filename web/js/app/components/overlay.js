@@ -320,9 +320,19 @@ export function ChipSelect({ k, value, options, onChange, multiple = false, anyL
     else shown = selected.length === 1 ? labelOf(selected[0]) : `${labelOf(selected[0])} +${selected.length - 1}`;
   }
   if (!multiple && selected !== null && selected !== undefined && selected !== "") shown = labelOf(selected);
+  // Multi-select: what's selected is listed first, so it's quick to untick. The order is taken when the menu opens,
+  // so an option doesn't jump away from the pointer as it's ticked.
+  const [pinned, setPinned] = useState([]);
+  const toggleOpen = () => {
+    if (!open && multiple) setPinned(selected.slice());
+    setOpen(!open);
+  };
+  const ordered = multiple && pinned.length
+    ? [...opts.filter((o) => pinned.includes(o.value)), { sep: true }, ...opts.filter((o) => !pinned.includes(o.value))]
+    : opts;
   const items = [
     ...(clearable ? [{ value: "__any__", label: anyLabel, checked: multiple ? !selected.length : (selected === null || selected === undefined || selected === "") }, { sep: true }] : []),
-    ...opts.map((o) => ({ ...o, checked: multiple ? selected.includes(o.value) : o.value === selected })),
+    ...ordered.map((o) => (o.sep ? o : { ...o, checked: multiple ? selected.includes(o.value) : o.value === selected })),
   ];
   const pick = (v) => {
     if (v === "__any__") {
@@ -342,7 +352,7 @@ export function ChipSelect({ k, value, options, onChange, multiple = false, anyL
   return html`<span ref=${anchorRef} style="display:inline-flex">
     <${Chip} k=${k} v=${shown} icon=${icon} caret size=${size} disabled=${disabled} class=${active ? "cv-on" : ""}
       aria-haspopup="menu" aria-expanded=${open ? "true" : "false"} aria-label=${label || `${k}: ${shown}`}
-      onClick=${() => setOpen(!open)} />
+      onClick=${toggleOpen} />
     <${Popover} open=${open} anchor=${anchorRef.current} onClose=${() => setOpen(false)} label=${k} role="presentation">
       <${Menu} items=${items} multiple=${multiple} onSelect=${pick} label=${k}
         filterable=${filterable === null ? opts.length > 12 : filterable} />

@@ -129,8 +129,7 @@ class Migration(unittest.TestCase):
 
     def test_hf_migration_route_stores_and_hides(self):
         d = tempfile.mkdtemp(dir=TMP)
-        with mock.patch.object(K, "credentials_dir", return_value=d), \
-                mock.patch.object(K, "require_settings_change_allowed", return_value=None):
+        with mock.patch.object(K, "credentials_dir", return_value=d):
             from civicomfy.server.routes import HuggingFace as H
 
             class Req:

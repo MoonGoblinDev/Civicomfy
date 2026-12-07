@@ -43,7 +43,6 @@ def normalize(raw: dict, target: str = "local") -> Tuple[dict, List[dict]]:
     form["images"] = [img] if img else []
     pr = raw.get("priority")
     form["priority"] = pr if pr in ("low", "normal", "high") else "low"
-    form["save_to_output"] = True
     form["upscaler"] = {"name": ECOSYSTEM["civitai_model" if target == "civitai" else "local_model"], "scale": 4}
     return form, problems
 

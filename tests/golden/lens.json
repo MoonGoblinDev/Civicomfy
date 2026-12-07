@@ -1,0 +1,168 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "lens_bf16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "11": {
+  "class_type": "SamplerCustom",
+  "inputs": {
+   "add_noise": true,
+   "cfg": 5.0,
+   "latent_image": [
+    "8",
+    0
+   ],
+   "model": [
+    "4",
+    0
+   ],
+   "negative": [
+    "7",
+    0
+   ],
+   "noise_seed": 1234,
+   "positive": [
+    "6",
+    0
+   ],
+   "sampler": [
+    "10",
+    0
+   ],
+   "sigmas": [
+    "9",
+    0
+   ]
+  }
+ },
+ "12": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae.safetensors"
+  }
+ },
+ "13": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "11",
+    0
+   ],
+   "vae": [
+    "12",
+    0
+   ]
+  }
+ },
+ "14": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "13",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "lora_name": "style_lora.safetensors",
+   "model": [
+    "1",
+    0
+   ],
+   "strength_model": 0.8
+  }
+ },
+ "3": {
+  "class_type": "ModelSamplingFlux",
+  "inputs": {
+   "base_shift": 0.5,
+   "height": 1024,
+   "max_shift": 1.15,
+   "model": [
+    "2",
+    0
+   ],
+   "width": 1024
+  }
+ },
+ "4": {
+  "class_type": "CFGNorm",
+  "inputs": {
+   "model": [
+    "3",
+    0
+   ],
+   "pre_cfg": false,
+   "strength": 1.0
+  }
+ },
+ "5": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "gpt_oss_20b_nvfp4.safetensors",
+   "device": "default",
+   "type": "lens"
+  }
+ },
+ "6": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "5",
+    0
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "7": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "5",
+    0
+   ],
+   "text": ""
+  }
+ },
+ "8": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ },
+ "9": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "3",
+    0
+   ],
+   "scheduler": "simple",
+   "steps": 20
+  }
+ }
+}

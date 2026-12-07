@@ -8,13 +8,12 @@ Tests: `tests/test_key_store.py` (45), `tests/test_library_scan.py` (22). Full s
 from ..api import civitai_key as K   # adjust dots to your module depth
 K.get_civitai_key(request)          # stored key for the request's ComfyUI user, else env CIVITAI_API_KEY, else None
 K.auth_headers(key)                 # {"Authorization": "Bearer …"} or {}
-K.is_loopback(request)              # False when X-Forwarded-For/Forwarded/X-Real-IP is present (proxied)
 K.check_spend(request, est_buzz, confirm=False)   # raises K.SpendRefused
 K.record_spend(request, buzz)       # call once a run is submitted (with its cost)
-K.require_writes_allowed(request)   # posting: raises SpendRefused("no_key" | "remote_client")
+K.require_writes_allowed(request)   # posting: raises SpendRefused("no_key")
 ```
 
-- `SpendRefused.reason` ∈ `no_key | remote_client | daily_cap | over_threshold`; `.needs_confirm` only for
+- `SpendRefused.reason` ∈ `no_key | daily_cap | over_threshold`; `.needs_confirm` only for
   over_threshold; `.message` names the fix. **`e.to_dict()`** gives the 409 body the contract wants:
   `{"error", "code", "needs_confirm", "message", ...details}`.
 - Order of checks: no key → remote client → daily cap (counts `record_spend`, local day) → ask-first threshold.
@@ -51,7 +50,6 @@ LI.has_scanned()
 
 ## Routes (B)
 `auth/status|key|migrate`, `settings/spending`, `account/buzz`, `account/summary`, `library/scan|status|files|lookup|bookmarks`,
-`vault/items|download|check|toggle`. Key and spending-limit changes are refused (403 `code: "remote_client"`)
-from other computers unless remote spending is on; `auth/migrate` from another computer only fills an empty store.
+`vault/items|download|check|toggle`. Key and spending-limit changes work from any browser that reaches ComfyUI (a cloud pod is used through its link).
 Bookmarks return A's Discover item shape (+ `file: {id, name, sha256}`), `installed` filled from the library.
 Websocket `civicomfy.library`: `{"state","phase","done","total","bytes_done","bytes_total","current","error"}`.

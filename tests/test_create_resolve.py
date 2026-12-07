@@ -18,6 +18,7 @@ CORE_NODES = {"CheckpointLoaderSimple", "LoraLoader", "CLIPSetLastLayer", "CLIPT
               "KSampler", "VAEDecode", "SaveImage", "PreviewImage", "VAELoader", "LoadImage", "ImageScale",
               "VAEEncode", "RepeatLatentBatch", "ControlNetLoader", "ControlNetApplyAdvanced", "Canny",
               "SetUnionControlNetType", "UNETLoader", "CLIPLoader", "DualCLIPLoader", "ModelSamplingAuraFlow",
+              "BasicScheduler", "T5TokenizerOptions", "MiniMaxH3ImageConditioning",
               "ConditioningZeroOut", "EmptySD3LatentImage", "LoraLoaderModelOnly", "EmptyFlux2LatentImage",
               "Flux2Scheduler", "CFGGuider", "RandomNoise", "SamplerCustomAdvanced", "KSamplerSelect", "FluxGuidance",
               "ModelSamplingSD3", "Wan22ImageToVideoLatent"}
@@ -309,11 +310,12 @@ class ResolveTemplates(unittest.TestCase):
         self.assertIn("maker's servers", b["message"])
         self.assertIsNone(res["plan"])
 
-    def test_not_yet_local_family(self):
-        f = F.default_form("ernie")
-        f["prompt"] = "x"
-        res, _ = run(f)
-        self.assertIn("Not yet on this machine", res["can_run"]["why"]["local"])
+    def test_open_families_run_here(self):
+        for eco in ("ernie", "chroma", "krea2", "minimax_h3_image", "anima"):
+            f = F.default_form(eco)
+            f["prompt"] = "x"
+            res, _ = run(f)
+            self.assertTrue(res["can_run"]["local"], (eco, res["can_run"]))
 
 
 if __name__ == "__main__":

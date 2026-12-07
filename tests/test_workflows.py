@@ -287,6 +287,27 @@ class Loaders(unittest.TestCase):
         self.assertEqual({e["type"] for e in missing}, {"WanVideoModelLoader", "Power Lora Loader (rgthree)"})
         self.assertEqual(next(e for e in missing if e["type"] == "WanVideoModelLoader")["pack"], "comfyui-wanvideowrapper")
 
+    def test_template_hints_for_a_file_no_longer_loaded_are_ignored(self):
+        # Built from the Z-Image template, then switched to other files in the dropdowns: the nodes keep the
+        # template's properties.models (qwen_3_4b, z_image_turbo_bf16), which the workflow no longer loads.
+        hint = lambda name, folder: {"name": name, "directory": folder,  # noqa: E731
+                                     "url": f"https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/{name}"}
+        doc = ui([{"id": 62, "type": "CLIPLoader", "widgets_values": ["qwen_3_06b_base.safetensors", "lumina2", "default"],
+                   "properties": {"models": [hint("qwen_3_4b.safetensors", "text_encoders")]}},
+                  {"id": 66, "type": "UNETLoader", "widgets_values": ["unholyDesireMix_v20.safetensors", "default"],
+                   "properties": {"models": [hint("z_image_turbo_bf16.safetensors", "diffusion_models")]}},
+                  {"id": 63, "type": "VAELoader", "widgets_values": ["ae.safetensors"],
+                   "properties": {"models": [hint("ae.safetensors", "vae")]}},
+                  {"id": 64, "type": "UNETLoader", "inputs": [{"name": "unet_name", "widget": {"name": "unet_name"}, "link": 1}],
+                   "properties": {"models": [hint("linked.safetensors", "diffusion_models")]}}])
+        models, _ = models_of(doc)
+        self.assertNotIn("qwen_3_4b.safetensors", models)
+        self.assertNotIn("z_image_turbo_bf16.safetensors", models)
+        self.assertIn("qwen_3_06b_base.safetensors", models)
+        self.assertIn("unholyDesireMix_v20.safetensors", models)
+        self.assertTrue(models["ae.safetensors"]["url"].startswith("https://huggingface.co/"))  # matching hint kept
+        self.assertIn("linked.safetensors", models)  # no dropdown value: the hint is all there is
+
     def test_catalog_resolution_for_unknown_nodes(self):
         doc = ui([{"id": 1, "type": "MysteryNode", "widgets_values": ["umt5_xxl_fp8_e4m3fn_scaled.safetensors", "nothing.bin"]}])
         models, _ = models_of(doc)

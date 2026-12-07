@@ -271,7 +271,7 @@ function PostDialog({ close, files: initialFiles, jobId, index = null, modelVers
   }
 
   const errorBox = error ? html`<${Callout} tone=${error.status === 409 ? "warning" : "danger"}
-      title=${error.code === "remote_client" ? "Posting is off for other computers" : error.code === "not_onboarded" ? "Finish onboarding on Civitai first"
+      title=${error.code === "not_onboarded" ? "Finish onboarding on Civitai first"
         : error.code === "muted" ? "Your Civitai account is muted" : error.code === "forbidden_scope" ? "This API key can't post"
           : error.code === "too_large" ? "An image is too large" : error.code === "rate_limited" ? "Civitai is busy" : "Couldn't post"}>
       ${errorText(error)} ${error.data?.link ? html`<a href=${error.data.link} target="_blank" rel="noopener noreferrer">Open on Civitai</a>` : null}

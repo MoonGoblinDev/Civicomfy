@@ -17,11 +17,11 @@ function resourceState(r) {
     if (r.download?.early_access) return { tone: "warning", label: "Early access" };
     return { tone: "warning", label: r.download?.size_bytes ? `Missing · ${formatBytes(r.download.size_bytes)}` : "Missing" };
   }
-  if (r.state === "unmatched") return { tone: "muted", label: "Not matched" };
+  if (r.state === "unmatched") return { tone: "muted", label: null };
   if (r.state === "gated") {
     const labels = { early_access: "Early access", paid: "Paid on Civitai", sign_in: "Needs API key",
       scope: "Key can't download", generation_only: "Generation only", region_blocked: "Not in your region",
-      archived: "Archived", unavailable: "Unavailable" };
+      archived: "Archived", unavailable: "Unavailable", hf_gated: "Accept license" };
     return { tone: "warning", label: labels[r.gate?.code] || "Can't download" };
   }
   if (r.why && /generation only/i.test(r.why)) return { tone: "muted", label: "Generation only" };
@@ -52,24 +52,44 @@ function CopyBlock({ label, text }) {
   </div>`;
 }
 
+// Text encoders, VAEs and the like mostly live on Hugging Face, not Civitai.
+const HF_KINDS = new Set(["Text encoder", "VAE", "CLIP vision", "Audio encoder"]);
+
 function ResourceRow({ r }) {
   const st = resourceState(r);
-  const sub = [TYPE_LABEL[r.type] || r.type, r.version_name, r.weight !== null && r.weight !== undefined ? `weight ${Number(Number(r.weight).toFixed(2))}` : null]
-    .filter(Boolean).join(" · ");
-  const open = r.model_id ? () => navigate("discover", { model: r.model_id, version: r.version_id }) : null;
-  return html`<div class="cvg-res" title=${r.why || ""}>
-    <span class=${`cv-dot cv-dot--${st.tone}`} aria-hidden="true"></span>
-    <span class="cvg-res-name">
-      <span>${open ? html`<button type="button" class="cvg-linkbtn" style="padding:0;color:var(--cv-fg);font-size:13px"
-        onClick=${open} title="Open in Discover">${r.name}</button>` : r.name}</span>
-      ${sub ? html`<span class="cvg-res-sub">${sub}</span>` : null}
-    </span>
-    ${r.state === "unmatched" && r.search ? html`<button type="button" class="cvg-linkbtn"
-      onClick=${() => navigate("discover", { q: r.search })}>Find</button>` : null}
-    ${r.state === "gated" && r.model_id ? html`<a class="cvg-linkbtn" target="_blank" rel="noopener noreferrer"
+  // A file found on Hugging Face by name says where it comes from: community repos aren't vetted like the catalog.
+  const hfRepo = r.download?.source === "hf" ? r.download.repo : null;
+  const kind = TYPE_LABEL[r.type] || r.type;
+  const weight = r.weight !== null && r.weight !== undefined ? `weight ${Number(Number(r.weight).toFixed(2))}` : null;
+  const version = hfRepo || r.version_name;
+  const open = r.model_id ? () => navigate("discover", { model: r.model_id, version: r.version_id })
+    : r.download?.repo ? () => navigate("discover", { hf: r.download.repo, revision: r.download.revision, path: r.download.path }) : null;
+  let action = null;
+  if (r.state === "unmatched" && r.search) {
+    action = r.type === "Upscaler"
+      ? html`<a class="cvg-act" target="_blank" rel="noopener noreferrer" href=${`https://openmodeldb.info/?q=${encodeURIComponent(r.search)}`}
+          title="Search OpenModelDB for this upscaler">Find</a>`
+      : html`<button type="button" class="cvg-act" title=${HF_KINDS.has(r.type) ? "Search Hugging Face" : "Search Civitai"}
+          onClick=${() => navigate("discover", { q: r.search, source: HF_KINDS.has(r.type) ? "hf" : "civitai", nonce: Date.now() })}>Find</button>`;
+  } else if (r.state === "gated" && (r.model_id || r.gate?.action?.url)) {
+    action = html`<a class="cvg-act" target="_blank" rel="noopener noreferrer"
       href=${r.gate?.action?.url || `https://civitai.com/models/${r.model_id}?modelVersionId=${r.version_id}`}
-      title=${[r.gate?.message, r.gate?.fix].filter(Boolean).join(" ")}>${r.gate?.action?.url ? (r.gate.action.label || "Open") : "Open"}</a>` : null}
-    <span class=${`cvg-res-state cvg-res-state--${st.tone}`}>${st.label}</span>
+      title=${[r.gate?.message, r.gate?.fix].filter(Boolean).join(" ")}>${r.gate?.action?.url ? (r.gate.action.label || "Open") : "Open on Civitai"}</a>`;
+  }
+  return html`<div class="cvg-res" title=${r.why || ""}>
+    <span class=${`cv-dot cv-dot--${st.tone}`} aria-hidden="true" style="margin-top:6px"></span>
+    <span class="cvg-res-body">
+      ${open ? html`<button type="button" class="cvg-res-name" onClick=${open} title=${`${r.name} · open in Discover`}>${r.name}</button>`
+        : html`<span class="cvg-res-name" title=${r.name}>${r.name}</span>`}
+      <span class="cvg-res-tags">
+        ${kind ? html`<span class="cvg-res-tag">${kind}</span>` : null}
+        ${version ? html`<span class="cvg-res-meta" title=${version}>${version}</span>` : null}
+        ${weight ? html`<span class="cvg-res-meta">${weight}</span>` : null}
+      </span>
+      ${st.label || action ? html`<span class="cvg-res-foot">
+        ${st.label ? html`<span class=${`cvg-res-state cvg-res-state--${st.tone}`}>${st.label}</span>` : null}
+        ${action}</span>` : null}
+    </span>
   </div>`;
 }
 
@@ -83,18 +103,22 @@ export function DetailSkeleton() {
   </div>`;
 }
 
-export function Detail({ detail, error, onRetry, onRefresh }) {
+/** detail: the full image detail (null while loading). preview: the grid item, which already carries the creator,
+ * prompt and settings: shown at once, with only "Made with" and its buttons waiting for the full detail. */
+export function Detail({ detail: full, preview = null, error, onRetry, onRefresh, hero = true, onExpand = null }) {
   const [busy, setBusy] = useState(null);
   if (error) {
     return html`<div class="cvg-empty-aside"><${EmptyState} icon="alert" tone="danger" title="Couldn't load this image"
       text=${errorText(error)}><${Button} onClick=${onRetry}>Try again<//><//></div>`;
   }
+  const detail = full || (preview && preview.meta !== undefined ? preview : null);
   if (!detail) return html`<${DetailSkeleton} />`;
+  const resolving = !full;  // the preview: models not resolved yet
   const m = detail.meta || {};
-  const resources = detail.resources || [];
+  const resources = full?.resources || [];
   const missing = resources.filter((r) => r.download);
   const missingBytes = missing.reduce((n, r) => n + (r.download.size_bytes || 0), 0);
-  const wf = detail.workflow || {};
+  const wf = detail.workflow || { has_prompt: !!detail.has_workflow };
   const host = store.get().prefs.civitaiHost;
 
   const downloadMissing = async () => {
@@ -102,8 +126,18 @@ export function Detail({ detail, error, onRetry, onRefresh }) {
     try {
       const items = missing.map((r) => {
         const d = r.download;
+        const sub = d.subdir ? { subdir: d.subdir } : {};
+        if (d.source === "hf") {
+          return { source: "hf", repo: d.repo, revision: d.revision || "main", path: d.path, folder: d.folder,
+            ...(d.filename ? { filename: d.filename } : {}), ...sub };
+        }
+        if (d.source === "catalog") {
+          return { source: "catalog", variant_id: d.variant_id, folder: d.folder, ...(d.save_as ? { filename: d.save_as } : {}), ...sub };
+        }
         const it = { source: "civitai", model_version_id: d.model_version_id, file_id: d.file_id };
         if (d.folder) it.folder = d.folder;
+        if (d.save_as) it.filename = d.save_as;
+        if (d.subdir) it.subdir = d.subdir;
         return it;
       });
       const res = await postJson("/civicomfy/download_files", { items, civitai_host: host });
@@ -162,14 +196,16 @@ export function Detail({ detail, error, onRetry, onRefresh }) {
   const stats = detail.stats || {};
   return html`
     <div class="cvg-aside-body">
-      <div class="cvg-hero">
+      ${hero ? html`<div class=${onExpand ? "cvg-hero cvg-hero--zoom" : "cvg-hero"} onClick=${onExpand}
+        title=${onExpand ? "Open the full view" : ""}>
+        ${onExpand && detail.type !== "audio" ? html`<span class="cvg-hero-zoom" aria-hidden="true">⤢</span>` : null}
         ${detail.type === "audio"
           ? html`<div class="cv-col" style="width:100%;justify-content:center;padding:16px;gap:10px">
               ${detail.thumb ? html`<${Thumb} src=${detail.thumb} type="image" nsfwLevel=${detail.nsfw_level} revealKey=${`gal-${detail.id}`} height=${180} />` : null}
               <audio controls preload="metadata" src=${detail.original || detail.url} style="width:100%"></audio></div>`
-          : html`<${Thumb} src=${detail.url || detail.thumb} type=${detail.type} nsfwLevel=${detail.nsfw_level} revealKey=${`gal-${detail.id}`}
-              width=${720} />`}
-      </div>
+          : html`<${Thumb} src=${detail.thumb || detail.url} type=${detail.type} nsfwLevel=${detail.nsfw_level} revealKey=${`gal-${detail.id}`}
+              width=${450} />`}
+      </div>` : null}
       <div class="cvg-who">
         <span class="cv-avatar" style="width:24px;height:24px;font-size:11px">${(detail.username || "?").slice(0, 1).toUpperCase()}</span>
         <span class="cv-strong cv-ellipsis">${detail.username || "Unknown creator"}</span>
@@ -185,20 +221,22 @@ export function Detail({ detail, error, onRetry, onRefresh }) {
       ${settingsLine(m) ? html`<span class="cv-mono cvg-settings">${settingsLine(m)}</span>` : null}
       <div class="cv-col" style="gap:6px">
         <span class="cv-label">Made with</span>
-        ${resources.length ? resources.map((r, i) => html`<${ResourceRow} key=${r.version_id || r.name || i} r=${r} />`)
+        ${resolving ? html`<div class="cv-col" style="gap:6px" aria-busy="true"><${Skeleton} height=${34} radius=${8} />
+            <${Skeleton} height=${34} radius=${8} /></div>`
+          : resources.length ? resources.map((r, i) => html`<${ResourceRow} key=${r.version_id || r.name || i} r=${r} />`)
           : html`<span class="cv-small cv-muted">Civitai lists no models for this image.</span>`}
       </div>
     </div>
     <div class="cvg-aside-foot">
-      ${missing.length ? html`<${Button} variant="primary" icon="download" busy=${busy === "download"} onClick=${downloadMissing}>
+      ${resolving ? html`<${Skeleton} height=${36} radius=${8} />` : missing.length ? html`<${Button} variant="primary" icon="download" busy=${busy === "download"} onClick=${downloadMissing}>
           Download ${plural(missing.length, "missing model")}${missingBytes ? ` · ${formatBytes(missingBytes)}` : ""}<//>`
-        : resources.some((r) => r.version_id) && resources.filter((r) => r.version_id).every((r) => r.installed)
+        : resources.length && resources.every((r) => r.installed)
           ? html`<${Button} variant="secondary" icon="check" disabled>Everything is installed<//>` : null}
       <div class="cv-row" style="gap:8px">
         ${wf.has_ui || wf.has_prompt ? html`<${Button} variant="secondary" class="cv-grow" busy=${busy === "workflow"} onClick=${openWorkflow}
           title=${wf.has_ui ? "Open the creator's ComfyUI workflow in a new tab" : "Only the API graph was published: it opens auto-laid-out"}>
-          ${wf.has_ui ? "Open workflow on canvas" : "Open as graph"}<//>` : null}
-        <${Button} variant="secondary" class="cv-grow" icon="create" onClick=${remix} disabled=${!m.prompt}
+           ${wf.has_ui ? "Open workflow" : "Open as graph"}<//>` : null}
+        <${Button} variant="secondary" class="cv-grow" icon="create" onClick=${remix} disabled=${!m.prompt || resolving}
           title=${m.prompt ? "Prefill Create with this prompt, settings and models" : "No prompt to remix"}>Remix in Create<//>
       </div>
     </div>`;

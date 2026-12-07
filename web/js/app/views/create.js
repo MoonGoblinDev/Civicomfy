@@ -31,6 +31,7 @@ function CreateView({ params, active }) {
   const [canvasOpts, setCanvasOptsState] = useState({ min_vram_gb: 24, max_buzz: 50, trace: true });
   const jobs = useJobs();
   const seenRemix = useRef(null);
+  const remixCheck = useRef(false);
 
   const setTarget = (t) => { setTargetState(t); setUi({ createTarget: t }); };
   const setMode = (m) => { setModeState(m); setUi({ createMode: m }); };
@@ -40,7 +41,9 @@ function CreateView({ params, active }) {
   useEffect(() => {
     loadSchema().then(async (s) => {
       loadModeModules(s);
-      if (store.get().create?.form) return;
+      // A remix (Gallery's "Remix in Create") brings its own form: the start form must never replace it.
+      const taken = () => !!store.get().create?.form || !!store.get().params?.remix;
+      if (taken()) return;
       const saved = store.get().ui?.createForm;
       if (saved && saved.ecosystem && s.ecosystems.some((e) => e.id === saved.ecosystem)) replaceForm(saved);
       else {
@@ -48,7 +51,8 @@ function CreateView({ params, active }) {
         let start = null;
         try { start = (await getJson("/civicomfy/create/start")).form; } catch (_) { /* fall back to the defaults */ }
         if (start) delete start.start_reason;
-        replaceForm(start && start.ecosystem ? start : await defaultsFor(s.default_ecosystem));
+        const first = start && start.ecosystem ? start : await defaultsFor(s.default_ecosystem);
+        if (!taken()) replaceForm(first);
       }
     }).catch(() => {});
   }, []);
@@ -63,6 +67,7 @@ function CreateView({ params, active }) {
       setMode("generator");
       const eco = ecoOf(schema, f.ecosystem);
       if (!eco.targets.local) setTarget("civitai");
+      remixCheck.current = true;  // once resolved: warn if Civitai's generator can't run its models
       toast(`Settings from the Civitai image are in the form (${eco.label}).`, "success");
     }).catch((e) => toast(errorText(e), "error"));
   }, [params?.remix, schema]);
@@ -70,6 +75,15 @@ function CreateView({ params, active }) {
   const generator = mode === "generator";
   const resolve = useResolve(form, target, active && generator && !!schema);
   const resolved = resolve.data;
+  // A remix whose model or LoRAs Civitai's generator won't run: it can only run here, so say so and switch.
+  useEffect(() => {
+    if (!remixCheck.current || !resolved || resolve.loading) return;
+    remixCheck.current = false;
+    if (!(resolved.civitai_refused || []).length) return;
+    if (target === "civitai") setTarget("local");
+    toast(resolved.can_run?.why?.civitai || "Civitai's generator can't run this image's models: it can only run locally.",
+      "warning", { duration: 9000 });
+  }, [resolved, resolve.loading]);
   const estimate = useEstimate(form, generator && target === "civitai" && !!resolved?.can_run?.civitai);
   const buzz = useBuzz(active && target === "civitai");
   const canvasCheck = useCanvasCheck(active && mode === "canvas" && target === "civitai");

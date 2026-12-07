@@ -7,13 +7,13 @@ GET    /civicomfy/auth/status            -> status (never the key)
 POST   /civicomfy/auth/key      {key}    -> saves after Civitai accepts it; 400 code "invalid_key"
 DELETE /civicomfy/auth/key               -> status
 POST   /civicomfy/auth/migrate  {key}    -> moves the 1.x setting into the store (idempotent)
-GET    /civicomfy/settings/spending      -> {"confirm_over","daily_cap","allow_remote","spent_today"}
+GET    /civicomfy/settings/spending      -> {"confirm_over","daily_cap","spent_today"}
 POST   /civicomfy/settings/spending      -> same
 GET    /civicomfy/account/buzz           -> {"available": true, "blue","green","yellow","total"} | {"available": false}
 GET    /civicomfy/account/summary        -> {"buzz", "vault"} for the Accounts screen (best effort)
 
-Key and limit changes are refused from other computers unless remote spending is allowed (a LAN client must
-not be able to swap or remove the owner's key, or loosen the limits).
+Any browser that reaches this ComfyUI may set the key and the limits (a cloud pod is used through its web link).
+The key itself never goes back to a browser.
 """
 import asyncio
 import logging
@@ -37,17 +37,6 @@ async def _json(request) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _where(request) -> dict:
-    """Whether this browser is on the ComfyUI computer, and whether key and limit changes are allowed from it."""
-    local = K.is_loopback(request)
-    return {"is_local": local, "remote_changes_allowed": K.remote_allowed(), "can_change": local or K.remote_allowed()}
-
-
-def _remote_refused() -> web.Response:
-    return json_error(403, K.RemoteRefused.message, code="remote_client",
-                      fix="Open ComfyUI on the computer it runs on, or set CIVITAI_API_KEY there.")
-
-
 @prompt_server.routes.get("/civicomfy/auth/status")
 async def route_auth_status(request):
     refresh = request.query.get("refresh") in ("1", "true", "yes")
@@ -56,17 +45,11 @@ async def route_auth_status(request):
     except Exception:
         logger.exception("[Civicomfy] auth/status failed")
         return json_error(500, "Couldn't read the account status.")
-    resp = dict(status)
-    resp.update(_where(request))
-    return web.json_response(resp)
+    return web.json_response(status)
 
 
 @prompt_server.routes.post("/civicomfy/auth/key")
 async def route_auth_save_key(request):
-    try:
-        K.require_settings_change_allowed(request)
-    except K.RemoteRefused:
-        return _remote_refused()
     data = await _json(request)
     try:
         status = await asyncio.to_thread(K.save_key, request, data.get("key"))
@@ -78,60 +61,42 @@ async def route_auth_save_key(request):
     except OSError:
         logger.exception("[Civicomfy] Could not save the API key")
         return json_error(500, "Couldn't save the key on the ComfyUI server (file permissions?).", code="store_failed")
-    status = dict(status)
-    status.update(_where(request))
     return web.json_response(status)
 
 
 @prompt_server.routes.delete("/civicomfy/auth/key")
 async def route_auth_remove_key(request):
     try:
-        K.require_settings_change_allowed(request)
-    except K.RemoteRefused:
-        return _remote_refused()
-    try:
         status = await asyncio.to_thread(K.remove_key, request)
     except OSError:
         logger.exception("[Civicomfy] Could not remove the API key")
         return json_error(500, "Couldn't remove the key on the ComfyUI server (file permissions?).",
                           code="store_failed")
-    status = dict(status)
-    status.update(_where(request))
     return web.json_response(status)
 
 
 @prompt_server.routes.post("/civicomfy/auth/migrate")
 async def route_auth_migrate(request):
     """The frontend sends the 1.x ``Civicomfy.ApiKey`` value once, then clears it. A stored key always wins, so this
-    is safe to repeat; from another computer it only fills an empty store (so the 1.x key isn't lost)."""
+    is safe to repeat."""
     data = await _json(request)
-    if not K.is_loopback(request) and not K.remote_allowed():
-        if K.key_source(request) == "stored":
-            status = await asyncio.to_thread(K.get_status, request)
-            return web.json_response({**status, **_where(request)})
     try:
         status = await asyncio.to_thread(K.migrate_key, request, data.get("key"))
     except OSError:
         logger.exception("[Civicomfy] Could not migrate the API key")
         return json_error(500, "Couldn't save the key on the ComfyUI server (file permissions?).", code="store_failed")
-    return web.json_response({**status, **_where(request)})
+    return web.json_response(status)
 
 
 @prompt_server.routes.get("/civicomfy/settings/spending")
 async def route_get_spending(request):
-    resp = K.get_spending()
-    resp.update(_where(request))
-    return web.json_response(resp)
+    return web.json_response(K.get_spending())
 
 
 @prompt_server.routes.post("/civicomfy/settings/spending")
 async def route_set_spending(request):
-    try:
-        K.require_settings_change_allowed(request)
-    except K.RemoteRefused:
-        return _remote_refused()
     data = await _json(request)
-    values = {k: data[k] for k in ("confirm_over", "daily_cap", "allow_remote") if k in data}
+    values = {k: data[k] for k in ("confirm_over", "daily_cap") if k in data}
     try:
         resp = await asyncio.to_thread(K.set_spending, values)
     except ValueError as e:
@@ -139,7 +104,6 @@ async def route_set_spending(request):
     except OSError:
         logger.exception("[Civicomfy] Could not save spending settings")
         return json_error(500, "Couldn't save the spending limits on the ComfyUI server.", code="store_failed")
-    resp.update(_where(request))
     return web.json_response(resp)
 
 

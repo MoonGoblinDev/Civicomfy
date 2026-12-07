@@ -8,7 +8,7 @@
 // The ecosystem menu hides Civitai-only ecosystems while Run on is This machine, and groups by `group`.
 import { html, useState } from "../../../html.js";
 import { Checkbox, Thumb, toast } from "../../../components/index.js";
-import { viewUrl, thumbOf } from "../state.js";
+import { viewUrl, thumbOf, notesFor } from "../state.js";
 import { pickImage, pickResource } from "../Picker.js";
 import { MenuTrigger, fileState } from "../Generator.js";
 import { modeEcosystem } from "./index.js";
@@ -54,7 +54,7 @@ export function Field({ field, form, setForm, mode, eco, target, resolved, onEco
       }
       const menu = groups.flatMap((g) => [...(groups.length > 1 && g.name ? [{ head: g.name }] : []), ...g.items.map((e) => ({
         value: e.id, label: e.label, checked: e.id === eco?.id,
-        hint: !e.targets?.local ? "Civitai only" : !e.targets?.civitai ? "This machine only" : (e.hint || null) }))]);
+        hint: !e.targets?.local ? "Civitai only" : !e.targets?.civitai ? "Local only" : (e.hint || null) }))]);
       return html`<div class="cvc-card cvc-eco">
         <div class="cvc-row cvc-eco-head"><span class="cv-muted">${field.label || "Model"}</span><span class="cv-strong">${eco?.label || "—"}</span>
           <span class="cv-grow"></span>
@@ -63,7 +63,7 @@ export function Field({ field, form, setForm, mode, eco, target, resolved, onEco
             trigger=${(open, toggle) => html`<button type="button" class="cvc-lnk" aria-haspopup="menu" aria-expanded=${open ? "true" : "false"}
               onClick=${toggle}>Change ▾</button>`} />` : null}
         </div>
-        ${eco?.notes ? html`<div class="cvc-hint" style="padding:8px 12px 10px">${eco.notes}</div>` : null}
+        ${notesFor(eco, target) ? html`<div class="cvc-hint" style="padding:8px 12px 10px">${notesFor(eco, target)}</div>` : null}
         ${target === "local" && eco?.targets?.local === false ? html`<div class="cvc-hint" style="padding:0 12px 10px;color:var(--cv-warning)">
           ${eco.local_why || "Runs only on Civitai."}</div>` : null}
       </div>`;

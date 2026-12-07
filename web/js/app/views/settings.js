@@ -191,7 +191,7 @@ function Settings() {
   const folders = useFolders();
   return html`<div class="cv-view">
     <${ViewHeader} title="Settings" actions=${html`<span class="cv-muted cv-small">Changes save as you make them.</span>`} />
-    <div class="cv-scroll"><div class="cv-body" style="max-width:860px">
+    <div class="cv-scroll"><div class="cv-body">
       <${CivitaiCard} />
       <${DownloadsCard} folders=${folders} />
       <${FoldersCard} />

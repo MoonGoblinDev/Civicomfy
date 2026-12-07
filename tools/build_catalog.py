@@ -90,6 +90,15 @@ MANUAL_FILES = {
     "ming_image_0.2_design_layer_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Ming-Image", "diffusion_models/ming_image_0.2_design_layer_int8_convrot.safetensors"),
     # SD 3.5 separate text encoders (diffusion-only SD3 files)
     "clip_g.safetensors": ("text_encoders", "Comfy-Org/stable-diffusion-3.5-fp8", "text_encoders/clip_g.safetensors"),
+    # Original author uploads; verified against OpenModelDB's SHA256 values.
+    # Hunyuan3D 2.0 mini: Tencent's combined checkpoint (model + VAE + conditioner), saved under a clearer name.
+    "hunyuan3d-dit-v2-mini_fp16.safetensors": ("checkpoints", "tencent/Hunyuan3D-2mini", "hunyuan3d-dit-v2-mini/model.fp16.safetensors"),
+    "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors": ("upscale_models", "Kim2091/2x-AnimeSharpV4", "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors"),
+    "2x-AnimeSharpV4_RCAN.safetensors": ("upscale_models", "Kim2091/2x-AnimeSharpV4", "2x-AnimeSharpV4_RCAN.safetensors"),
+    # Remacri's original .pth (Civitai only offers a generation-only .safetensors conversion).
+    "4x_foolhardy_Remacri.pth": ("upscale_models", "FacehugmanIII/4x_foolhardy_Remacri", "4x_foolhardy_Remacri.pth"),
+    # Same SHA256 as Civitai's generation-only "RealESRGAN_x4Plus Anime 6B" upload.
+    "RealESRGAN_x4plus_anime_6B.pth": ("upscale_models", "amd/realesrgan-x4plus-anime-6b", "RealESRGAN_x4plus_anime_6B.pth"),
 }
 
 # Precision label overrides for files whose name carries no precision token.
@@ -356,10 +365,12 @@ FAMILIES = [
     SELF("auraflow", "AuraFlow", notes="ComfyUI loads AuraFlow all-in-one checkpoints (aura_flow_0.x includes text encoder and VAE)."),
     SELF("hunyuan3d", "Hunyuan3D 2.x", "3d", notes="Image-to-3D checkpoints (ImageOnlyCheckpointLoader); self-contained.",
          main=["hunyuan_3d_v2.1.safetensors", "hunyuan3d-dit-v2_fp16.safetensors", "hunyuan3d-dit-v2-mv_fp16.safetensors",
-               "hunyuan3d-dit-v2-mv-turbo_fp16.safetensors"], patterns=[r"^hunyuan[-_]?3d"]),
+               "hunyuan3d-dit-v2-mv-turbo_fp16.safetensors", "hunyuan3d-dit-v2-mini_fp16.safetensors"], patterns=[r"^hunyuan[-_]?3d"]),
     SELF("upscaler", "Image upscaler (ESRGAN-style)", "utility", main_folder="upscale_models",
          notes="Pixel-space upscale models (UpscaleModelLoader); nothing else is needed.", aliases=["Real-ESRGAN", "ESRGAN"],
-         main=["RealESRGAN_x4plus.safetensors"], patterns=[r"esrgan|(?<![a-z])[248]x[-_]|ultrasharp|remacri|nmkd"]),
+         main=["RealESRGAN_x4plus.safetensors", "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors", "2x-AnimeSharpV4_RCAN.safetensors",
+               "RealESRGAN_x4plus_anime_6B.pth", "4x_foolhardy_Remacri.pth"],
+         patterns=[r"esrgan|(?<![a-z])[248]x[-_]|ultrasharp|remacri|nmkd"]),
     F("other", "Other / unknown base model", "unknown", main_folder=None, loader=None, cls="generic",
       notes="Civitai's catch-all base model: nothing is known about what it needs.", aliases=["None"]),
 
@@ -620,7 +631,9 @@ FAMILIES = [
       patterns=[r"hidream[-_]?(i1|e1)"], repos=["Comfy-Org/HiDream-I1_ComfyUI"]),
     F("hidream_o1", "HiDream-O1", "image", main_folder="checkpoints", aliases=["hidream o1"],
       main=["hidream_o1_image_bf16.safetensors", "hidream_o1_image_dev_fp8_scaled.safetensors"],
-      comps=[R("gemma4_e4b")], patterns=[r"hidream[-_]?o1"], repos=["Comfy-Org/HiDream-O1-Image"]),
+      # The checkpoint holds its own text encoder; Gemma only drives the templates' optional prompt rewrite.
+      comps=[R("gemma4_e4b", required=False, note="Optional prompt rewrite")], patterns=[r"hidream[-_]?o1"],
+      repos=["Comfy-Org/HiDream-O1-Image"]),
     F("anima", "Anima", "image",
       main=["anima-base-v1.0.safetensors", "anima-preview3-base.safetensors"],
       comps=[R("qwen3_06b"), R("qwen_image_vae"), R("anima_turbo_lora", required=False)],

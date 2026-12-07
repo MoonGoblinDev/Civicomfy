@@ -416,6 +416,13 @@ def _missing_companions(m: Dict[str, Any], rec: Dict[str, Any], ident: Optional[
     except Exception:
         return []
     comps: List[dict] = []
+    # Only main models need companions. Civitai labels some text encoders / VAEs "Checkpoint" (Anima's
+    # qwen_3_06b_base under base model "Qwen"), so the folder and the catalog's own role win over that label.
+    if folder and folder not in _MAIN_FOLDERS:
+        return []
+    known = catalog.find_family_for_file(rec.get("filename") or "")
+    if known and known.get("role") and known.get("role") != "main":
+        return []
     if ident and ident.get("base_model") and (ident.get("type") in _MAIN_TYPES or folder in _MAIN_FOLDERS):
         comps = catalog.get_companions(ident["base_model"], ident.get("version_name") or "", rec.get("filename") or "")
     elif folder in _MAIN_FOLDERS:

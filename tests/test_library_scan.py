@@ -424,6 +424,15 @@ class IndexTests(LibBase):
         self.assertEqual(next(i for i in LI.list_files()["items"]
                               if i["filename"] == "style_v1.safetensors")["missing_companions"], [])
 
+    def test_text_encoder_labelled_checkpoint_needs_nothing(self):
+        # Civitai lists Anima's text encoder as a "Checkpoint" with base model "Qwen".
+        te = b"qwen-06b" * 300
+        _write(os.path.join(self.models, "text_encoders", "qwen_3_06b_base.safetensors"), te)
+        self.civ.add(41, 410, _sha(te), "qwen_3_06b_base.safetensors", base="Qwen", mtype="Checkpoint")
+        self.scan(identify=True)
+        item = next(i for i in LI.list_files()["items"] if i["filename"] == "qwen_3_06b_base.safetensors")
+        self.assertEqual(item["missing_companions"], [])
+
     def test_lookups(self):
         self.scan(identify=True)
         h = _sha(self.old)

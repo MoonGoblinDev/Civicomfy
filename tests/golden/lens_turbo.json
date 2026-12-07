@@ -1,0 +1,157 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "lens_turbo_bf16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "SamplerCustom",
+  "inputs": {
+   "add_noise": true,
+   "cfg": 5.0,
+   "latent_image": [
+    "7",
+    0
+   ],
+   "model": [
+    "3",
+    0
+   ],
+   "negative": [
+    "6",
+    0
+   ],
+   "noise_seed": 1234,
+   "positive": [
+    "5",
+    0
+   ],
+   "sampler": [
+    "9",
+    0
+   ],
+   "sigmas": [
+    "8",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae.safetensors"
+  }
+ },
+ "12": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "10",
+    0
+   ],
+   "vae": [
+    "11",
+    0
+   ]
+  }
+ },
+ "13": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "12",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "ModelSamplingFlux",
+  "inputs": {
+   "base_shift": 0.5,
+   "height": 1024,
+   "max_shift": 1.15,
+   "model": [
+    "1",
+    0
+   ],
+   "width": 1024
+  }
+ },
+ "3": {
+  "class_type": "CFGNorm",
+  "inputs": {
+   "model": [
+    "2",
+    0
+   ],
+   "pre_cfg": false,
+   "strength": 1.0
+  }
+ },
+ "4": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "gpt_oss_20b_nvfp4.safetensors",
+   "device": "default",
+   "type": "lens"
+  }
+ },
+ "5": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": "a lighthouse at dusk, film grain"
+  }
+ },
+ "6": {
+  "_meta": {
+   "title": "Negative prompt"
+  },
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "4",
+    0
+   ],
+   "text": ""
+  }
+ },
+ "7": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ },
+ "8": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "denoise": 1.0,
+   "model": [
+    "2",
+    0
+   ],
+   "scheduler": "simple",
+   "steps": 20
+  }
+ },
+ "9": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ }
+}

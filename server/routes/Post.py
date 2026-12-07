@@ -591,9 +591,9 @@ async def route_post_from_job(request):
     index = int(index) if isinstance(index, int) or (isinstance(index, str) and index.isdigit()) else None
     if job.target == "civitai":
         from ...api.orchestration import OrchestrationError
-        from ...create import remote_runner
-        try:
-            files = await remote_runner.save_outputs(job, request, index)
+        from .Create import saved_civitai_outputs
+        try:  # the copies the automatic save made; only a missing one is fetched from Civitai
+            files = await saved_civitai_outputs(job.id, index, request)
         except OrchestrationError as e:
             return json_error(502 if not e.status else e.status, e.message, code=e.code, fix=e.fix)
         return web.json_response({"files": [{"filename": f["filename"], "subfolder": f["subfolder"],

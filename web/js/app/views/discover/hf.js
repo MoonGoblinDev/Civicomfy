@@ -1,6 +1,6 @@
 // Hugging Face repo detail: pick files (each with its folder), see what the family still needs, download.
 import { html, useEffect, useMemo, useState } from "../../html.js";
-import { useStore, back } from "../../store.js";
+import { useStore, back, navigate } from "../../store.js";
 import { postJson, errorText } from "../../api.js";
 import {
   ViewHeader, Button, Badge, Section, EmptyState, Skeleton, SearchInput, Checkbox, Callout, Select, StatusDot, toast,
@@ -10,6 +10,19 @@ import { queueItems, useFolders, DownloadsFooter, errorState, RefusalCallout, Sa
 import { loadDiscover, readDiscover } from "./cache.js";
 
 const MODEL_EXT = /\.(safetensors|sft|gguf|ckpt|pt|pth|bin)$/i;
+// .json files that are configs, not ComfyUI workflows.
+const NOT_WORKFLOW = /(^|\/)(config|model_index|generation_config|preprocessor_config|scheduler_config|special_tokens_map|added_tokens|vocab|merges|adapter_config|tokenizer[\w.-]*|[\w.-]*\.index|[\w.-]*_config)\.json$/i;
+
+/** ComfyUI workflows in a repo (.json / .zip, minus configs), the linked file first. */
+function workflowFiles(files, path) {
+  const dir = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+  // A folder with config.json / tokenizer.json holds a model: none of its .json files are workflows.
+  const modelDirs = new Set((files || []).filter((f) => /(^|\/)(config|tokenizer|model_index)\.json$/i.test(f.path)).map((f) => dir(f.path)));
+  const out = (files || []).filter((f) => /\.(json|zip)$/i.test(f.path) && !NOT_WORKFLOW.test(f.path) && !modelDirs.has(dir(f.path))
+    && !/(^|\/)(text_encoder|tokenizer|vae|unet|transformer|scheduler)s?\//i.test(f.path)
+    && !/(^|\/)(modules|unigram|config_[\w.-]+)\.json$/i.test(f.path));
+  return out.sort((a, b) => (b.path === path) - (a.path === path) || a.path.localeCompare(b.path));
+}
 
 function HfModelCard({ repo, revision, url, children }) {
   const key = ["readme", repo, revision];
@@ -47,7 +60,8 @@ function HfModelCard({ repo, revision, url, children }) {
 
 function picksFromLink(data, path) {
   const selected = path || data?.selected_path;
-  const file = selected && data?.files?.find((f) => f.path === selected && f.allowed);
+  // A linked workflow (.json / .zip) opens in Workflows from the list above; it isn't a model to download.
+  const file = selected && !/\.(json|zip)$/i.test(selected) && data?.files?.find((f) => f.path === selected && f.allowed);
   return file ? { [file.path]: file.suggested_folder || "" } : {};
 }
 
@@ -171,6 +185,17 @@ export function HfDetail({ repo, revision = "main", path = null, folder = null }
             ${data.last_modified ? html`<span>Updated ${formatDate(data.last_modified)}</span>` : null}
             ${data.revision !== "main" ? html`<span class="cv-mono">@${data.revision}</span>` : null}
           </div>
+          ${(() => {
+            const wfs = workflowFiles(data.files, path);
+            return wfs.length ? html`<${Callout} tone="info" icon="workflows" title=${wfs.length === 1 ? "A workflow in this repo" : `${wfs.length} workflows in this repo`}>
+              Civicomfy can save it to your workflows folder and download every model it uses.
+              <div class="cv-col" style="gap:6px;margin-top:8px">${wfs.slice(0, 12).map((f) => html`<div class="cv-row" key=${f.path} style="gap:8px">
+                <span class="cv-mono cv-small cv-ellipsis cv-grow" title=${f.path}>${f.path}</span>
+                <${Button} size="sm" variant=${f.path === path ? "primary" : "secondary"} icon="workflows"
+                  onClick=${() => navigate("workflows", { source: { source: "hf", repo: data.repo, revision: data.revision, path: f.path } })}>Open in Workflows<//>
+              </div>`)}${wfs.length > 12 ? html`<span class="cv-small cv-muted">Showing 12 of ${wfs.length}.</span>` : null}</div>
+            <//>` : null;
+          })()}
           ${data.gated && !hasToken ? html`<${RefusalCallout} refusal=${{ code: "hf_gated", message: "This repo is gated: accept its terms on huggingface.co, and add your Hugging Face token in Settings.",
             action: { kind: "settings", label: "Open Settings" } }} />` : null}
         </div>

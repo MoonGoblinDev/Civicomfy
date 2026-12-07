@@ -69,7 +69,7 @@ CASES = {
         sd_plan(controlnets=[{"name": "control_v11p_sd15_openpose_fp16.safetensors", "union_type": None},
                              {"name": "control_v11p_sd15_canny_fp16.safetensors", "union_type": None}])),
     "sdxl_txt2img": (form("sdxl", sampler="Euler a", width=1216, height=832), sd_plan(checkpoint="sd_xl_base_1.0.safetensors")),
-    "illustrious_clipskip_ignored": (form("illustrious", clip_skip=2, quantity=4, save_to_output=False),
+    "illustrious_clipskip_ignored": (form("illustrious", clip_skip=2, quantity=4),
                                      sd_plan(checkpoint="Illustrious-XL-v0.1.safetensors", loras=LORA[:1])),
     "pony_controlnet_union": (form("pony", control_nets=[{"image": POSE, "preprocessor": "none", "weight": 1}]),
                               sd_plan(checkpoint="v6.safetensors",
@@ -116,6 +116,56 @@ CASES = {
     "z_image_base": (form("z_image", model={"source": "builtin", "id": "base"}, negative_prompt="blurry"),
                      tpl_plan("z_image_base", "z_image_int8_convrot.safetensors", ["qwen_3_4b.safetensors"],
                               "ae.safetensors")),
+    "anima": (form("anima", negative_prompt="worst quality, low quality"),
+              tpl_plan("anima", "anima-base-v1.0.safetensors", ["qwen_3_06b_base.safetensors"],
+                       "qwen_image_vae.safetensors", loras=LORA[:1])),
+    "chroma": (form("chroma", negative_prompt="blurry, low quality"),
+               tpl_plan("chroma", "Chroma1-HD-fp8mixed.safetensors", ["t5xxl_fp8_e4m3fn_scaled.safetensors"],
+                        "ae.safetensors", loras=LORA[:1])),
+    "ernie_turbo": (form("ernie"),
+                    tpl_plan("ernie_turbo", "ernie-image-turbo.safetensors", ["ministral-3-3b.safetensors"],
+                             "flux2-vae.safetensors")),
+    "ernie_base": (form("ernie", model={"source": "builtin", "id": "base"}, negative_prompt="blurry"),
+                   tpl_plan("ernie", "ernie-image.safetensors", ["ministral-3-3b.safetensors"], "flux2-vae.safetensors")),
+    "krea2": (form("krea2", quantity=2),
+              tpl_plan("krea2", "krea2_turbo_int8_convrot.safetensors", ["qwen3vl_4b_int8_convrot.safetensors"],
+                       "qwen_image_vae.safetensors", loras=LORA[:1])),
+    "minimax_h3_image": (form("minimax_h3_image", quantity=2),
+                         tpl_plan("minimax_h3_image", "minimax_h3_image_pruned_int8_convrot.safetensors",
+                                  ["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"],
+                                  "minimax_h3_image_vae_fp16.safetensors")),
+    # --- 2026 open families (create/templates_2026.py) ---
+    "moss_image": (form("moss_image"), tpl_plan("moss_image", "moss_image_sft_int8_convrot.safetensors",
+                   ["qwen3.5_9b_w4a8_gptq.safetensors"], "flux2-vae_small.safetensors", loras=LORA[:1])),
+    "flux3_klein": (form("flux3_klein", quantity=2), tpl_plan("flux3_klein", "flux3-image-klein-int8-convrot.safetensors",
+                    ["qwen3vl_4b_int8_convrot.safetensors"], "flux2-vae.safetensors")),
+    "flux3_klein_base": (form("flux3_klein", model={"source": "builtin", "id": "base"}, negative_prompt="blurry"),
+                         tpl_plan("flux3_klein_base", "flux3-image-klein-base-int8-convrot.safetensors",
+                                  ["qwen3vl_4b_int8_convrot.safetensors"], "flux2-vae.safetensors")),
+    "lens": (form("lens"), tpl_plan("lens", "lens_bf16.safetensors", ["gpt_oss_20b_nvfp4.safetensors"],
+                                    "flux2-vae.safetensors", loras=LORA[:1])),
+    "lens_turbo": (form("lens", model={"source": "builtin", "id": "turbo"}), tpl_plan(
+        "lens_turbo", "lens_turbo_bf16.safetensors", ["gpt_oss_20b_nvfp4.safetensors"], "flux2-vae.safetensors")),
+    "mage_flow": (form("mage_flow", negative_prompt="blurry"), tpl_plan(
+        "mage_flow", "mage_flow_int8_convrot.safetensors", ["qwen3vl_4b_bf16.safetensors"], "mage_flow_vae_bf16.safetensors")),
+    "mage_flow_turbo": (form("mage_flow", model={"source": "builtin", "id": "turbo"}), tpl_plan(
+        "mage_flow_turbo", "mage_flow_turbo_int8_convrot.safetensors", ["qwen3vl_4b_bf16.safetensors"],
+        "mage_flow_vae_bf16.safetensors")),
+    "hidream_dev": (form("hidream"), tpl_plan("hidream_dev", "hidream_i1_dev_fp8.safetensors",
+                    ["clip_l_hidream.safetensors", "clip_g_hidream.safetensors", "t5xxl_fp8_e4m3fn_scaled.safetensors",
+                     "llama_3.1_8b_instruct_fp8_scaled.safetensors"], "ae.safetensors")),
+    "hidream_full": (form("hidream", model={"source": "builtin", "id": "full"}), tpl_plan(
+        "hidream_full", "hidream_i1_full_fp8.safetensors",
+        ["clip_l_hidream.safetensors", "clip_g_hidream.safetensors", "t5xxl_fp8_e4m3fn_scaled.safetensors",
+         "llama_3.1_8b_instruct_fp8_scaled.safetensors"], "ae.safetensors", loras=LORA[:1])),
+    "hidream_o1_dev": (form("hidream_o1"), tpl_plan("hidream_o1_dev", "hidream_o1_image_dev_fp8_scaled.safetensors",
+                                                    [], None)),
+    "hidream_o1": (form("hidream_o1", model={"source": "builtin", "id": "full"}, negative_prompt="blurry"),
+                   tpl_plan("hidream_o1", "hidream_o1_image_bf16.safetensors", [], None)),
+    "ming": (form("ming"), tpl_plan("ming", "ming_image_0.2_design_int8_convrot.safetensors",
+                                    ["ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors"], "ming_image_vae_bf16.safetensors")),
+    "boogu_turbo": (form("boogu"), tpl_plan("boogu_turbo", "boogu_image_turbo_fp8_scaled.safetensors",
+                                            ["qwen3vl_8b_fp8_scaled.safetensors"], "ae.safetensors")),
     "qwen_image": (form("qwen_image", negative_prompt=""),
                    tpl_plan("qwen_image", "qwen_image_fp8_e4m3fn.safetensors",
                             ["qwen_2.5_vl_7b_fp8_scaled.safetensors"], "qwen_image_vae.safetensors")),
@@ -197,10 +247,9 @@ class CoreRules(unittest.TestCase):
         g = GB.build(form("sd1", quantity=3), sd_plan())["prompt"]
         self.assertEqual([n["inputs"]["batch_size"] for n in g.values() if n["class_type"] == "EmptyLatentImage"], [3])
 
-    def test_preview_when_not_saving(self):
+    def test_always_saves(self):  # Create has no "don't save" option: every result goes to the output folder
         g = GB.build(form("sd1", save_to_output=False), sd_plan())["prompt"]
-        self.assertTrue(any(n["class_type"] == "PreviewImage" for n in g.values()))
-        self.assertFalse(any(n["class_type"] == "SaveImage" for n in g.values()))
+        self.assertTrue(any(n["class_type"] == "SaveImage" for n in g.values()))
 
     def test_variation_needs_image(self):
         f = form("sd1")

@@ -737,13 +737,16 @@ class _Walker:
         for value, hint in other:
             self.refs.append(_Ref(clean_model_name(value), None, node_type, "value", disabled=disabled, hint=hint))
 
-    def _add_properties(self, node: Dict[str, Any], node_type: str, disabled: bool):
+    def _add_properties(self, node: Dict[str, Any], node_type: str, disabled: bool,
+                        only: Optional[Set[str]] = None):
         props = node.get("properties")
         models = props.get("models") if isinstance(props, dict) else None
         if not isinstance(models, list):
             return
         for m in models[:100]:
             if not isinstance(m, dict) or not is_model_filename(m.get("name")):
+                continue
+            if only is not None and model_basename(str(m["name"])).lower() not in only:
                 continue
             url = m.get("url") if isinstance(m.get("url"), str) else None
             h = m.get("hash") if isinstance(m.get("hash"), str) else None
@@ -777,11 +780,12 @@ class _Walker:
             if not isinstance(ntype, str) or not ntype:
                 continue
             disabled = _node_disabled(node)
-            self._add_properties(node, ntype, disabled)
             if ntype in subgraphs:
+                self._add_properties(node, ntype, disabled)
                 continue  # handled above
             gname = _group_type_name(ntype)
             if gname is not None:
+                self._add_properties(node, ntype, disabled)
                 self._group_instance(node, groups.get(gname), disabled)
                 continue
             self._count_type(ntype, node)
@@ -792,6 +796,11 @@ class _Walker:
                 nid = str(node.get("id"))
                 values = [None if (nid, name) in skip else v for name, v in zip(info.widgets, values)]
             assigned, other = _assign_widgets(ntype, values, info)
+            # properties.models are the download hints of the template the node came from. Once the user picks
+            # another file in the dropdown, the template's file is no longer loaded: keep only matching hints.
+            loaded = {model_basename(str(v)).lower() for v, _f in assigned}
+            loaded |= {model_basename(str(v)).lower() for v, _h in other if is_model_filename(v)}
+            self._add_properties(node, ntype, disabled, only=loaded or None)
             self._add_values(ntype, assigned, other, disabled)
 
     def _promoted_inputs(self, sg: Dict[str, Any]) -> List[Optional[Tuple[str, str]]]:

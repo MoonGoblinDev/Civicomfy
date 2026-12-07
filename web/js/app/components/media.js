@@ -1,11 +1,17 @@
 // Thumb (with NSFW blur), ModelCard and FileRow.
-import { html, cx, useState } from "../html.js";
+import { html, cx, useState, useEffect } from "../html.js";
 import { Icon } from "./Icon.js";
 import { Badge, StatusDot } from "./core.js";
 import { useStore } from "../store.js";
 import { formatBytes, formatCount, nsfwLabel, timeUntil } from "../lib/format.js";
 
 const revealed = new Set();
+const revealListeners = new Set();  // every mounted Thumb: a reveal / hide shows on each copy of the image
+function setRevealed(key, on) {
+  if (on) revealed.add(key);
+  else revealed.delete(key);
+  revealListeners.forEach((fn) => fn());
+}
 
 /** A Civitai image URL resized on Civitai's CDN (`/width=N/`), so grids don't load originals. */
 export function civitaiImageUrl(url, width = 450) {
@@ -28,7 +34,10 @@ export function civitaiImageUrl(url, width = 450) {
 }
 
 export function isVideoUrl(url, type = null) {
-  return type === "video" || /\.(mp4|webm|mov)(\?|$)/i.test(String(url || ""));
+  const u = String(url || "");
+  // Civitai's poster frame of a video (".../anim=false,transcode=true,width=450/x.mp4") is a JPEG despite the name.
+  if (/[/,]anim=false[,/]/.test(u)) return false;
+  return type === "video" || /\.(mp4|webm|mov)(\?|$)/i.test(u);
 }
 
 /**
@@ -38,13 +47,19 @@ export function isVideoUrl(url, type = null) {
  * Clicking a blurred thumb reveals it (the click doesn't reach the parent).
  */
 export function Thumb({ src, type = null, nsfwLevel = 0, blurAt = null, alt = "", height = null, ratio = null, width = 450,
-  revealKey = null, badges = null, topBadges = null, rounded = 0, class: cls = "", style = "", onClick = null }) {
+  revealKey = null, badges = null, topBadges = null, rounded = 0, class: cls = "", style = "", onClick = null, controls = false }) {
   const threshold = useStore((s) => (blurAt !== null ? blurAt : s.prefs.nsfwBlurMinLevel));
   const key = revealKey || src || "";
   const [, bump] = useState(0);
+  useEffect(() => {
+    const fn = () => bump((n) => n + 1);
+    revealListeners.add(fn);
+    return () => revealListeners.delete(fn);
+  }, []);
   const [failed, setFailed] = useState(false);
   const level = Number(nsfwLevel) || 0;
-  const blur = threshold > 0 && level >= threshold && !revealed.has(key);
+  const mature = threshold > 0 && level >= threshold;
+  const blur = mature && !revealed.has(key);
   const video = isVideoUrl(src, type);
   const url = video ? src : civitaiImageUrl(src, width);
   const box = [
@@ -56,11 +71,17 @@ export function Thumb({ src, type = null, nsfwLevel = 0, blurAt = null, alt = ""
   const reveal = (e) => {
     e.stopPropagation();
     e.preventDefault();
-    revealed.add(key);
-    bump((n) => n + 1);
+    setRevealed(key, true);
+  };
+  const hide = (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setRevealed(key, false);
   };
   return html`<div class=${cx("cv-thumb", blur && "cv-blurred", cls)} style=${box} onClick=${onClick}>
     ${!src || failed ? html`<div class="cv-thumb-empty"><${Icon} name="image" size=${22} /></div>`
+      : video && controls && !blur ? html`<video src=${url} controls autoplay loop playsinline aria-label=${alt}
+          onError=${() => setFailed(true)}></video>`
       : video ? html`<video src=${url} muted loop playsinline preload="metadata" aria-label=${alt}
           onMouseEnter=${(e) => !blur && e.currentTarget.play?.().catch(() => {})}
           onMouseLeave=${(e) => e.currentTarget.pause?.()} onError=${() => setFailed(true)}></video>`
@@ -68,6 +89,8 @@ export function Thumb({ src, type = null, nsfwLevel = 0, blurAt = null, alt = ""
     ${blur ? html`<button type="button" class="cv-thumb-veil" onClick=${reveal} aria-label=${`Show ${nsfwLabel(level)} image`}>
       <${Icon} name="eye-off" size=${18} /><span>${nsfwLabel(level)}</span><span class="cv-tiny" style="font-weight:500">Click to show</span>
     </button>` : null}
+    ${mature && !blur ? html`<button type="button" class="cv-thumb-hide" onClick=${hide} aria-label="Hide this image again"
+      title="Hide again"><${Icon} name="eye-off" size=${14} /></button>` : null}
     ${topBadges ? html`<div class="cv-thumb-badges-top">${topBadges}</div>` : null}
     ${badges ? html`<div class="cv-thumb-badges">${badges}</div>` : null}
   </div>`;
@@ -93,7 +116,9 @@ export function modelState(item) {
  * Props: onOpen(item), selected, extra (vnode under the meta line), actions (vnode in the footer, right side).
  */
 export function ModelCard({ item, onOpen, selected = false, extra = null, actions = null, imageHeight = 176 }) {
-  const st = modelState(item);
+  // Generation only is an access badge on the image, like Paid / Early access, not a footer state.
+  const genOnly = !!item.flags?.generation_only && !item.installed && !item.state?.label;
+  const st = genOnly ? null : modelState(item);
   const creator = item.creator?.username || item.creator || "";
   const stats = item.stats || {};
   const meta = [
@@ -105,11 +130,12 @@ export function ModelCard({ item, onOpen, selected = false, extra = null, action
     ${item.base_model ? html`<${Badge} tone="overlay">${item.base_model}<//>` : null}`;
   const { paid, early_access: earlyAccess } = item.flags || {};
   const earlyAccessLeft = timeUntil(earlyAccess?.ends_at);
-  const accessBadges = paid || earlyAccess ? html`
+  const accessBadges = paid || earlyAccess || genOnly ? html`
+    ${genOnly ? html`<${Badge} tone="overlay" title="The creator allows generation only: it runs on Civitai, not downloadable">Generation only<//>` : null}
     ${paid ? html`<${Badge} tone="overlay">Paid<//>` : null}
     ${earlyAccess ? html`<${Badge} tone="overlay" title=${earlyAccessLeft ? `Early access ends in ${earlyAccessLeft}` : undefined}>Early access<//>` : null}` : null;
   return html`<article class=${cx("cv-mcard", selected && "cv-selected")} tabindex="0" role="button"
-       aria-label=${[item.name, item.type, item.base_model, paid && "Paid", earlyAccess && "Early access", st?.label].filter(Boolean).join(", ")}
+       aria-label=${[item.name, item.type, item.base_model, genOnly && "Generation only", paid && "Paid", earlyAccess && "Early access", st?.label].filter(Boolean).join(", ")}
       onClick=${() => onOpen?.(item)} onKeyDown=${(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen?.(item); } }}>
     <${Thumb} src=${item.image?.url} type=${item.image?.type} nsfwLevel=${item.image?.nsfw_level ?? item.nsfw_level ?? 0}
       revealKey=${`model-${item.source}-${item.id}`} height=${imageHeight} badges=${badges} topBadges=${accessBadges} alt="" />

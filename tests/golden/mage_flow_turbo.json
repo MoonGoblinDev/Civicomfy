@@ -1,0 +1,97 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "mage_flow_turbo_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3vl_4b_bf16.safetensors",
+   "device": "default",
+   "type": "mage"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "mage_flow_vae_bf16.safetensors"
+  }
+ },
+ "4": {
+  "_meta": {
+   "title": "Prompt"
+  },
+  "class_type": "TextEncodeMageFlowEdit",
+  "inputs": {
+   "batch_size": 1,
+   "clip": [
+    "2",
+    0
+   ],
+   "height": 1024,
+   "negative_prompt": "",
+   "prompt": "a lighthouse at dusk, film grain",
+   "vae": [
+    "3",
+    0
+   ],
+   "width": 1024
+  }
+ },
+ "5": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 5.0,
+   "denoise": 1.0,
+   "latent_image": [
+    "4",
+    2
+   ],
+   "model": [
+    "1",
+    0
+   ],
+   "negative": [
+    "4",
+    1
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "seed": 1234,
+   "steps": 30
+  }
+ },
+ "6": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "5",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "7": {
+  "_meta": {
+   "title": "Save image"
+  },
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "Civicomfy/create",
+   "images": [
+    "6",
+    0
+   ]
+  }
+ }
+}

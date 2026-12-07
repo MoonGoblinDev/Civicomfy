@@ -341,6 +341,14 @@ async def _plan_catalog(ctx: _Ctx, item: Dict[str, Any]):
         raise ItemError(404, "Unknown catalog variant", f"No catalog entry {variant_id[:100]!r}.")
     source = variant.get("source") if isinstance(variant.get("source"), dict) else {}
     filename = variant.get("filename") if isinstance(variant.get("filename"), str) else ""
+    custom = _custom_filename(item)
+    if custom and filename:
+        # A workflow may load the same file under another name (realesrganX4plusAnime_v1.pt). Keep the format:
+        # .pt / .pth / .ckpt / .bin are all PyTorch pickles; anything else must keep its extension.
+        pickles = {".pt", ".pth", ".ckpt", ".bin"}
+        old_ext, new_ext = os.path.splitext(filename)[1].lower(), os.path.splitext(custom)[1].lower()
+        if new_ext == old_ext or {old_ext, new_ext} <= pickles:
+            filename = custom
     folder = variant.get("folder") if isinstance(variant.get("folder"), str) else None
     extra = {"catalog_variant_id": variant_id.strip()}
     if variant.get("key"):

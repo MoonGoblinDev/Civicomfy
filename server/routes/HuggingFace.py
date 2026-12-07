@@ -252,18 +252,6 @@ async def route_hf_file(request):
 # ---------------------------------------------------------------------------
 # The Hugging Face token lives on the server (2.0). The browser only sees whether one is set.
 # ---------------------------------------------------------------------------
-def _hf_settings_allowed(request) -> Optional[web.Response]:
-    try:
-        from ...api import civitai_key as K
-        K.require_settings_change_allowed(request)
-    except ImportError:
-        return None
-    except Exception as e:  # SpendRefused("remote_client")
-        message = getattr(e, "message", None) or "Change this from the computer running ComfyUI."
-        return json_error(403, message, code="remote_client")
-    return None
-
-
 @prompt_server.routes.get("/civicomfy/hf/token")
 async def route_hf_token_status(request):
     from ..utils import hf_token_status
@@ -274,9 +262,6 @@ async def route_hf_token_status(request):
 async def route_hf_token_save(request):
     """Body: {token}. Saves it for this ComfyUI user (owner-only file). Also used once to migrate the 1.x setting."""
     from ..utils import hf_token_status, save_hf_token
-    refused = _hf_settings_allowed(request)
-    if refused is not None:
-        return refused
     try:
         data = await get_request_json(request)
     except web.HTTPException as http_err:
@@ -292,9 +277,6 @@ async def route_hf_token_save(request):
 @prompt_server.routes.delete("/civicomfy/hf/token")
 async def route_hf_token_delete(request):
     from ..utils import hf_token_status, save_hf_token
-    refused = _hf_settings_allowed(request)
-    if refused is not None:
-        return refused
     try:
         save_hf_token(request, None)
     except ValueError as e:

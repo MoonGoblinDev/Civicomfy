@@ -164,5 +164,17 @@ class OutputKinds(unittest.TestCase):
                          "2 images · 1 audio clip")
 
 
+class AlwaysSaved(unittest.TestCase):
+    def test_every_form_saves_to_the_output_folder(self):
+        for mid in ("video", "audio", "3d", "upscale", "background"):
+            mode = M.get(mid)
+            if mode is not None:
+                with self.subTest(mode=mid):
+                    self.assertIs(M.normalize(mode, {"save_to_output": False})[0]["save_to_output"], True)
+        f = F.default_form("sdxl")
+        f.update(prompt="x", save_to_output=False)
+        self.assertIs(F.normalize(f, "local")[0]["save_to_output"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

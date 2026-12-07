@@ -174,8 +174,26 @@ ECOSYSTEMS: List[dict] = [
          vae="hunyuan_video_vae", sizes=_sizes(("16:9", 848, 480), ("9:16", 480, 848), ("720p", 1280, 720)),
          fps=_fps(24), default_fps=24, default_seconds=3, steps=20, cfg=6.0, shift=7.0, negative=False, loras=True,
          vram_gb=24, civitai={"engine": "hunyuan"}),
+    # MiniMax H3's open weights (video_minimax_h3_t2v / _i2v): video and sound from one model. The hosted MiniMax H3
+    # (2K, Civitai) is a separate entry in video_hosted.py.
+    _eco("minimax_h3_local", "MiniMax H3 (local)", "minimax_h3", operations=[T2V, I2V, FLF], family="minimax_h3",
+         main={T2V: "main:minimax_h3:minimax_h3_fl2va_pruned_int8_convrot.safetensors"},
+         text_encoder="qwen3vl_32b_h3", video_vae="minimax_h3_video_vae", audio_vae="minimax_h3_audio_vae",
+         sizes=_sizes(("16:9", 864, 480), ("9:16", 480, 864), ("1:1", 640, 640)), fps=_fps(24), default_fps=24,
+         frames_grid=(17, 5), max_seconds=15, default_seconds=5, steps=20, negative=False, loras=True, audio=True,
+         vram_gb=32, notes="Video with sound from one model. Heavy: a 32B text encoder and a 20 GB video model."),
 ]
 ECOSYSTEMS += H.HOSTED
+for _e in ECOSYSTEMS:  # (both targets, local only, Civitai only): see Create's model card
+    _n = {"wan22_a14b": ("High- and low-noise experts.", "Two 14B models, about 14 GB each.", ""),
+          "ltx23": ("Video with a soundtrack.", "Two passes: half size, then a 2× latent upscale. The template's "
+                    "fixed schedule runs, so Steps don't apply here.", ""),
+          "ltx23_distilled": ("The fast LTX-2.3.", "The 2.3 two-pass graph with the distilled checkpoint and no extra "
+                              "LoRA (there's no official template for it).", "The cheapest video on Civitai."),
+          "minimax_h3_local": ("Video with sound from one model.", "Heavy: a 32B text encoder and a 20 GB video model.",
+                               "")}.get(_e["id"])
+    if _n:
+        _e["notes"], _e["notes_local"], _e["notes_civitai"] = _n
 _BY_ID = {e["id"]: e for e in ECOSYSTEMS}
 _LOCAL_IDS = [e["id"] for e in ECOSYSTEMS if not e.get("hosted")]
 _HOSTED_IDS = [e["id"] for e in ECOSYSTEMS if e.get("hosted")]
@@ -202,7 +220,7 @@ MODE = {
         {"key": "version", "kind": "select", "label": "Version", "options_from": "ecosystem.version_options",
          "show_if": {"ecosystem": _VERSION_IDS}},
         {"key": "operation", "kind": "operation", "label": "Operation"},
-        {"key": "image", "kind": "image", "label": "Start image", "show_if": {"operation": I2V, "ecosystem": _LOCAL_IDS},
+        {"key": "image", "kind": "image", "label": "Start image", "show_if": {"operation": [I2V, FLF], "ecosystem": _LOCAL_IDS},
          "hint": "The first frame. The size follows the resolution below."},
         {"key": "image", "kind": "image", "label": "Start image (first frame)",
          "show_if": {"operation": [I2V, FLF], "ecosystem": _HOSTED_IDS}},
@@ -300,6 +318,10 @@ TEMPLATE_DEFAULTS: Dict[str, Dict[str, Any]] = {
                             "unet": ["hunyuanvideo1.5_720p_t2v_fp16.safetensors"],
                             "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "vae": "hunyuanvideo15_vae_fp16.safetensors",
                             "shift": 7.0, "steps": 20, "cfg": 6.0, "size": (1280, 720, 121), "fps": 24},
+    "minimax_h3_local/t2v": {"template": "video_minimax_h3_t2v.json",
+                             "unet": ["minimax_h3_fl2va_pruned_int8_convrot.safetensors"],
+                             "clip": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                             "vae": "minimax_h3_video_vae_int8_convrot.safetensors", "fps": 24},
     "hunyuan_video15/i2v": {"template": "video_hunyuan_video_1.5_720p_i2v.json",
                             "unet": ["hunyuanvideo1.5_720p_i2v_fp16.safetensors"],
                             "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "vae": "hunyuanvideo15_vae_fp16.safetensors",
@@ -318,6 +340,11 @@ def ecosystem(eco_id: Optional[str]) -> dict:
 def frames_for(eco: dict, seconds: float, fps: int) -> int:
     """Frame count for a length: seconds × fps + 1, snapped to 4k+1 for Wan / Hunyuan and 8k+1 for LTX-Video 0.9
     (LTX-2.x takes seconds × fps + 1, like its templates)."""
+    grid = eco.get("frames_grid")
+    if grid:  # MiniMax H3: max(5, seconds × fps) snapped up to the 17k+5 grid, like its template
+        step, off = grid
+        n = max(off, int(round(float(seconds) * int(fps))))
+        return n + (off - n % step) % step
     n = int(round(float(seconds) * int(fps))) + 1
     rule = int(eco.get("frames_rule") or 0)
     if rule:
@@ -353,7 +380,7 @@ def normalize(raw: dict, target: str = "local") -> Tuple[dict, List[dict]]:
         form["priority"] = pr if pr in ("low", "normal", "high") else "low"
         return form, problems
     problems: List[dict] = []
-    op = raw.get("operation") if raw.get("operation") in (T2V, I2V) else T2V
+    op = raw.get("operation") if raw.get("operation") in (T2V, I2V, FLF) else T2V
     if op not in e["operations"]:
         problems.append(C.problem("operation", f"{e['label']} does only text to video."))
         op = T2V
@@ -366,11 +393,15 @@ def normalize(raw: dict, target: str = "local") -> Tuple[dict, List[dict]]:
         form["negative_prompt"] = str(neg if neg is not None else form["negative_prompt"])[:10000]
     else:
         form["negative_prompt"] = ""
-    if op == I2V:
+    if op in (I2V, FLF):
         img = C.image(raw.get("image")) or C.image((raw.get("images") or [None])[0])
         if not img:
             problems.append(C.problem("image", "Add a start image: from the canvas, the output folder or an upload."))
         form["image"], form["images"] = img, ([img] if img else [])
+    if op == FLF:
+        form["end_image"] = C.image(raw.get("end_image"))
+        if not form["end_image"]:
+            problems.append(C.problem("end_image", "Add the last frame."))
     size = next((s for s in e["size_options"] if s["value"] == raw.get("size")), None)
     if size is None and raw.get("width") and raw.get("height"):
         size = next((s for s in e["size_options"] if s["width"] == raw.get("width") and s["height"] == raw.get("height")),
@@ -815,7 +846,40 @@ def _hunyuan15(form: dict, plan: dict, e: dict) -> Graph:
     return g
 
 
-_RECIPES = {"wan": _wan, "wan_a14b": _wan_a14b, "ltxv": _ltxv, "ltx2": _ltx2, "hunyuan": _hunyuan,
+def _minimax_h3(form: dict, plan: dict, e: dict) -> Graph:
+    """MiniMax H3 (video_minimax_h3_t2v / _i2v): UNet (+ LoRAs) + CLIPLoader(minimax) + video and audio VAEs;
+    MiniMaxH3ImageToVideo (optional first / last frame) -> BasicGuider, res_multistep, BasicScheduler simple ->
+    VAEDecode + VAEDecodeAudio -> CreateVideo at 24 fps."""
+    g = Graph()
+    model = model_loras(g, Graph.o(g.add("UNETLoader", unet_name=plan["unet"], weight_dtype="default")),
+                        plan.get("loras"))
+    clip = Graph.o(g.add("CLIPLoader", clip_name=plan["text_encoder"], type="minimax", device="default"))
+    vae = Graph.o(g.add("VAELoader", vae_name=plan["vae"]))
+    audio_vae = Graph.o(g.add("VAELoader", title="Audio VAE", vae_name=plan["audio_vae"]))
+    frames = {}
+    op = form.get("operation") or T2V
+    if op in (I2V, FLF):
+        frames["first_frame"] = _start_image(g, form)
+    if op == FLF:
+        ref = image_ref(form.get("end_image"))
+        if not ref:
+            raise ValueError("First and last frame needs a last frame.")
+        frames["last_frame"] = Graph.o(g.add("LoadImage", title="Last frame", image=ref))
+    cond = g.add("MiniMaxH3ImageToVideo", clip=clip, vae=vae, prompt=form.get("prompt", ""),
+                 width=int(form["width"]), height=int(form["height"]), length=int(form["frames"]), **frames)
+    guider = g.add("BasicGuider", model=model, conditioning=Graph.o(cond, 0))
+    sched = g.add("BasicScheduler", model=model, scheduler="simple", steps=int(form.get("steps") or e["steps"]),
+                  denoise=1.0)
+    s = g.add("SamplerCustomAdvanced", noise=Graph.o(g.add("RandomNoise", noise_seed=int(form.get("seed") or 0))),
+              guider=Graph.o(guider), sampler=Graph.o(g.add("KSamplerSelect", sampler_name="res_multistep")),
+              sigmas=Graph.o(sched), latent_image=Graph.o(cond, 1))
+    video = g.add("VAEDecode", samples=Graph.o(s), vae=vae)
+    audio = g.add("VAEDecodeAudio", samples=Graph.o(s), vae=audio_vae) if form.get("generate_audio", True) else None
+    _save(g, Graph.o(video), form["fps"], Graph.o(audio) if audio else None)
+    return g
+
+
+_RECIPES = {"minimax_h3": _minimax_h3, "wan": _wan, "wan_a14b": _wan_a14b, "ltxv": _ltxv, "ltx2": _ltx2, "hunyuan": _hunyuan,
             "hunyuan15": _hunyuan15}
 
 

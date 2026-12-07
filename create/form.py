@@ -32,6 +32,8 @@ Form shape (what the UI sends; `normalize()` fills defaults and clamps):
 from __future__ import annotations
 
 import copy
+import math
+import sys
 import random
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -157,12 +159,13 @@ _API_CONTROLS = {"negative": False, "cfg": False, "steps": False, "sampler": Fal
 def _eco(id_, label, group, family, base_models, *, local, civitai, operations, sizes, samplers=None,
          presets=None, controls=None, quantity=(4, 4), size_step=16, size_range=(256, 2048),
          default_model=None, builtin_models=None, defaults=None, ops_civitai=None, local_why=None,
-         civitai_why=None, notes=None, vram_gb=None, default_negative="", requires_model=None):
+         civitai_why=None, notes=None, vram_gb=None, default_negative="", requires_model=None, size_mp=None):
     ctrl = dict(controls or _SD_CONTROLS)
     return {"id": id_, "label": label, "group": group, "family": family, "base_models": list(base_models),
             "local": local, "civitai": civitai, "operations": list(operations),
             "operations_civitai": list(ops_civitai if ops_civitai is not None else operations),
-            "sizes": sizes, "size_step": size_step, "size_range": list(size_range), "samplers": samplers or [],
+            "sizes": sizes, "size_step": size_step, "size_range": list(size_range),
+            "size_mp": list(size_mp) if size_mp else None, "samplers": samplers or [],
             "presets": presets or _presets((4, 7, 10), (15, 25, 40)), "controls": ctrl,
             "quantity": {"local": quantity[0], "civitai": quantity[1]}, "default_model": default_model,
             "builtin_models": builtin_models or [], "defaults": defaults or {}, "local_why": local_why,
@@ -284,6 +287,16 @@ _add(_eco("z_image", "Z-Image", "Z-Image", "z_image", ["ZImageTurbo", "ZImageBas
           default_model={"source": "builtin", "id": "turbo"},
           defaults={"cfg_scale": 1, "steps": 8, "sampler": "res_multistep", "scheduler": "simple", "width": 1024,
                     "height": 1024}, vram_gb=8, notes="Turbo ignores the negative prompt."))
+_add(_eco("anima", "Anima", "Other open models", "anima", ["Anima"], local="template",
+          civitai={"engine": "sdcpp", "ecosystem": "anima"}, operations=["createImage"], sizes=SIZES_MP1,
+          samplers=SAMPLERS_FLUX, presets=_presets((3, 4, 6), (20, 30, 40)),
+          controls=dict(_TEMPLATE_CONTROLS, scheduler=False), quantity=(4, 12),
+          # The official model is on Civitai (CircleStone Labs x Comfy Org); Swap lists its other versions.
+          default_model=_civ_model(2458426, 3499121, "Anima", "turbo-v1.2b", "Anima",
+                                   "urn:air:anima:checkpoint:civitai:2458426@3499121", "anima-turbo-v1.2b.safetensors",
+                                   4182230656),
+          defaults={"cfg_scale": 1, "steps": 10, "sampler": "euler", "width": 1024, "height": 1024}, vram_gb=8,
+          notes="A 2B anime model with the Qwen 0.6B text encoder and the Qwen Image VAE."))
 _add(_eco("qwen_image", "Qwen Image", "Qwen", "qwen_image", ["Qwen"], local="template",
           civitai={"engine": "sdcpp", "ecosystem": "qwen", "model": "20b"},
           operations=["createImage", "createVariant", "editImage"], sizes=SIZES_QWEN, samplers=SAMPLERS_QWEN,
@@ -321,18 +334,63 @@ _add(_eco("wan22_a14b", "Wan 2.2 14B", "Wan", "wan22_a14b", ["Wan Video 2.2 T2V-
                     "height": 1024}, vram_gb=24,
           notes="Two 14B models (high and low noise), each about 14 GB."))
 
-# Families Civitai can generate with that Civicomfy can't build a local graph for yet.
-for _id, _label, _fam, _bm, _civ, _ops in [
-    ("anima", "Anima", "anima", ["Anima"], {"engine": "sdcpp", "ecosystem": "anima"}, ["createImage"]),
-    ("ernie", "ERNIE Image", "ernie_image", ["Ernie"], {"engine": "comfy", "ecosystem": "ernie", "model": "ernie"},
-     ["createImage"]),
-    ("chroma", "Chroma", "chroma", ["Chroma"], {"engine": "comfy", "ecosystem": "chroma"}, ["createImage"]),
-]:
-    _add(_eco(_id, _label, "Other open models", _fam, _bm, local=None, civitai=_civ, operations=_ops,
-              sizes=SIZES_MP1, samplers=SAMPLERS_FLUX, presets=_presets((3, 4, 6), (20, 30, 40)),
-              controls=dict(_TEMPLATE_CONTROLS, scheduler=False), quantity=(1, 12), requires_model=_id == "chroma",
-              defaults={"cfg_scale": 4, "steps": 30, "sampler": "euler", "width": 1024, "height": 1024},
-              local_why="Not yet on this machine: Civicomfy can't build this family's graph yet. Run it on Civitai."))
+# Other open models, each rebuilt from its official ComfyUI template (create/templates.py).
+_OPEN_CONTROLS = dict(_TEMPLATE_CONTROLS, scheduler=False)
+_add(_eco("ernie", "ERNIE Image", "Other open models", "ernie_image", ["Ernie"], local="template",
+          civitai={"engine": "comfy", "ecosystem": "ernie", "model": "ernie"}, operations=["createImage"],
+          sizes=SIZES_MP1, samplers=SAMPLERS_FLUX, presets=_presets((1, 4, 5), (8, 20, 30)), controls=_OPEN_CONTROLS,
+          quantity=(4, 12), builtin_models=[
+              {"id": "turbo", "label": "ERNIE Image Turbo", "variant_id": "main:ernie_image:ernie-image-turbo.safetensors",
+               "recipe": "ernie_turbo", "defaults": {"steps": 8, "cfg_scale": 1}},
+              {"id": "base", "label": "ERNIE Image", "variant_id": "main:ernie_image:ernie-image.safetensors",
+               "recipe": "ernie", "defaults": {"steps": 20, "cfg_scale": 4}}],
+          default_model={"source": "builtin", "id": "turbo"},
+          defaults={"cfg_scale": 1, "steps": 8, "sampler": "euler", "width": 1024, "height": 1024}, vram_gb=16,
+          notes="Turbo ignores the negative prompt; the base model uses it."))
+_add(_eco("chroma", "Chroma", "Other open models", "chroma", ["Chroma"], local="template",
+          civitai={"engine": "comfy", "ecosystem": "chroma"}, operations=["createImage"], sizes=SIZES_MP1,
+          samplers=SAMPLERS_FLUX, presets=_presets((3, 3.5, 5), (20, 26, 40)), controls=_OPEN_CONTROLS,
+          quantity=(4, 12), builtin_models=[
+              {"id": "chroma1_hd", "label": "Chroma1-HD", "variant_id": "main:chroma:Chroma1-HD-fp8mixed.safetensors",
+               "recipe": "chroma"}],
+          default_model={"source": "builtin", "id": "chroma1_hd"},
+          defaults={"cfg_scale": 3.5, "steps": 26, "sampler": "euler", "width": 1024, "height": 1024}, vram_gb=12))
+ECOSYSTEMS["chroma"]["civitai_needs_model"] = True
+# Krea 2's ~1 MP buckets (Civitai's krea2.graph.ts): the sizes both its FAL tiers and its comfy builds take.
+SIZES_KREA2 = _sizes(("16:9", 1376, 768), ("4:3", 1184, 896), ("3:2", 1248, 832), ("1:1", 1024, 1024),
+                     ("4:5", 928, 1152), ("2:3", 832, 1248), ("9:16", 768, 1376))
+_add(_eco("krea2", "Krea 2", "Other open models", "krea2", ["Krea 2", "Krea 2 Turbo"], local="template",
+          civitai={"engine": "comfy", "ecosystem": "krea2"},
+          operations=["createImage"], sizes=SIZES_KREA2, samplers=SAMPLERS_FLUX, presets=_presets((1, 1, 2), (6, 8, 12)),
+          controls=_OPEN_CONTROLS, quantity=(4, 4), builtin_models=[
+              {"id": "turbo", "label": "Krea 2 Turbo", "variant_id": "main:krea2:krea2_turbo_int8_convrot.safetensors",
+               "recipe": "krea2"}],
+          default_model={"source": "builtin", "id": "turbo"},
+          defaults={"cfg_scale": 1, "steps": 8, "sampler": "euler", "width": 1024, "height": 1024}, vram_gb=16,
+          notes="Turbo: 8 steps, ignores the negative prompt."))
+# MiniMax H3 Image's 2K table (Civitai's minimax-h3-image.graph.ts): the engine takes 4 to 20 MP, so these are its
+# smallest sizes at each ratio. Its official template runs at 2048 x 2048 too.
+SIZES_H3_IMAGE = _sizes(("16:9", 2784, 1568), ("3:2", 2560, 1696), ("4:3", 2400, 1792), ("1:1", 2048, 2048),
+                        ("3:4", 1792, 2400), ("2:3", 1696, 2560), ("9:16", 1568, 2784))
+_add(_eco("minimax_h3_image", "MiniMax H3 Image", "Other open models", "minimax_h3_image", ["MiniMax H3 Image"],
+          local="template", civitai={"engine": "comfy", "ecosystem": "h3-image"},
+          operations=["createImage"], sizes=SIZES_H3_IMAGE, samplers=SAMPLERS_FLUX, presets=_presets((1, 1, 2), (4, 6, 10)),
+          size_range=(512, 5120), size_mp=(4, 20), size_step=32,
+          controls=_OPEN_CONTROLS, quantity=(2, 4), builtin_models=[
+              {"id": "h3_image", "label": "MiniMax H3 Image",
+               "variant_id": "main:minimax_h3_image:minimax_h3_image_pruned_int8_convrot.safetensors",
+               "recipe": "minimax_h3_image"}],
+          default_model={"source": "builtin", "id": "h3_image"},
+          defaults={"cfg_scale": 1, "steps": 6, "sampler": "euler", "width": 2048, "height": 2048}, vram_gb=32,
+          notes="Heavy: a 32B text encoder."))
+
+# CFG / steps that suit each version, applied when the model changes (Create's Swap and version menu): keyed by
+# Civitai version id, else by the version's base model. Krea 2 values are Civitai's own (krea2.graph.ts).
+ECOSYSTEMS["krea2"]["model_defaults"] = {
+    "3072329": {"cfg_scale": 3.5, "steps": 30}, "3072332": {"cfg_scale": 1, "steps": 8},
+    "Krea 2": {"cfg_scale": 3.5, "steps": 30}, "Krea 2 Turbo": {"cfg_scale": 1, "steps": 8}}
+# Anima: the turbo versions are distilled (CFG 1, ~10 steps); base / aesthetic are not (ComfyUI's template: 30 / 4).
+ECOSYSTEMS["anima"]["model_defaults"] = {"turbo": {"cfg_scale": 1, "steps": 10}, "*": {"cfg_scale": 4, "steps": 30}}
 
 # API-only models: they only run on their maker's servers (catalog classification "api_only").
 for _id, _label, _fam, _civ, _ops in [
@@ -352,6 +410,105 @@ for _id, _label, _fam, _civ, _ops in [
               defaults={"width": 1024, "height": 1024},
               local_why="API-only model: it only runs on its maker's servers, so it can't run on your GPU. "
                         "Run it on Civitai."))
+
+# 2026 additions (MOSS, Flux.3 Klein, Lens, HiDream, Flux.3, MAI...): create/families_2026.py.
+from . import families_2026 as F26  # noqa: E402
+F26.register(_add, sys.modules[__name__])
+
+# ---------------------------------------------------------------------------------------------------------------
+# Controls per target and version: a field shows only where the model uses it. Each override is
+# {"all": {...}, "local": {...}, "civitai": {...}} on the ecosystem ("control_overrides"), on a built-in model, or in
+# the ecosystem's "model_control_overrides" (keyed like model_defaults: version id, base model, a word in the version
+# name, "*"). tests/test_create_controls.py checks every shown field changes the graph or the Civitai request.
+# "negative": "cfg>1" shows the negative prompt only when CFG is above 1 (the handler drops it at CFG 1).
+# ---------------------------------------------------------------------------------------------------------------
+def _ov(eid, model=None, **targets):
+    e = ECOSYSTEMS[eid]
+    if model is None:
+        tgt = e.setdefault("control_overrides", {})
+    else:
+        bm = next((b for b in e["builtin_models"] if b["id"] == model), None)
+        tgt = bm.setdefault("control_overrides", {}) if bm else e.setdefault("model_control_overrides", {}).setdefault(model, {})
+    for t, v in targets.items():
+        tgt.setdefault(t, {}).update(v)
+
+
+_OFF = dict.fromkeys
+# Ecosystem-wide
+_ov("minimax_h3_image", all={"negative": False}, civitai=_OFF(["cfg", "steps", "sampler"], False))  # handler sends none
+_ov("flux2_klein_4b", local={"scheduler": False})  # the template's Flux2Scheduler takes no scheduler name
+_ov("flux2_klein_9b", local={"scheduler": False})
+_ov("mage_flow", civitai={"negative": False})
+_ov("flux1_kontext", civitai=_OFF(["steps", "sampler", "scheduler"], False))
+for _e in ("z_image", "qwen_image", "krea2"):
+    _ov(_e, civitai={"sampler": False})
+for _e in ("wan22_5b", "wan22_a14b"):
+    _ov(_e, civitai={"sampler": False, "scheduler": False})
+_ov("flux3", all={"seed": False})
+_ov("ming", local={"cfg": False, "negative": False}, civitai={"negative": "cfg>1"})  # local: BasicGuider, no CFG
+# Distilled / turbo versions: the negative prompt is zeroed or unused
+for _e in ("flux2_klein_4b", "flux2_klein_9b"):
+    _ov(_e, "distilled", local={"negative": False})
+    _ov(_e, _e.replace("flux2_klein_", "Flux.2 Klein ").replace("4b", "4B").replace("9b", "9B"), local={"negative": False})
+_ov("z_image", "turbo", local={"negative": False})
+_ov("z_image", "ZImageTurbo", local={"negative": False})
+_ov("ernie", "turbo", local={"negative": False})
+_ov("krea2", "turbo", all={"negative": False})
+_ov("krea2", "Krea 2 Turbo", all={"negative": False})
+_ov("flux3_klein", "klein", all={"negative": False}, civitai={"cfg": False, "steps": False})
+_ov("flux3_klein", "Flux.3 Klein", all={"negative": False}, civitai={"cfg": False, "steps": False})
+_ov("boogu", "turbo", all={"negative": False})
+# HiDream on Civitai: Dev / Fast run at fixed settings with no negative prompt or LoRAs; Full at fixed CFG / steps
+for _m in ("dev", "fast"):
+    _ov("hidream", _m, civitai={"negative": False, "cfg": False, "steps": False, "resources": []})
+_ov("hidream", "full", civitai={"cfg": False, "steps": False})
+
+
+# Model notes: (both targets, local only, Civitai only). Field behaviour (no negative prompt, fixed steps...) isn't
+# repeated here: the form hides what a model ignores.
+_NOTES = {
+    "flux1": ("CFG here is Flux's guidance; 3.5 is the model's own.", "", ""),
+    "flux2_klein_4b": ("", "", ""), "flux2_klein_9b": ("", "", ""), "z_image": ("", "", ""), "ernie": ("", "", ""),
+    "krea2": ("", "", ""), "flux3_klein": ("", "", ""), "mage_flow": ("", "", ""), "hidream": ("", "", ""),
+    "anima": ("", "A 2B anime model with the Qwen 0.6B text encoder and the Qwen Image VAE.", ""),
+    "qwen_image": ("", "Edit uses Qwen-Image-Edit 2511, downloaded separately.", ""),
+    "wan22_a14b": ("", "Two 14B models (high and low noise), each about 14 GB.", ""),
+    "minimax_h3_image": ("", "Heavy: a 32B text encoder.", ""),
+    "moss_image": ("Strong at text and posters.", "A 9B Qwen 3.5 text encoder.", ""),
+    "lens": ("", "Its text encoder is GPT-OSS 20B in NVFP4 (13 GB), fastest on recent NVIDIA GPUs.", ""),
+    "hidream_o1": ("", "A pixel-space model: one checkpoint holds the model, its text encoder and its decoder.", ""),
+    "ming": ("Designs and layouts with text.", "This runs ComfyUI's Ming Image 0.2 files; Civitai lists 0.1.", ""),
+    "boogu": ("", "Only Turbo runs here; ComfyUI has no template for Base.", ""),
+    "fibo2": ("", "", "Bria charges a licence fee per image."),
+    "ideogram": ("Strong at typography.", "", "Ideogram 4.0 (open weights) is switched off on Civitai."),
+}
+for _id, (_both, _loc, _civ) in _NOTES.items():
+    ECOSYSTEMS[_id].update(notes=_both, notes_local=_loc, notes_civitai=_civ)
+
+
+def _model_override(e: dict, model: Optional[dict]) -> dict:
+    bm = builtin_model(e, model)
+    if bm is None and isinstance(model, dict) and model.get("version_id") is not None:
+        bm = next((b for b in e.get("builtin_models") or [] if b.get("civitai_version") == model.get("version_id")), None)
+    if bm is not None:
+        return bm.get("control_overrides") or {}
+    table = e.get("model_control_overrides") or {}
+    if not table or not isinstance(model, dict):
+        return {}
+    name = str(model.get("version_name") or model.get("name") or model.get("filename") or "").lower()
+    return (table.get(str(model.get("version_id"))) or table.get(model.get("base_model") or "")
+            or next((v for k, v in table.items() if k != "*" and not k.isdigit() and k.lower() in name), None)
+            or table.get("*") or {})
+
+
+def controls_for(e: dict, form: Optional[dict], target: str) -> dict:
+    """The controls that apply to this ecosystem, model version and target (see control_overrides above)."""
+    c = copy.deepcopy(e["controls"])
+    for ov in (e.get("control_overrides") or {}, _model_override(e, (form or {}).get("model"))):
+        c.update(ov.get("all") or {})
+        c.update(ov.get(target) or {})
+    return c
+
 
 DEFAULT_ECOSYSTEM = "sdxl"
 
@@ -386,6 +543,22 @@ def schema() -> dict:
 
 def ecosystem(eco_id: Optional[str]) -> dict:
     return ECOSYSTEMS.get(str(eco_id or "")) or ECOSYSTEMS[DEFAULT_ECOSYSTEM]
+
+
+# Civitai's official Krea 2 versions (krea2.graph.ts) and MiniMax H3 Image's (minimax-h3-image.graph.ts).
+KREA2_FAL_SIZES = {2983023: "medium", 2983022: "large"}
+KREA2_COMFY_BUILDS = {3072329: "raw", 3072332: "turbo"}
+H3_IMAGE_VERSION_ID = 3463368
+
+
+def _workflow_meta(form: dict) -> dict:
+    workflow = {"tags": ["civicomfy"], "upgradeMode": "manual" if not form.get("mature") else "automatic"}
+    if form.get("mature"):
+        workflow["allowMatureContent"] = True
+        workflow["currencies"] = ["yellow"]
+    else:
+        workflow["allowMatureContent"] = False
+    return workflow
 
 
 def builtin_model(eco: dict, model: Optional[dict]) -> Optional[dict]:
@@ -532,6 +705,7 @@ def normalize(raw: Optional[dict], target: str = "local") -> Tuple[dict, List[di
     if bm:
         for k, v in (bm.get("defaults") or {}).items():
             form[k] = v
+    ctrl = controls_for(e, form, target)
 
     form["prompt"] = str(raw.get("prompt") or "")[:MAX_PROMPT]
     if not form["prompt"].strip() and op != "editImage":
@@ -545,6 +719,14 @@ def normalize(raw: Optional[dict], target: str = "local") -> Tuple[dict, List[di
     step = e["size_step"]
     w = int(_clamp(raw.get("width", form["width"]), lo, hi, form["width"]))
     h = int(_clamp(raw.get("height", form["height"]), lo, hi, form["height"]))
+    if e.get("size_mp"):  # e.g. MiniMax H3 Image takes 4 to 20 MP: scale to fit, keeping the ratio
+        mp_lo, mp_hi = (v * 1_048_576 for v in e["size_mp"])  # Civitai's megapixel is 2^20 pixels
+        area = w * h
+        if area < mp_lo or area > mp_hi:
+            k = math.sqrt((mp_lo if area < mp_lo else mp_hi) / area)
+            rnd = math.ceil if area < mp_lo else math.floor
+            w = int(_clamp(rnd(w * k / step) * step, lo, hi, w))
+            h = int(_clamp(rnd(h * k / step) * step, lo, hi, h))
     form["width"], form["height"] = _round_to(w, step), _round_to(h, step)
     form["aspect"] = str(raw.get("aspect") or form["aspect"])[:20]
 
@@ -555,6 +737,8 @@ def normalize(raw: Optional[dict], target: str = "local") -> Tuple[dict, List[di
         form["cfg_scale"] = round(_clamp(raw.get("cfg_scale", form["cfg_scale"]), 0, 30, form["cfg_scale"] or 7), 2)
     if ctrl["steps"]:
         form["steps"] = int(_clamp(raw.get("steps", form["steps"]), 1, 150, form["steps"] or 25))
+    if ctrl["negative"] == "cfg>1" and not float(form.get("cfg_scale") or 0) > 1:
+        form["negative_prompt"] = ""  # the handler drops it at CFG 1
     if ctrl["sampler"]:
         allowed = {s["value"] for s in e["samplers"]}
         s = raw.get("sampler")
@@ -626,7 +810,7 @@ def normalize(raw: Optional[dict], target: str = "local") -> Tuple[dict, List[di
     pr = raw.get("priority")
     form["priority"] = pr if pr in [p["id"] for p in PRIORITIES] else "low"
     form["mature"] = bool(raw.get("mature", False))
-    form["save_to_output"] = bool(raw.get("save_to_output", True))
+    form["save_to_output"] = True  # every result is saved to the output folder (Create has no opt-out)
     return form, problems
 
 
@@ -654,6 +838,8 @@ def target_support(form: dict, version_info: Optional[dict] = None, family_class
     if civ_ok and op not in e["operations_civitai"]:
         civ_ok, civ_why = False, f"Civitai can't do {_op_label(op)} for {e['label']}. Run it here."
     model = form.get("model") or {}
+    if civ_ok and e.get("civitai_needs_model") and model.get("source") != "civitai":
+        civ_ok, civ_why = False, f"On Civitai, {e['label']} runs a model picked from Civitai. Swap the model, or run it here."
     if model.get("source") == "local" or any(r.get("source") == "local" for r in form.get("resources") or []):
         civ_ok, civ_why = False, "A model from this machine isn't on Civitai, so it can't run there. Run it here."
     if isinstance(version_info, dict):
@@ -713,7 +899,7 @@ def to_orchestration(form: dict) -> dict:
     images: List[dict] = []
     unsupported: List[str] = []
     engine = civ.get("engine")
-    ctrl = e["controls"]
+    ctrl = controls_for(e, form, "civitai")
     bm = builtin_model(e, form.get("model"))
 
     def put_image(key: str, img: Optional[dict], index: Optional[int] = None):
@@ -735,6 +921,11 @@ def to_orchestration(form: dict) -> dict:
             else:
                 unsupported.append(f"{r.get('name') or 'A LoRA'} has no Civitai reference.")
 
+    if civ.get("spec"):  # create/families_2026.py: the input Civitai's own handler builds
+        inp.update(F26.civitai_input(e, form, bm, op, loras, put_image, _air, unsupported))
+        inp.setdefault("outputFormat", form.get("output_format") or "png")
+        return {"step": {"$type": "imageGen", "name": "civicomfy", "priority": form.get("priority") or "low",
+                         "input": inp}, "workflow": _workflow_meta(form), "images": images, "unsupported": unsupported}
     if engine in ("sdcpp", "comfy") and civ.get("ecosystem") in ("sd1", "sdxl"):
         sampler_c, sched_c = S.to_comfy(form.get("sampler"), form.get("scheduler"))
         use_comfy = bool(form.get("control_nets")) or sampler_c not in _SDCPP_NATIVE
@@ -788,6 +979,31 @@ def to_orchestration(form: dict) -> dict:
     elif engine == "sdcpp" and civ.get("ecosystem") == "anima":
         inp.update({"engine": "sdcpp", "ecosystem": "anima", "operation": op})
         inp["sampleMethod"], inp["schedule"] = S.to_sdcpp(form.get("sampler"), form.get("scheduler") or "simple")
+    elif engine == "comfy" and civ.get("ecosystem") == "krea2":
+        # Civitai's krea2.handler.ts: Raw / Turbo and community fine-tunes run as comfy builds (euler / simple), a
+        # fine-tune riding along as diffusionModel; the Medium / Large versions are FAL size tiers.
+        m = form.get("model") if isinstance(form.get("model"), dict) else {}
+        vid = m.get("version_id") if m.get("source") == "civitai" else None
+        if vid in KREA2_FAL_SIZES:
+            inp.update({"engine": "fal", "model": "krea2", "operation": "createImage", "size": KREA2_FAL_SIZES[vid],
+                        "aspectRatio": _aspect(form.get("width"), form.get("height"),
+                                               ["16:9", "4:3", "3:2", "1:1", "4:5", "2:3", "9:16"])})
+            engine, op = "fal", None
+            if loras:
+                unsupported.append("Krea 2 Medium and Large don't take LoRAs on Civitai.")
+                loras = {}
+        else:
+            build = KREA2_COMFY_BUILDS.get(vid) or ("turbo" if not vid or m.get("base_model") == "Krea 2 Turbo" else "raw")
+            inp.update({"engine": "comfy", "ecosystem": "krea2", "model": build, "operation": op,
+                        "sampler": "euler", "scheduler": "simple"})
+            if vid and vid not in KREA2_COMFY_BUILDS and _air(m):
+                inp["diffusionModel"] = _air(m)
+    elif engine == "comfy" and civ.get("ecosystem") == "h3-image":
+        # Civitai's minimax-h3-image.handler.ts: no sampler, scheduler, CFG, steps or negative prompt.
+        inp.update({"engine": "comfy", "ecosystem": "h3-image", "operation": op})
+        m = form.get("model") if isinstance(form.get("model"), dict) else {}
+        if m.get("source") == "civitai" and m.get("version_id") != H3_IMAGE_VERSION_ID and _air(m):
+            inp["diffusionModel"] = _air(m)
     elif engine == "comfy":
         inp.update({"engine": "comfy", "ecosystem": civ["ecosystem"], "operation": op})
         if civ.get("model"):
@@ -835,14 +1051,15 @@ def to_orchestration(form: dict) -> dict:
         op = None
 
     inp["prompt"] = form.get("prompt", "")
-    if ctrl.get("negative") and form.get("negative_prompt") and engine not in ("flux1-kontext",):
+    bare = engine == "fal" or civ.get("ecosystem") == "h3-image"  # take no negative prompt, CFG or steps
+    if ctrl.get("negative") and form.get("negative_prompt") and engine not in ("flux1-kontext",) and not bare:
         inp["negativePrompt"] = form["negative_prompt"]
-    if engine not in ("wan", "flux1-kontext") and "width" not in inp and "aspectRatio" not in inp and "imageSize" not in inp:
+    if engine not in ("wan", "flux1-kontext", "fal") and "width" not in inp and "aspectRatio" not in inp and "imageSize" not in inp:
         if op != "editImage":
             inp["width"], inp["height"] = int(form["width"]), int(form["height"])
-    if ctrl.get("cfg") and form.get("cfg_scale") is not None and engine not in ("wan", "flux1-kontext"):
+    if ctrl.get("cfg") and form.get("cfg_scale") is not None and engine not in ("wan", "flux1-kontext") and not bare:
         inp["cfgScale"] = float(form["cfg_scale"])
-    if ctrl.get("steps") and form.get("steps") and engine not in ("wan", "flux1-kontext"):
+    if ctrl.get("steps") and form.get("steps") and engine not in ("wan", "flux1-kontext") and not bare:
         inp["steps"] = int(form["steps"])
     if form.get("seed") is not None:
         inp["seed"] = int(form["seed"]) if engine in ("sdcpp", "comfy") else int(form["seed"]) % (2 ** 31)
@@ -857,12 +1074,7 @@ def to_orchestration(form: dict) -> dict:
             put_image("images", img, i)
     inp["outputFormat"] = form.get("output_format") or "png"
 
-    workflow = {"tags": ["civicomfy"], "upgradeMode": "manual" if not form.get("mature") else "automatic"}
-    if form.get("mature"):
-        workflow["allowMatureContent"] = True
-        workflow["currencies"] = ["yellow"]
-    else:
-        workflow["allowMatureContent"] = False
+    workflow = _workflow_meta(form)
     return {"step": {"$type": "imageGen", "name": "civicomfy", "priority": form.get("priority") or "low",
                      "input": inp},
             "workflow": workflow, "images": images, "unsupported": unsupported}

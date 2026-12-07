@@ -216,5 +216,25 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(o["step"]["input"]["ecosystem"], "sdxl")
 
 
+class SizeLimits(unittest.TestCase):
+    def test_every_listed_size_is_allowed(self):
+        for eid, e in F.ECOSYSTEMS.items():
+            lo, hi = e["size_range"]
+            for sz in e["sizes"]:
+                with self.subTest(eco=eid, size=sz["aspect"]):
+                    f = F.default_form(eid)
+                    f.update(prompt="x", width=sz["width"], height=sz["height"])
+                    n, _ = F.normalize(f, "civitai")
+                    self.assertEqual((n["width"], n["height"]), (sz["width"], sz["height"]))
+
+    def test_h3_image_scales_into_4_to_20_megapixels(self):
+        for w, h in [(1024, 1024), (1344, 768), (5120, 5120), (2048, 1568)]:
+            f = F.default_form("minimax_h3_image")
+            f.update(prompt="x", width=w, height=h)
+            n, _ = F.normalize(f, "civitai")
+            self.assertTrue(4 * 2 ** 20 <= n["width"] * n["height"] <= 20 * 2 ** 20, (w, h, n["width"], n["height"]))
+            self.assertAlmostEqual(n["width"] / n["height"], w / h, delta=0.05)
+
+
 if __name__ == "__main__":
     unittest.main()

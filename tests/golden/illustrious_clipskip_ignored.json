@@ -100,10 +100,11 @@
  },
  "8": {
   "_meta": {
-   "title": "Preview image"
+   "title": "Save image"
   },
-  "class_type": "PreviewImage",
+  "class_type": "SaveImage",
   "inputs": {
+   "filename_prefix": "Civicomfy/create",
    "images": [
     "7",
     0

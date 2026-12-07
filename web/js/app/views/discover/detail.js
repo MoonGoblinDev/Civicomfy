@@ -5,11 +5,12 @@ import { store, useStore, navigate, back } from "../../store.js";
 import { getJson, postJson, routeAvailable, errorText } from "../../api.js";
 import {
   ViewHeader, Button, Badge, StatusDot, Section, Card, EmptyState, Spinner, Skeleton, Thumb, FileRow, Select,
-  ChipSelect, Callout, Icon, Dialog, toast,
+  ChipSelect, Callout, Icon, toast,
 } from "../../components/index.js";
 import { formatBytes, formatCount, formatDate, timeUntil, copyText, plural } from "../../lib/format.js";
 import { SafeHtml, SaveTarget, RefusalCallout, queueItems, useFolders, DownloadsFooter, errorState } from "./common.js";
 import { loadDiscover, readDiscover } from "./cache.js";
+import { openImageViewer } from "../gallery/Viewer.js";
 
 function fileMeta(f) {
   return [f.type !== "Model" ? f.type : null, f.format, f.fp, f.size && f.size !== "full" ? f.size : null, f.quant]
@@ -87,7 +88,7 @@ function TriggerWords({ words }) {
 
 function Licence({ items }) {
   if (!items?.length) return null;
-  return html`<${Section} title="Licence">
+  return html`<${Section} title="Licence" class="cv-section--card">
     <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 16px">
       ${items.map((l) => html`<div class="cv-row" key=${l.key} style="gap:6px">
         <${Icon} name=${l.allowed ? "check" : "x"} size=${14} class=${l.allowed ? "cv-success-text" : "cv-danger-text"} />
@@ -99,42 +100,47 @@ function Licence({ items }) {
 }
 
 function Gallery({ images, model, version }) {
-  const [lightbox, setLightbox] = useState(null);
-  const hasGallery = useStore((s) => (s.viewsReady || []).includes("gallery"));
   if (!images?.length) {
     return html`<div class="cv-thumb" style="height:200px;border-radius:10px"><div class="cv-thumb-empty"><${Icon} name="image" size=${28} /></div></div>`;
   }
   const shown = images.slice(0, 4);
   const extra = images.length - shown.length;
-  const more = () => {
-    if (hasGallery) navigate("gallery", { model_version_id: version.id, model_id: model.id, model_name: model.name });
-    else window.open(version.url, "_blank", "noopener");
-  };
+  // "+N": every image of this version, on the model's own images page (laid out like Gallery).
+  const more = () => navigate("discover", { model: model.id, version: version.id, gallery: 1 });
+  // Civitai-style full view: every image of this version, with its prompt, settings and models beside it.
+  const viewerItems = images.map((im) => ({ ...im, type: im.video ? "video" : "image", revealKey: `img-${im.url}` }));
+  const view = (i) => openImageViewer({ items: viewerItems, index: i });
   const tile = (img, i) => html`<button type="button" key=${i} style=${`padding:0;border:0;background:none;${i === 0 ? "grid-row:span 2" : ""}`}
-      aria-label=${`Open image ${i + 1}`} onClick=${() => setLightbox(img)}>
+      aria-label=${`Open image ${i + 1}`} onClick=${() => view(i)}>
     <${Thumb} src=${img.url} type="image" nsfwLevel=${img.nsfw_level} rounded=${10} style="height:100%;width:100%"
       revealKey=${`img-${img.url}`} badges=${i === 0 && img.has_meta ? html`<${Badge} tone="overlay">Prompt & settings available<//>` : null} />
   </button>`;
   return html`<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:200px 120px;gap:8px">
     ${shown.map(tile)}
-    ${extra > 0 ? html`<button type="button" class="cv-thumb" style="border:0;border-radius:10px;color:var(--cv-muted-fg);font-weight:500"
-      onClick=${more}>+ ${extra} images</button>` : null}
-    <${Dialog} open=${!!lightbox} onClose=${() => setLightbox(null)} label="Image" width="min(1000px, 92vw)">
-      ${lightbox ? html`<${Thumb} src=${lightbox.full || lightbox.url} type="image" width=${1200} nsfwLevel=${lightbox.nsfw_level}
-        revealKey=${`img-${lightbox.url}`} rounded=${8} style="max-height:72vh;background:none" />
-        <div class="cv-row">${hasGallery ? html`<${Button} size="sm" onClick=${() => { setLightbox(null); more(); }}>More from this model<//>` : null}
-          <span class="cv-spacer"></span><${Button} size="sm" href=${version.url} iconRight="external">Open on Civitai<//></div>` : null}
-    <//>
+    ${extra > 0 ? html`<button type="button" class="cvd-more" aria-label="See all of this version's images"
+      onClick=${more}>
+      <${Thumb} src=${images[shown.length].url} type="image" nsfwLevel=${images[shown.length].nsfw_level} rounded=${10}
+        revealKey=${`img-${images[shown.length].url}`} style="height:100%;width:100%" />
+      <span class="cvd-more-veil"><span class="cvd-more-n">+${extra}</span><span>See all</span></span>
+    </button>` : null}
   </div>`;
 }
 
-/** "Needed to run": the family's companion files from the catalog. state[key] = {checked, variantId}. */
+const ROLE_LABEL = { text_encoder: "Text encoder", vae: "VAE", lora: "LoRA", clip_vision: "CLIP vision", upscaler: "Upscaler",
+  controlnet: "ControlNet", audio_encoder: "Audio encoder", diffusion_model: "Diffusion model", checkpoint: "Checkpoint" };
+const realPrecision = (p) => (p && p !== "default" ? p : null);
+
+/** "Needed to run": the family's companion files from the catalog. picks[key] = {checked, variantId}. */
 function NeededToRun({ data, loading, error, picks, setPicks }) {
   const companions = (data?.companions || []).filter((c) => Array.isArray(c.variants) && c.variants.length);
-  const precisions = [...new Set(companions.flatMap((c) => c.variants.map((v) => v.precision)).filter(Boolean))];
+  const variantOf = (c) => c.variants.find((v) => v.id === picks[c.key]?.variantId) || c.variants.find((v) => v.default) || c.variants[0];
+  // Precision applies to what still downloads, and only when those files offer a real choice of precision.
+  const pending = companions.filter((c) => !c.installed);
+  const precisions = [...new Set(pending.flatMap((c) => c.variants.map((v) => realPrecision(v.precision))).filter(Boolean))];
+  const current = [...new Set(pending.map((c) => realPrecision(variantOf(c).precision)).filter(Boolean))];
   const pickPrecision = (p) => {
     const next = { ...picks };
-    for (const c of companions) {
+    for (const c of pending) {
       const v = c.variants.find((x) => x.precision === p);
       if (v) next[c.key] = { ...(next[c.key] || {}), variantId: v.id };
     }
@@ -142,29 +148,42 @@ function NeededToRun({ data, loading, error, picks, setPicks }) {
   };
   const family = data?.family;
   return html`<${Section} title="Needed to run" meta=${family ? `${family.label} family` : null}
-      actions=${precisions.length > 1 ? html`<${ChipSelect} size="sm" k="" value=${null} anyLabel="Precision" clearable=${false}
-        options=${precisions} onChange=${pickPrecision} label="Choose a precision for every file" />` : null}>
-    ${loading ? html`<div class="cv-col" style="gap:6px"><${Skeleton} height=${38} /><${Skeleton} height=${38} /></div>`
+      actions=${precisions.length > 1 ? html`<${ChipSelect} size="sm" k="Precision" value=${current.length === 1 ? current[0] : null}
+        anyLabel="Mixed" clearable=${false} options=${precisions} onChange=${(p) => p && pickPrecision(p)}
+        label="Precision of the files still to download" />` : null}>
+    ${loading ? html`<div class="cv-col" style="gap:6px"><${Skeleton} height=${58} radius=${10} /><${Skeleton} height=${58} radius=${10} /></div>`
       : error ? html`<span class="cv-small cv-muted">Couldn't check what this model needs: ${error}</span>`
         : !companions.length ? html`<span class="cv-small cv-muted">${family?.self_contained ? "Nothing else: this model is self-contained."
           : family ? "Nothing else listed for this family." : "Unknown family: check the model page for what it needs."}</span>`
-          : companions.map((c) => {
+          : html`<div class="cvd-needs">${companions.map((c) => {
             const pick = picks[c.key] || {};
-            const variant = c.variants.find((v) => v.id === pick.variantId) || c.variants.find((v) => v.default) || c.variants[0];
-            const checked = pick.checked ?? (c.required && !c.installed);
-            return html`<div key=${c.key} class="cv-filerow cv-filerow--plain" style="gap:10px">
-              <input type="checkbox" checked=${checked && !c.installed} disabled=${c.installed} aria-label=${`Download ${c.label}`}
-                onChange=${(e) => setPicks({ ...picks, [c.key]: { ...pick, checked: e.currentTarget.checked } })} />
-              <span class="cv-col cv-grow" style="gap:2px">
-                <span class="cv-ellipsis">${c.label}<span class="cv-muted"> · ${c.folder}</span>${c.required ? null : html`<span class="cv-muted"> · optional</span>`}</span>
-                ${c.variants.length > 1 && !c.installed ? html`<select class="cv-select" style="height:28px;font-size:12px" aria-label=${`Variant of ${c.label}`}
-                    value=${variant.id} onChange=${(e) => setPicks({ ...picks, [c.key]: { ...pick, variantId: e.currentTarget.value } })}>
-                  ${c.variants.map((v) => html`<option value=${v.id}>${[v.filename, v.precision, v.size ? formatBytes(v.size) : null, v.source_label].filter(Boolean).join(" · ")}</option>`)}
-                </select>` : html`<span class="cv-filerow-meta cv-ellipsis">${variant.filename}${variant.source_label ? ` · ${variant.source_label}` : ""}</span>`}
+            const variant = variantOf(c);
+            const checked = !c.installed && (pick.checked ?? c.required);
+            const set = (patch) => setPicks({ ...picks, [c.key]: { ...pick, ...patch } });
+            const source = String(variant.source_label || "").replace(/^Hugging Face \((.+)\)$/, "Hugging Face · $1");
+            const Tag = c.installed ? "div" : "label";
+            return html`<${Tag} key=${c.key} class=${`cvd-need${c.installed ? " cvd-need--ok" : checked ? " cvd-need--on" : ""}`}
+                title=${c.installed ? c.installed_path || "" : c.note || ""}>
+              ${c.installed ? html`<span class="cvd-need-mark" aria-hidden="true"><${Icon} name="check" size=${13} /></span>`
+                : html`<input type="checkbox" class="cvd-need-mark" checked=${checked} aria-label=${`Download ${c.label}`}
+                    onChange=${(e) => set({ checked: e.currentTarget.checked })} />`}
+              <span class="cvd-need-body">
+                <span class="cvd-need-title"><span class="cvd-need-name">${c.label}</span>
+                  <span class="cvd-need-kind">${ROLE_LABEL[c.role] || c.folder}</span>
+                  ${c.required ? null : html`<span class="cvd-need-kind">Optional</span>`}</span>
+                <span class="cvd-need-file">${(c.installed && c.installed_path ? c.installed_path.split(/[\\/]/).pop() : variant.filename)}</span>
+                ${c.installed ? null : html`<span class="cvd-need-src">
+                  ${c.variants.length > 1 ? html`<select class="cvd-need-variant" aria-label=${`Which ${c.label}`} value=${variant.id}
+                      onClick=${(e) => e.stopPropagation()} onChange=${(e) => set({ variantId: e.currentTarget.value })}>
+                      ${c.variants.map((v) => html`<option value=${v.id}>${[realPrecision(v.precision), v.size ? formatBytes(v.size) : null,
+                        String(v.source_label || "").replace(/ \(.+\)$/, "")].filter(Boolean).join(" · ")}</option>`)}
+                    </select>` : html`<span class="cv-ellipsis">${source}</span>`}
+                  ${c.note ? html`<span class="cv-ellipsis">${c.note.replace(/^Optional:\s*/i, "")}</span>` : null}</span>`}
               </span>
-              <${StatusDot} tone=${c.installed ? "success" : "warning"}>${c.installed ? "Installed" : `Missing${variant.size ? ` · ${formatBytes(variant.size)}` : ""}`}<//>
-            </div>`;
-          })}
+              <span class=${`cvd-need-state${c.installed ? " cvd-need-state--ok" : ""}`}>
+                ${c.installed ? "Installed" : variant.size ? formatBytes(variant.size) : "Missing"}</span>
+            </${Tag}>`;
+          })}</div>`}
     ${(data?.warnings || []).map((w) => html`<span class="cv-small cv-warning-text">${w}</span>`)}
   <//>`;
 }
@@ -367,8 +386,8 @@ export function CivitaiDetail({ modelId, versionId }) {
         </div>
         ${model.tags?.length ? html`<div class="cv-row cv-wrap" style="gap:6px">${model.tags.slice(0, 16).map((t) => html`<span class="cv-tag">${t}</span>`)}</div>` : null}
         <${TriggerWords} words=${version.trained_words} />
-        ${version.description ? html`<${Section} title="About this version"><${SafeHtml} value=${version.description} collapsedHeight=${160} /><//>` : null}
-        ${model.description ? html`<${Section} title="About"><${SafeHtml} value=${model.description} collapsedHeight=${220} /><//>` : null}
+        ${version.description ? html`<${Section} title="About this version" class="cv-section--card"><${SafeHtml} value=${version.description} collapsedHeight=${160} /><//>` : null}
+        ${model.description ? html`<${Section} title="About" class="cv-section--card"><${SafeHtml} value=${model.description} collapsedHeight=${220} /><//>` : null}
         <${Licence} items=${model.licence} />
         ${model.poi ? html`<${Callout} tone="warning">This model depicts a real person. Civitai may remove it for everyone.<//>` : null}
       </section>

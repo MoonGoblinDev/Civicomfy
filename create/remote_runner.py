@@ -329,7 +329,8 @@ async def estimate(form: dict, request) -> dict:
     except orch.OrchestrationError as e:
         _note_scope(request, e)
         return {"buzz": None, "accounts": [], "insufficient": e.code == "insufficient_buzz", "per_second": None,
-                "note": e.message, "code": e.code, "fix": e.fix}
+                "note": e.message, "code": e.code, "fix": e.fix,
+                **({"resource": e.details} if e.code == "resource_disabled" else {})}
     _note_scope(request)
     cost = orch.summarize_cost(wf)
     note = None
@@ -430,6 +431,10 @@ def _safe_record(request, buzz: Optional[float]) -> None:
 def job_state(job_id: str) -> Optional[str]:
     j = jobs_mod.get_job(job_id)
     return j.state if j else None
+
+
+# Set by server/routes/Create.py: async (job_id, request) -> None, run once a Civitai run has outputs.
+ON_DONE = None
 
 
 def _start_follow(job_id: str, request, recorded: float) -> None:
@@ -624,6 +629,11 @@ async def follow(job_id: str, key: Optional[str], request=None, recorded: float 
     jobs_mod.update_job(job_id, state="done" if ready else "failed", outputs=outs, cost=cost_out, error=error,
                         progress={"phase": "done", "done": len(ready), "total": len(outs), "label": "Done",
                                   **({"trace_url": _trace_url(wf)} if _trace_url(wf) else {})})
+    if ready and ON_DONE is not None:
+        try:  # Create.py saves the outputs into ComfyUI's output folder (and so onto its Assets tab)
+            await ON_DONE(job_id, request)
+        except Exception:
+            log.warning("Civicomfy: couldn't save a finished Civitai run to the output folder.", exc_info=True)
 
 
 def resume_pending(key_for_request=None) -> int:

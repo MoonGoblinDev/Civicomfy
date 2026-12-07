@@ -271,6 +271,21 @@ class RunnerTests(unittest.TestCase):
         labels = [h[1].get("progress", {}).get("label") for h in self.jobs.history]
         self.assertIn("Civitai is still preparing the file", labels)
 
+    def test_finished_run_is_handed_to_the_save_hook(self):
+        job = self.jobs.create_job("civitai", self.FORM)
+        self.run_async(R.submit(self.FORM, None, job))
+        done = []
+
+        async def hook(job_id, request):
+            done.append((job_id, job.state))
+        saved, R.ON_DONE = R.ON_DONE, hook
+        try:
+            self.client.gets = [wf("succeeded", [BLOB], TX10)]
+            self.run_async(R.follow(job.id, "k", None, 10, sleep=no_sleep))
+        finally:
+            R.ON_DONE = saved
+        self.assertEqual(done, [(job.id, "done")])
+
     def test_insufficient_buzz_never_submits(self):
         self.client._whatif = wf("unassigned", [PENDING], TX10, insufficient=True)
         job = self.jobs.create_job("civitai", self.FORM)
@@ -751,8 +766,33 @@ class CanvasTests(unittest.TestCase):
         finally:
             CR._file_index, CR._model_folders, CR.find_node_packs = saved
         self.assertFalse(a["can_run"])
-        self.assertEqual(a["models"][0]["why"], "Not found on this computer.")
+        self.assertEqual(a["models"][0]["why"], "Not found on this computer, so it can't be matched to Civitai.")
         self.assertEqual([b["code"] for b in a["blockers"]], ["model_not_on_civitai"])
+
+    def test_catalog_file_not_on_this_computer_is_matched_by_its_known_hash(self):
+        prompt = {"1": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "lumina2"}},
+                  "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}
+        sha = "6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a"
+        seen = {}
+
+        def lookup(hashes, folders=None):
+            seen.update(folders or {})
+            return {sha: {"air": "urn:air:qwen:text_encoders:civitai:2742977@3085020"}}
+        saved = (CR._file_index, CR._model_folders, CR.find_node_packs)
+        try:
+            CR._file_index = lambda folders: {}
+            CR._model_folders = lambda: []
+            CR.find_node_packs = lambda p: ([], [])
+            a = CR.analyze(prompt, hasher=lambda p: "x", air_lookup=lookup)
+        finally:
+            CR._file_index, CR._model_folders, CR.find_node_packs = saved
+        self.assertTrue(a["can_run"], a["blockers"])
+        self.assertEqual(seen, {sha: "text_encoders"})
+
+    def test_air_type_prefers_the_matching_upload(self):
+        self.assertTrue(CR._air_fits("urn:air:qwen:text_encoders:civitai:1@2", "text_encoders"))
+        self.assertFalse(CR._air_fits("urn:air:zimagebase:checkpoint:civitai:1@2", "text_encoders"))
+        self.assertTrue(CR._air_fits("urn:air:zimageturbo:diffusionmodel:civitai:1@2", "diffusion_models"))
 
     def test_core_nodes_need_no_pack(self):
         packs, missing = CR.find_node_packs({"1": {"class_type": "KSampler", "inputs": {}},

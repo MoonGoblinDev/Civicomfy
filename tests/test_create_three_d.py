@@ -212,8 +212,8 @@ class Form(unittest.TestCase):
                                "hunyuan3d_2_mv_turbo", "pixal3d", "trellis2", "tripo", "meshy_6", "meshy_7", "meshy_71"})
         local = {e["id"] for e in M.ECOSYSTEMS if e["targets"]["local"]}
         civitai = {e["id"] for e in M.ECOSYSTEMS if e["targets"]["civitai"]}
-        self.assertEqual(local, {"hunyuan3d_2", "hunyuan3d_21", "hunyuan3d_2_mv", "hunyuan3d_2_mv_turbo", "pixal3d",
-                                 "trellis2"})
+        self.assertEqual(local, {"hunyuan3d_2", "hunyuan3d_21", "hunyuan3d_2_mini", "hunyuan3d_2_mv",
+                                 "hunyuan3d_2_mv_turbo", "pixal3d", "trellis2"})
         self.assertEqual(civitai, {"hunyuan3d_2", "hunyuan3d_21", "hunyuan3d_2_mini", "tripo", "meshy_6", "meshy_7",
                                    "meshy_71"})
         civitai_only = {o["id"] for o in M.OPERATIONS if o.get("civitai_only")}
@@ -478,13 +478,11 @@ class Civitai(unittest.TestCase):
     def test_targets(self):
         self.assertEqual(M.target_support(M.default_form("hunyuan3d_21")), {"local": (True, None),
                                                                             "civitai": (True, None)})
-        mini = M.target_support(M.default_form("hunyuan3d_2_mini"))
-        self.assertFalse(mini["local"][0])
-        self.assertIn("Civitai", mini["local"][1])
-        self.assertEqual(mini["civitai"], (True, None))
+        self.assertEqual(M.target_support(M.default_form("hunyuan3d_2_mini")), {"local": (True, None),
+                                                                                "civitai": (True, None)})
 
     def test_civitai_only_models_load_nothing_here(self):
-        for eco in ("hunyuan3d_2_mini", "tripo", "meshy_71"):
+        for eco in ("tripo", "meshy_71"):
             self.assertEqual(M.required_variants(civ(ecosystem=eco)[0]), [])
             with self.assertRaises(ValueError):
                 M.build_graph(civ(ecosystem=eco)[0], {})

@@ -1,13 +1,43 @@
 // The Create generator form (session C): type and operation, ecosystem and model, additional resources, the source
 // image, prompts, size, format / priority / mature, and every Advanced control. Rendered from create/schema.
-import { html, useState, useRef } from "../../html.js";
+import { html, useState, useRef, useEffect } from "../../html.js";
 import { Popover, Menu, Icon, Checkbox, Thumb, toast, confirm } from "../../components/index.js";
-import { postJson, errorText } from "../../api.js";
+import { postJson, getJson, errorText } from "../../api.js";
 import { formatBytes } from "../../lib/format.js";
-import { ecoOf, builtinOf, defaultsFor, viewUrl, thumbOf } from "./state.js";
+import { ecoOf, builtinOf, controlsFor, notesFor, isRefused, defaultsFor, viewUrl, thumbOf } from "./state.js";
 import { pickResource, pickSize, pickImage } from "./Picker.js";
 
 /** Any trigger element plus a Menu in a Popover. trigger(open, toggle) returns the button. */
+/** The Civitai model's versions (the ecosystem's base models only), newest first; null while loading. */
+function useVersions(modelId, baseModels) {
+  const [list, setList] = useState(null);
+  useEffect(() => {
+    setList(null);
+    if (!modelId) return;
+    let gone = false;
+    getJson(`/civicomfy/discover/model/${modelId}`).then((d) => {
+      if (gone) return;
+      const all = (d.versions || []).map((v) => ({ id: v.id, name: v.name, base_model: v.base_model, air: v.air || null }));
+      const fit = all.filter((v) => !v.base_model || !baseModels?.length || baseModels.includes(v.base_model));
+      setList(fit.length ? fit : all);
+    }).catch(() => { if (!gone) setList([]); });
+    return () => { gone = true; };
+  }, [modelId]);
+  return list;
+}
+
+/** CFG / steps that suit a model version (eco.model_defaults: version id, base model, a word in the version
+ * name such as "turbo", or "*"), so switching Krea 2 Raw <-> Turbo or Anima base <-> turbo doesn't keep the
+ * other one's settings. */
+function modelDefaults(eco, m) {
+  const map = eco?.model_defaults;
+  if (!map || !m) return {};
+  const name = String(m.version_name || "").toLowerCase();
+  return map[String(m.version_id)] || map[m.base_model]
+    || Object.entries(map).find(([k]) => k !== "*" && !/^\d+$/.test(k) && name.includes(k.toLowerCase()))?.[1]
+    || map["*"] || {};
+}
+
 export function MenuTrigger({ items, onSelect, trigger, label, align = "start", filterable = false }) {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
@@ -73,8 +103,7 @@ export function TypeCard({ schema, typeId = "image", onType, children }) {
   return html`<div class="cvc-card cvc-type">
     <div class="cvc-row">
       <span class="cvc-tile">${icon}</span>
-      <span class="cv-col cv-grow" style="min-width:0"><span class="cv-strong">${cur.label}</span>
-        <span class="cv-small cv-muted cv-ellipsis">${types.map((t) => t.label).join(" · ")}</span></span>
+      <span class="cv-strong cv-grow">${cur.label}</span>
       <${MenuTrigger} label="Type" align="end" items=${types.map((t) => ({ value: t.id, label: t.label,
         checked: t.id === typeId, disabled: !t.available, hint: t.available ? null : t.why }))}
         onSelect=${(id) => id !== typeId && onType?.(id)} trigger=${(open, toggle) => html`<button type="button" class="cvc-lnk"
@@ -86,12 +115,14 @@ export function TypeCard({ schema, typeId = "image", onType, children }) {
 
 export function Generator({ schema, form, setForm, target, resolved, onEcosystem, onType }) {
   const eco = ecoOf(schema, form.ecosystem);
-  const ctrl = eco.controls || {};
+  const ctrl = controlsFor(eco, form, target);
   const files = resolved?.files || [];
   const [advOpen, setAdvOpen] = useState(true);
   const [samplerGroup, setSamplerGroup] = useState("all");
   const [enhancing, setEnhancing] = useState(false);
   const opsHere = target === "civitai" ? eco.operations_civitai : eco.operations;
+  // Only the operations this model supports; a single one needs no switcher.
+  const ops = (schema.operations || []).filter((o) => eco.operations.includes(o.id));
 
   // ------------------------------------------------------------------ ecosystem and model
   const groups = [];
@@ -101,7 +132,7 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
   }
   const ecoItems = groups.flatMap((g) => [{ head: g.name }, ...g.items.map((e) => ({
     value: e.id, label: e.label, checked: e.id === eco.id,
-    hint: !e.targets.local ? "Civitai only" : !e.targets.civitai ? "This machine only" : null,
+    hint: !e.targets.local ? "Civitai only" : !e.targets.civitai ? "Local only" : null,
   }))]);
 
   const model = form.model || null;
@@ -109,10 +140,14 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
   const mainFile = files.find((f) => f.role === "checkpoint" || f.role === "diffusion_model");
   const modelName = bm ? bm.label : model?.source === "local" ? model.filename : model ? model.name : null;
   const modelVersion = model?.source === "civitai" ? model.version_name : null;
+  // Versions Civitai's generator won't run (canGenerate false on Civitai): Local only.
+  const refusedIds = new Set(resolved?.civitai_refused || []);
   let modelStatus = null;
-  if (target === "civitai") {
+  if (target === "civitai" && model?.version_id && refusedIds.has(model.version_id)) {
+    modelStatus = { tone: "danger", label: "Local only: not on Civitai's generator" };
+  } else if (target === "civitai") {
     modelStatus = model?.source === "local" ? { tone: "danger", label: "Not on Civitai" }
-      : { tone: "success", label: "● Ready on Civitai · nothing to download" };
+      : { tone: "success", label: "● Ready on Civitai" };
   } else if (mainFile) {
     modelStatus = mainFile.state === "installed" ? { tone: "success", label: `● Installed · ${mainFile.folder}` }
       : mainFile.state === "unavailable" ? { tone: "danger", label: mainFile.why || "Can't download" }
@@ -127,22 +162,40 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
   }
 
   const modelThumb = thumbOf(mainFile?.thumbnail) || thumbOf(model?.thumbnail);
+  const versions = useVersions(model?.source === "civitai" ? model.model_id : null, eco.base_models);
+  const pickVersion = (id) => {
+    const v = (versions || []).find((x) => String(x.id) === String(id));
+    if (v && v.id !== model.version_id) {
+      const next = { ...model, version_id: v.id, version_name: v.name, base_model: v.base_model || model.base_model,
+        air: v.air || null };
+      setForm({ model: next, ...modelDefaults(eco, next) });
+    }
+  };
+
+  // Swap: the current Civitai model's versions first, then built-ins, then search.
+  const versionItems = versions?.length > 1 ? versions.map((v) => ({ value: `ver:${v.id}`, label: v.name,
+    checked: v.id === model.version_id, hint: new Set(versions.map((x) => x.base_model)).size > 1 ? v.base_model : null })) : [];
   const swapItems = [
+    ...versionItems,
+    ...(versionItems.length && (eco.builtin_models || []).length ? [{ sep: true }] : []),
     ...(eco.builtin_models || []).map((m) => ({ value: `builtin:${m.id}`, label: m.label, checked: bm?.id === m.id,
       hint: m.license || null })),
-    ...(eco.requires_model || eco.local === "core" || eco.id === "flux1" || eco.id === "chroma"
-      ? [...((eco.builtin_models || []).length ? [{ sep: true }] : []), { value: "search", label: "Search Civitai…", icon: "search" }]
+    // Any ecosystem with Civitai base models can use a Civitai model (fine-tunes, turbo versions); API-only ones can't.
+    ...((eco.base_models || []).length
+      ? [...((eco.builtin_models || []).length || versionItems.length ? [{ sep: true }] : []),
+        { value: "search", label: versionItems.length ? "Another model…" : "Search Civitai…", icon: "search" }]
       : []),
   ];
 
   const swap = async (v) => {
+    if (v.startsWith("ver:")) return pickVersion(v.slice(4));
     if (v.startsWith("builtin:")) {
       const m = (eco.builtin_models || []).find((x) => x.id === v.slice(8));
       setForm({ model: { source: "builtin", id: m.id }, ...(m.defaults || {}) });
       return;
     }
-    const picked = await pickResource({ kinds: ["checkpoint"], baseModels: eco.base_models, title: `Choose a ${eco.label} model` });
-    if (picked) setForm({ model: { ...picked, type: "Checkpoint" } });
+    const picked = await pickResource({ kinds: ["checkpoint"], baseModels: eco.base_models, title: `Choose ${/^[aeiou]/i.test(eco.label) ? "an" : "a"} ${eco.label} model` });
+    if (picked) setForm({ model: { ...picked, type: "Checkpoint" }, ...modelDefaults(eco, picked) });
   };
 
   // ------------------------------------------------------------------ resources
@@ -204,8 +257,6 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
   const sizeNote = form.operation === "editImage" ? "The size follows the source image." : null;
 
   // ------------------------------------------------------------------ pills
-  const fmt = (schema.output_formats || []).find((f) => f.id === form.output_format) || { label: "PNG" };
-  const pri = (schema.priorities || []).find((p) => p.id === form.priority) || { label: "Standard" };
 
   // ------------------------------------------------------------------ advanced
   const samplers = (eco.samplers || []).filter((s) => samplerGroup === "all" || (s.groups || []).includes(samplerGroup));
@@ -229,16 +280,14 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
 
   return html`
     <${TypeCard} schema=${schema} typeId="image" onType=${onType}>
-      <div class="cvc-ops" role="tablist" aria-label="Operation">
-        ${(schema.operations || []).map((o) => {
-          const supported = eco.operations.includes(o.id);
-          const here = opsHere.includes(o.id);
+      ${ops.length > 1 ? html`<div class="cvc-ops" role="tablist" aria-label="Operation">
+        ${ops.map((o) => {
           const on = form.operation === o.id;
-          const label = !supported ? `${o.label} · not for ${eco.label}` : !here ? `${o.label} · this machine only` : o.label;
+          const label = opsHere.includes(o.id) ? o.label : `${o.label} · Local only`;
           return html`<button type="button" role="tab" class="cvc-op" key=${o.id} aria-selected=${on ? "true" : "false"}
-            disabled=${!supported} title=${label} onClick=${() => supported && setForm({ operation: o.id })}>${label}</button>`;
+            title=${label} onClick=${() => setForm({ operation: o.id })}>${label}</button>`;
         })}
-      </div>
+      </div>` : null}
     <//>
 
     <div class="cvc-card cvc-eco">
@@ -260,8 +309,8 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
           trigger=${(open, toggle) => html`<button type="button" class="cvc-lnk" aria-haspopup="menu"
             aria-expanded=${open ? "true" : "false"} onClick=${toggle}>Swap</button>`} />` : null}
       </div>` : html`<div class="cvc-row cvc-model" style="align-items:flex-start"><${Icon} name="cloud" size=${16} />
-          <span class="cvc-hint">${eco.local_why || eco.notes || `${eco.label} runs on Civitai.`}</span></div>`}
-      ${eco.notes && (model || eco.targets.local) ? html`<div class="cvc-hint" style="padding:0 12px 10px">${eco.notes}</div>` : null}
+          <span class="cvc-hint">${eco.local_why || notesFor(eco, target) || `${eco.label} runs on Civitai.`}</span></div>`}
+      ${notesFor(eco, target) && (model || eco.targets.local) ? html`<div class="cvc-hint" style="padding:0 12px 10px">${notesFor(eco, target)}</div>` : null}
     </div>
 
     ${allowedKinds.length ? html`<div class="cvc-sec">
@@ -270,7 +319,8 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
         <button type="button" class="cvc-lnk" disabled=${resources.length >= maxRes} onClick=${addResource}>
           + Add ${allowedKinds.includes("embedding") ? "LoRA, embedding…" : "LoRA…"}</button></div>
       ${resources.map((r, i) => {
-        const st = fileState(resFile(r), target);
+        const off = refusedIds.has(r.version_id) || (target === "civitai" && isRefused(r));
+        const st = off ? { tone: target === "civitai" ? "danger" : "muted", label: "Local only" } : fileState(resFile(r), target);
         const th = thumbOf(resFile(r)?.thumbnail) || thumbOf(r.thumbnail);
         return html`<div class="cvc-res" key=${r.version_id || r.filename || i}>
           <div class="cvc-row"><span class="cvc-res-thumb">${th ? html`<${Thumb} src=${th.url} type=${th.type}
@@ -331,27 +381,6 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
       </div>
     </div>` : html`<span class="cvc-hint">${sizeNote}</span>`}
 
-    <div class="cvc-row cv-wrap" style="gap:6px">
-      <${MenuTrigger} label="Format" items=${(schema.output_formats || []).map((f) => ({ value: f.id, label: f.label,
-        checked: f.id === form.output_format, hint: f.id === "png" ? "Keeps the prompt and workflow" : null }))}
-        onSelect=${(v) => setForm({ output_format: v })}
-        trigger=${(open, toggle) => html`<button type="button" class="cvc-pill" aria-haspopup="menu" aria-expanded=${open ? "true" : "false"}
-          onClick=${toggle}><span>Format</span> ${fmt.label}</button>`} />
-      <${MenuTrigger} label="Priority" items=${(schema.priorities || []).map((p) => ({ value: p.id, label: p.label,
-        checked: p.id === form.priority, hint: target === "civitai" ? p.civitai_hint
-          : (p.id === "high" ? "Here: runs before the rest of ComfyUI's queue" : p.civitai_fee ? `On Civitai: ${p.civitai_hint}` : null) }))}
-        onSelect=${(v) => setForm({ priority: v })}
-        trigger=${(open, toggle) => html`<button type="button" class="cvc-pill" aria-haspopup="menu" aria-expanded=${open ? "true" : "false"}
-          onClick=${toggle}><span>Priority</span> ${pri.label}${target === "civitai" && pri.civitai_fee ? html` <span class="cv-tiny" style="color:var(--cv-warning)">+${pri.civitai_fee} Buzz</span>` : null}</button>`} />
-      <${MenuTrigger} label="Mature" items=${[{ value: false, label: "Off", checked: !form.mature },
-        { value: true, label: "On", checked: !!form.mature, hint: "On Civitai, mature images need yellow Buzz" }]}
-        onSelect=${(v) => setForm({ mature: v })}
-        trigger=${(open, toggle) => html`<button type="button" class="cvc-pill" aria-haspopup="menu" aria-expanded=${open ? "true" : "false"}
-          onClick=${toggle}><span>Mature</span> ${form.mature ? "On" : "Off"}</button>`} />
-      <span style="margin-left:auto"><${Checkbox} checked=${form.save_to_output !== false} label="Save to output folder"
-        onChange=${(v) => setForm({ save_to_output: v })} /></span>
-    </div>
-    ${target === "local" && form.output_format !== "png" ? html`<span class="cvc-hint">${schema.local_output_note}</span>` : null}
 
     <div class="cvc-adv">
       <button type="button" class="cvc-row cvc-adv-head" aria-expanded=${advOpen ? "true" : "false"} onClick=${() => setAdvOpen(!advOpen)}>
@@ -366,7 +395,7 @@ export function Generator({ schema, form, setForm, target, resolved, onEcosystem
         ${ctrl.sampler ? html`<div class="cvc-sec">
           <div class="cvc-row"><span class="cvc-lbl" style="flex:1">Sampler</span>
             ${["fast", "popular", "all"].map((g, i) => html`${i ? html`<span class="cv-tiny cv-muted">·</span>` : null}
-              <button type="button" class="cvc-lnk" style=${samplerGroup === g ? "" : "color:var(--cv-muted-fg);font-weight:500"}
+              <button type="button" class="cvc-lnk cvc-lnk--plain" style=${samplerGroup === g ? "color:var(--cv-fg)" : "font-weight:500"}
                 aria-pressed=${samplerGroup === g ? "true" : "false"} onClick=${() => setSamplerGroup(g)}>${g[0].toUpperCase() + g.slice(1)}</button>`)}
           </div>
           <select class="cvc-fld" aria-label="Sampler" value=${form.sampler || ""} onChange=${(e) => setForm({ sampler: e.currentTarget.value })}>

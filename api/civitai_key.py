@@ -13,14 +13,14 @@ probes confirm the parts that matter most (bookmarks: ``/models?favorites=true&l
 orchestration ``whatif``), and any later 403 that says "required scope" marks that capability "denied".
 
 Spending guard (server-wide, ``<plugin>/spending.json``): ask before a run above ``confirm_over`` Buzz, stop at
-``daily_cap`` Buzz per local day (counting our own submissions), and refuse other computers on the network unless
-``allow_remote`` is on (or ``CIVICOMFY_ALLOW_REMOTE_SPENDING=1``).
+``daily_cap`` Buzz per local day (counting our own submissions). Every browser that reaches this ComfyUI may set
+keys and spend: what a key may do is the owner's choice on Civitai (its permissions), plus these limits. A ComfyUI
+reachable by others (a cloud pod's public link) is already open to them in every way, keys or not.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import hashlib
-import ipaddress
 import json
 import logging
 import os
@@ -63,8 +63,7 @@ SCOPE_NAMES = {
 }
 ALLOWED, DENIED, UNKNOWN = "allowed", "denied", "unknown"
 
-SPENDING_DEFAULTS = {"confirm_over": 50, "daily_cap": 500, "allow_remote": False}
-_ENV_ALLOW_REMOTE = "CIVICOMFY_ALLOW_REMOTE_SPENDING"
+SPENDING_DEFAULTS = {"confirm_over": 50, "daily_cap": 500}
 
 _PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SPENDING_FILE = os.path.join(_PLUGIN_ROOT, "spending.json")
@@ -77,7 +76,7 @@ _env_checks: Dict[str, Dict[str, Any]] = {}  # fingerprint of the env key -> las
 # errors
 # --------------------------------------------------------------------------------------------------------------
 class SpendRefused(Exception):
-    """A refused spend or post. ``reason``: remote_client | over_threshold | daily_cap | no_key."""
+    """A refused spend or post. ``reason``: over_threshold | daily_cap | no_key."""
 
     def __init__(self, reason: str, message: str, needs_confirm: bool = False, **details: Any):
         super().__init__(message)
@@ -105,13 +104,6 @@ class InvalidKey(Exception):
 
 class KeyCheckUnavailable(Exception):
     """Civitai couldn't be reached to check the key."""
-
-
-class RemoteRefused(Exception):
-    """A settings or key change from another computer while remote changes are off."""
-
-    message = ("Change the API key and spending limits from the computer running ComfyUI, or turn on \"Allow "
-               "spending and posting from other computers\" there first.")
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -170,28 +162,6 @@ def _today() -> str:
     return _dt.date.today().isoformat()
 
 
-def is_loopback(request) -> bool:
-    """True when the request comes from this computer and not through a proxy."""
-    if request is None:
-        return True  # internal call, not a client
-    remote = getattr(request, "remote", None) or ""
-    headers = getattr(request, "headers", None) or {}
-    try:
-        if headers.get("X-Forwarded-For") or headers.get("Forwarded") or headers.get("X-Real-IP"):
-            return False  # a reverse proxy on this machine forwards other computers
-    except Exception:
-        pass
-    if remote == "localhost":
-        return True
-    try:
-        addr = ipaddress.ip_address(remote.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
-    return addr.is_loopback
-
-
 # --------------------------------------------------------------------------------------------------------------
 # where the credentials live (ComfyUI user manager)
 # --------------------------------------------------------------------------------------------------------------
@@ -214,17 +184,75 @@ def _user_id(request) -> Optional[str]:
         return "default"
 
 
-def credentials_dir(request=None) -> Optional[str]:
-    user = _user_id(request)
-    if not user or folder_paths is None:
+_SECRET_FILES = ("credentials.json", "hf_token.json")
+
+
+def _private_root() -> Optional[str]:
+    """ComfyUI's System User folder for Civicomfy (user/__civicomfy): ComfyUI never serves System User folders over
+    HTTP. A public user folder (user/<user>/) is served by /api/userdata, so keys must never live there."""
+    if folder_paths is None:
         return None
     try:
-        user_root = folder_paths.get_public_user_directory(user)
+        return folder_paths.get_system_user_directory("civicomfy")
+    except Exception:  # older ComfyUI: same name, which those versions don't serve either (not a known user)
+        try:
+            return os.path.join(folder_paths.get_user_directory(), "__civicomfy")
+        except Exception:
+            return None
+
+
+def _legacy_dir(user: str) -> Optional[str]:
+    try:
+        root = folder_paths.get_public_user_directory(user)
     except Exception:
-        user_root = None
-    if not user_root:
+        root = None
+    return os.path.join(root, "civicomfy") if root else None
+
+
+def _move_legacy_secrets(user: str, new_dir: str) -> None:
+    """2.0 betas kept the key and token in user/<user>/civicomfy/, which ComfyUI's /api/userdata hands to any browser.
+    Move them into the private folder (once; a file already there wins) and delete the served copies."""
+    old_dir = _legacy_dir(user)
+    if not old_dir or not os.path.isdir(old_dir):
+        return
+    for name in _SECRET_FILES:
+        old = os.path.join(old_dir, name)
+        if not os.path.isfile(old):
+            continue
+        new = os.path.join(new_dir, name)
+        try:
+            if not os.path.isfile(new):
+                atomic_write_json(new, _read_json(old), mode=0o600)
+            os.remove(old)
+            log.warning("[Civicomfy] Moved %s out of ComfyUI's served user folder into %s.", name, new_dir)
+        except OSError as e:
+            log.warning("[Civicomfy] Couldn't move %s out of ComfyUI's served user folder (%s): remove %s by hand.",
+                        name, type(e).__name__, old)
+    try:
+        os.rmdir(old_dir)  # only if now empty
+    except OSError:
+        pass
+
+
+_moved: set = set()
+
+
+def credentials_dir(request=None) -> Optional[str]:
+    """Where this ComfyUI user's Civitai key and Hugging Face token are kept: user/__civicomfy/<user>/ (owner-only
+    files, never reachable over HTTP)."""
+    user = _user_id(request)
+    root = _private_root()
+    if not user or not root or user.startswith("__") or "/" in user or "\\" in user or user in (".", ".."):
         return None
-    return os.path.join(user_root, "civicomfy")
+    d = os.path.join(root, user)
+    if user not in _moved:
+        _moved.add(user)
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            _move_legacy_secrets(user, d)
+        except OSError:
+            log.debug("[Civicomfy] couldn't prepare %s", d, exc_info=True)
+    return d
 
 
 def credentials_path(request=None) -> Optional[str]:
@@ -646,18 +674,9 @@ def _load_spending() -> Dict[str, Any]:
     for k in ("confirm_over", "daily_cap"):
         if k in data:
             out[k] = _num(data.get(k), SPENDING_DEFAULTS[k])
-    out["allow_remote"] = bool(data.get("allow_remote", False))
     spent = data.get("spent") if isinstance(data.get("spent"), dict) else {}
     out["spent"] = {"date": spent.get("date"), "buzz": _num(spent.get("buzz"), 0) or 0}
     return out
-
-
-def _env_allows_remote() -> bool:
-    return os.environ.get(_ENV_ALLOW_REMOTE, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def remote_allowed() -> bool:
-    return _env_allows_remote() or bool(_load_spending().get("allow_remote"))
 
 
 def spent_today() -> float:
@@ -669,8 +688,6 @@ def get_spending() -> Dict[str, Any]:
     with _lock:
         s = _load_spending()
     return {"confirm_over": s["confirm_over"], "daily_cap": s["daily_cap"],
-            "allow_remote": bool(s["allow_remote"]) or _env_allows_remote(),
-            "allow_remote_forced": _env_allows_remote(),
             "spent_today": s["spent"]["buzz"] if s["spent"].get("date") == _today() else 0}
 
 
@@ -689,26 +706,16 @@ def set_spending(values: Dict[str, Any]) -> Dict[str, Any]:
                         label = "the ask-first amount" if k == "confirm_over" else "the daily limit"
                         raise ValueError(f"Enter a whole number of Buzz for {label}, or leave it empty for no limit.")
                     cur[k] = n
-        if "allow_remote" in values:
-            cur["allow_remote"] = bool(values.get("allow_remote"))
+        cur.pop("allow_remote", None)  # 2.0 betas had a "from other computers" switch
         atomic_write_json(SPENDING_FILE, cur, mode=0o600)
     return get_spending()
 
 
-def _require_local_or_allowed(request, what: str) -> None:
-    if not is_loopback(request) and not remote_allowed():
-        raise SpendRefused(
-            "remote_client",
-            f"{what} is only allowed from the computer running ComfyUI. To allow it from other computers, turn on "
-            "\"Allow spending and posting from other computers\" in Civicomfy → Accounts on that computer.")
-
-
 def check_spend(request, estimated_buzz: Optional[float], confirm: bool = False) -> None:
     """Raise SpendRefused unless a Civitai run of about ``estimated_buzz`` may go ahead now.
-    Order: no key → other computer → daily cap → ask-first threshold (the UI re-sends with confirm=True)."""
+    Order: no key → daily cap → ask-first threshold (the UI re-sends with confirm=True)."""
     if not get_civitai_key(request):
         raise SpendRefused("no_key", "Create on Civitai needs your Civitai API key. Add it in Civicomfy → Accounts.")
-    _require_local_or_allowed(request, "Spending Buzz")
     est = _num(estimated_buzz, 0) or 0
     with _lock:
         s = _load_spending()
@@ -743,13 +750,6 @@ def record_spend(request, buzz: float) -> None:
 
 
 def require_writes_allowed(request) -> None:
-    """Posting and other writes as the user: need a key, and this computer (or remote allowed)."""
+    """Posting and other writes as the user: need a key."""
     if not get_civitai_key(request):
         raise SpendRefused("no_key", "Posting needs your Civitai API key. Add it in Civicomfy → Accounts.")
-    _require_local_or_allowed(request, "Posting to Civitai")
-
-
-def require_settings_change_allowed(request) -> None:
-    """Key and spending-limit changes: this computer only, unless remote spending is allowed. Raises RemoteRefused."""
-    if not is_loopback(request) and not remote_allowed():
-        raise RemoteRefused(RemoteRefused.message)

@@ -15,6 +15,7 @@ from aiohttp import web
 import server  # ComfyUI
 
 from ..utils import get_request_json, json_error
+from ...utils import comfy_assets
 from ...create import form as F
 from ...create import graph_builder as GB
 from ...create import jobs as J
@@ -490,8 +491,7 @@ async def route_save(request):
     fmt = data.get("format")
     try:
         if job.target == "civitai":
-            saved = await _save_remote(job, index, fmt, request)
-            _remember_saved(job.id, index, saved)
+            saved = await saved_civitai_outputs(job.id, index, request, fmt)
         else:
             saved = await asyncio.to_thread(L.save_outputs, job, index, fmt)
     except Exception as e:
@@ -501,7 +501,10 @@ async def route_save(request):
         return json_error(500, "Couldn't save to the output folder.", str(e)[:300], code="save_failed")
     if not saved:
         return json_error(410, "The files are gone (moved or deleted).", code="gone")
-    return web.json_response({"saved": saved, "folder": "output/Civicomfy"})
+    if job.target != "civitai":  # saved_civitai_outputs registers what it saves
+        await asyncio.to_thread(comfy_assets.register_outputs, comfy_assets.output_paths(saved), job.id)
+    folder = f"output/{saved[0].get('subfolder')}" if saved and saved[0].get("subfolder") else "output/Civicomfy"
+    return web.json_response({"saved": saved, "folder": folder})
 
 
 def _remember_saved(job_id: str, index, saved) -> None:
@@ -518,6 +521,73 @@ def _remember_saved(job_id: str, index, saved) -> None:
         J.update_job(job_id, outputs=outs)
     except Exception:
         log.debug("[Civicomfy] couldn't record saved outputs", exc_info=True)
+
+
+_save_locks: dict = {}
+
+
+def _save_lock(job_id: str) -> asyncio.Lock:
+    """One save at a time per Civitai run: the automatic save, Save and Post share the copies it makes."""
+    lock = _save_locks.get(job_id)
+    if lock is None:
+        lock = _save_locks[job_id] = asyncio.Lock()
+    return lock
+
+
+def _saved_copy(job, i: int):
+    """The saved copy of Civitai output i, if its file is still there."""
+    o = (job.outputs or [])[i] if 0 <= i < len(job.outputs or []) else None
+    ref = o.get("saved") if isinstance(o, dict) and isinstance(o.get("saved"), dict) else None
+    path = L.output_path(dict(ref, type="output")) if ref else None
+    return dict(ref, type="output", kind=o.get("kind") or "image", existing=True) if path and os.path.isfile(path) else None
+
+
+async def saved_civitai_outputs(job_id: str, index, request, fmt=None) -> list:
+    """Civitai outputs as files in output/civicomfy: the copies already saved (by the automatic save) when they're
+    there, else each missing one fetched and saved once. A different format than the run's makes a new copy."""
+    job = J.get_job(job_id)
+    if job is None:
+        return []
+    want = (fmt or (job.form or {}).get("output_format") or "png").lower()
+    same_fmt = want == ((job.form or {}).get("output_format") or "png").lower()
+    idx = [index] if index is not None else [i for i, o in enumerate(job.outputs or [])
+                                             if o.get("available") is not False and o.get("role") != "preview"]
+    out = []
+    async with _save_lock(job_id):
+        for i in idx:
+            job = J.get_job(job_id) or job
+            have = _saved_copy(job, i) if same_fmt else None
+            if have:
+                out.append(have)
+                continue
+            saved = await _save_remote(job, i, fmt, request)
+            if saved:
+                if same_fmt:
+                    _remember_saved(job_id, i, saved[:1])
+                await asyncio.to_thread(comfy_assets.register_outputs, comfy_assets.output_paths(saved[:1]), job_id)
+                out += saved[:1]
+    return out
+
+
+async def _autosave_remote(job_id: str, request) -> None:
+    """A finished Civitai run: download each output into output/civicomfy (with its workflow) like Save does, so it
+    is on disk and on ComfyUI's Assets tab next to the runs made here. 3D thumbnails stay on Civitai."""
+    job = J.get_job(job_id)
+    if job is None or job.target != "civitai":
+        return
+    for i, o in enumerate(job.outputs or []):
+        if not o.get("available") or o.get("saved") or o.get("role") == "preview":
+            continue
+        try:
+            await saved_civitai_outputs(job_id, i, request)
+        except Exception:
+            log.info("[Civicomfy] couldn't save output %s of %s", i, job_id, exc_info=True)
+
+
+try:
+    _remote().ON_DONE = _autosave_remote
+except Exception:  # pragma: no cover - remote runner missing
+    log.debug("[Civicomfy] Civitai runs won't be saved automatically", exc_info=True)
 
 
 async def _save_remote(job, index, fmt, request):
