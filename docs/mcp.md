@@ -32,9 +32,18 @@ claude mcp add --transport http civicomfy http://127.0.0.1:8188/api/civicomfy/mc
 { "mcpServers": { "civicomfy": { "command": "npx", "args": ["-y", "mcp-remote", "http://127.0.0.1:8188/api/civicomfy/mcp"] } } }
 ```
 
-With an access token (below), add the header `Authorization: Bearer <token>`: `--header "Authorization: Bearer …"` for
-Claude Code, `"headers": {"Authorization": "Bearer …"}` in JSON, `"--header", "Authorization: Bearer …"` for
-`mcp-remote`.
+With an access token (below), add the header `X-Civicomfy-Token: <token>`: `--header "X-Civicomfy-Token: …"` for
+Claude Code, `"headers": {"X-Civicomfy-Token": "…"}` in JSON, `"--header", "X-Civicomfy-Token: …"` for `mcp-remote`.
+(`Authorization: Bearer <token>` works too, when nothing in front of ComfyUI needs that header.)
+
+**Runpod's ComfyUI template** puts a password in front of ComfyUI: every request needs
+`Authorization: Bearer <COMFYUI_PASSWORD>`. Send that header from your MCP client; it already keeps strangers out, so a
+Civicomfy token is optional there (if you add one, send it as `X-Civicomfy-Token`). For Claude Code:
+
+```
+claude mcp add --transport http civicomfy https://<pod-id>-8188.proxy.runpod.net/api/civicomfy/mcp \
+  --header "Authorization: Bearer <COMFYUI_PASSWORD>"
+```
 
 An assistant can also read `/api/civicomfy/llms.txt` on your ComfyUI for a summary of the tools.
 
@@ -70,5 +79,6 @@ An assistant can also read `/api/civicomfy/llms.txt` on your ComfyUI for a summa
 ## Access token
 
 Like the rest of ComfyUI, the MCP server is open to anything that can reach your ComfyUI. Turn on **Require an access
-token** in Settings → AI access (or set `CIVICOMFY_MCP_TOKEN` on the server) and clients must send it. Do this on a
+token** in Settings → AI access (or set `CIVICOMFY_MCP_TOKEN` on the server) and clients must send it
+(`X-Civicomfy-Token`). Do this on a
 cloud pod or a shared network. Requests from a web page on another site are always refused.

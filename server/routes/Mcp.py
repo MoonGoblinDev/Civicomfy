@@ -8,7 +8,8 @@ Transport: MCP Streamable HTTP, stateless, served by ComfyUI itself at ``POST /c
 out; no server-sent events). GET and DELETE answer 405, as the spec allows for a server without streams.
 
 Access: like the rest of ComfyUI, open to whoever can reach it, unless an access token is set (Settings -> AI access,
-or ``CIVICOMFY_MCP_TOKEN``): then every call needs ``Authorization: Bearer <token>``. A browser request from another
+or ``CIVICOMFY_MCP_TOKEN``): then every call needs it, in ``X-Civicomfy-Token: <token>`` (works behind a proxy that
+uses Authorization for its own password) or ``Authorization: Bearer <token>``. A browser request from another
 site (an Origin that isn't this host) is refused either way (DNS rebinding).
 
 Each tool calls Civicomfy's own routes over loopback, so an assistant gets exactly what the UI gets: the same
@@ -102,12 +103,19 @@ def _origin_ok(request) -> bool:
         return False
 
 
+TOKEN_HEADER = "X-Civicomfy-Token"
+
+
 def _authorized(request) -> bool:
+    """The token in X-Civicomfy-Token, or as `Authorization: Bearer`. A proxy in front of ComfyUI that wants its own
+    password in Authorization (Runpod's ComfyUI template) leaves X-Civicomfy-Token for Civicomfy."""
     token, _ = active_token()
     if not token:
         return True
-    got = request.headers.get("Authorization", "")
-    got = got[7:].strip() if got.lower().startswith("bearer ") else ""
+    got = request.headers.get(TOKEN_HEADER, "").strip()
+    if not got:
+        auth = request.headers.get("Authorization", "")
+        got = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     return bool(got) and hmac.compare_digest(got, token)
 
 
@@ -836,7 +844,7 @@ async def route_llms_txt(request):
     lines = ["# Civicomfy", "", "> Civicomfy connects this ComfyUI to Civitai and Hugging Face: find and download models "
              "with what they need, generate images here or on Civitai, and read the prompts and models behind images.",
              "", "## MCP server", "", f"- Endpoint (MCP Streamable HTTP): {url}",
-             f"- Access token: {'required (Authorization: Bearer <token>)' if active_token()[0] else 'not required'}",
+             f"- Access token: {'required: send X-Civicomfy-Token: <token> (or Authorization: Bearer <token>)' if active_token()[0] else 'not required'}",
              f"- Claude Code: `claude mcp add --transport http civicomfy {url}`", "", "## Tools", ""]
     for t in TOOLS.values():
         d = t["def"]

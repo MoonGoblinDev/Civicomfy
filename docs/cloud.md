@@ -3,6 +3,16 @@
 Civicomfy runs inside ComfyUI, so it works wherever ComfyUI does. On a rented GPU, two things need a moment of
 setup: **where things are stored** (so a new container doesn't start from zero) and **who can open your pod**.
 
+## Runpod's ComfyUI template
+
+Runpod's official ComfyUI template keeps ComfyUI on the pod's volume (`/workspace/runpod-slim/ComfyUI`), so models,
+Civicomfy's data and keys, and outputs all persist with no extra settings: Settings → Storage shows each on *On
+volume*. It also ships Civicomfy 1.x; to move to 2.0, replace the `custom_nodes/Civicomfy` folder with this release
+and restart ComfyUI.
+
+It puts a password in front of ComfyUI (`COMFYUI_PASSWORD`, set when you deploy): sign in with it in the browser, and
+send `Authorization: Bearer <COMFYUI_PASSWORD>` from an MCP client (see [mcp.md](mcp.md)).
+
 ## 1. Keep your data on the volume
 
 A cloud container's own disk disappears when the container is replaced. Anything you want to keep must be on the
