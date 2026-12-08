@@ -28,7 +28,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/discover-dark.jpg" alt="Civitai Discover in ComfyUI, featuring Anima, MiniMax H3, Krea 2, and Qwen Image 2.1" width="900">
+  <img src="docs/images/discover.webp" alt="Discover: Civitai models in a grid with type, base model and visibility filters" width="900">
 </p>
 
 ---
@@ -39,15 +39,14 @@
 Search both sites in one window, or paste any model link. On Civitai, hide models you already have, paid models, or
 generation-only models you can't download, or show only what your GPU can run. On Hugging Face, read the model card next to its file list.
 
-<p align="center">
-  <img src="docs/images/huggingface-discover-dark.jpg" alt="Hugging Face repository list with publisher logos, featuring Anima, MiniMax H3, and Krea 2" width="440">
-  <img src="docs/images/huggingface-model-dark.jpg" alt="Hugging Face Krea 2 model card and download panel side by side" width="440">
-</p>
-
 ### Get every file a model needs
 **Needed to run** lists the text encoders, VAEs and other files a model depends on, marks what you already have, and
 downloads the rest together. Downloads use parallel connections, can be paused and resumed, and only ever go into
 your model folders.
+
+<p align="center">
+  <img src="docs/images/model.webp" alt="A model page: preview images and description, the file to download, and Needed to run showing which extra files are installed" width="900">
+</p>
 
 ### Create locally or on Civitai
 Pick a model, write a prompt, and choose **This machine** or **Civitai**. Locally, Civicomfy builds the workflow and
@@ -55,23 +54,22 @@ fetches missing files first. On Civitai, you see the Buzz cost before you start.
 setup on the canvas.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/create-light.jpg">
-    <img src="docs/images/create-dark.jpg" alt="Create view with a prompt, model and result" width="900">
-  </picture>
+  <img src="docs/images/create.webp" alt="Create: model, prompt and aspect ratio on the left, the queue with a finished Civitai run and its Buzz cost on the right" width="900">
 </p>
 
 ### See how an image was made
 Browse Civitai's Gallery, read the prompt and settings, see which models were used, and open the workflow in ComfyUI
 when there is one. Download the missing models, or start from the image with **Remix in Create**.
 
+<p align="center">
+  <img src="docs/images/gallery.webp" alt="Gallery: a grid of images, with the selected image's prompt, settings and models on the right" width="440">
+  <img src="docs/images/gallery-image.webp" alt="An image opened full size, with its prompt, settings, the models it was made with, and Download missing models" width="440">
+</p>
+
 ### Keep your library up to date
 **Library** shows the models on your disk, which have updates, and which extra files they still need. Your Civitai
 bookmarks and members-only Vault are one click away.
 
-<p align="center">
-  <img src="docs/images/library-dark.jpg" alt="Library view listing downloaded models and available updates" width="900">
-</p>
 
 ### Also included
 - **Workflows:** open a workflow from Civitai or Hugging Face, or check the one on your canvas, and download what it's missing.
