@@ -57,6 +57,7 @@ except ImportError:
     COMFY_PATHS_AVAILABLE = False
 
 from ..utils.data_dir import data_path as _data_path  # noqa: E402
+from ..utils import shared_state as _shared  # noqa: E402
 
 HISTORY_FILE_PATH = _data_path("download_history.json")
 WS_EVENT = "civicomfy.download"
@@ -89,6 +90,7 @@ HISTORY_RECORD_KEYS = (
     "civitai_host", "expected_sha256", "sha256",
     "source", "hf_repo", "hf_revision", "hf_path",
     "group", "error_code", "fix", "action", "retry_at", "deadline", "civitai_page_url", "auto_retries",
+    "owner",  # the ComfyUI instance that ran it (utils.shared_state), for Pods sharing one data folder
 )
 # Secrets that must never reach the history file, the log or the UI.
 _SECRET_KEYS = ("api_key", "hf_token")
@@ -308,10 +310,9 @@ class DownloadManager:
         self._history_version = 0
         self._history_written_version = 0
 
+        _shared.start_heartbeat()
         stale_temp_paths = self._load_history_from_file()
         self._cleanup_stale_temp_paths(stale_temp_paths)
-        if self._history_version > self._history_written_version:
-            self._flush_history()
 
         self._process_thread = threading.Thread(target=self._process_queue, daemon=True, name="civicomfy-queue")
         if start:
@@ -424,6 +425,7 @@ class DownloadManager:
                                or _normalize_sha256(((info.get("civitai_primary_file") or {}).get("hashes") or {}).get("SHA256")
                                                     if isinstance(info.get("civitai_primary_file"), dict) else None),
             "cancel_requested": False,
+            "owner": _shared.instance_id(),
         })
         info.setdefault("force_redownload", False)
         for key in _SECRET_KEYS:
@@ -775,16 +777,34 @@ class DownloadManager:
 
     # ------------------------------------------------------------------ history file
     def _load_history_from_file(self) -> List[str]:
-        """Loads history. Returns temp paths of downloads interrupted by a restart."""
-        path = self.history_file
-        if not os.path.exists(path):
-            return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as e:
-            logger.warning("Could not read download history (%s); starting fresh.", e)
-            return []
+        """Loads history, under the shared lock, and writes it back at once if anything changed. Returns temp paths
+        of downloads interrupted by a restart.
+
+        Several ComfyUIs may share the file (Pods on one network volume): entries owned by another live instance
+        are left alone (they stay in the file, and its partial files stay on disk). Our own entries from before a
+        restart, and those of an instance that stopped, are taken over."""
+        with self._history_write_lock, _shared.file_lock(self.history_file):
+            data = _shared.read_json(self.history_file, None)
+            if data is None:
+                return []
+            stale = self._adopt_history(data)
+            if self._history_version > self._history_written_version:
+                try:
+                    self._write_history_locked(data)
+                except Exception as e:
+                    logger.error("Failed to save download history: %s", e)
+            return stale
+
+    def _adopt_history(self, data: Any) -> List[str]:
+        me = _shared.instance_id()
+
+        def theirs(rec: Any) -> bool:
+            return isinstance(rec, dict) and _shared.instance_alive(rec.get("owner"))
+
+        def adopt(rec: Dict[str, Any]) -> bool:
+            changed = rec.get("owner") != me
+            rec["owner"] = me
+            return changed
 
         needs_rewrite = False
         in_flight: List[Dict[str, Any]] = []
@@ -800,27 +820,31 @@ class DownloadManager:
 
         history = []
         for item in raw_history:
-            if not isinstance(item, dict) or not item.get("id"):
+            if not isinstance(item, dict) or not item.get("id") or theirs(item):
                 continue
             model_info = item.get("civitai_model_info")
             if any(k in item for k in _SECRET_KEYS) or (isinstance(model_info, dict) and "description" in model_info):
                 needs_rewrite = True
-            history.append(_make_history_record(item))
+            record = _make_history_record(item)
+            needs_rewrite = adopt(record) or needs_rewrite
+            history.append(record)
 
         paused_raw = data.get("paused") if isinstance(data, dict) and isinstance(data.get("paused"), list) else []
         for rec in paused_raw:
-            if isinstance(rec, dict) and rec.get("id") and rec.get("url") and rec.get("output_path"):
+            if (isinstance(rec, dict) and rec.get("id") and rec.get("url") and rec.get("output_path")
+                    and not theirs(rec)):
                 rec = dict(rec)
                 rec["status"] = "paused"
                 rec["speed"] = 0
                 for key in _SECRET_KEYS:
                     rec.pop(key, None)
+                needs_rewrite = adopt(rec) or needs_rewrite
                 self.paused[rec["id"]] = rec
 
         stale_paths: List[str] = []
         for entry in in_flight:
-            if not isinstance(entry, dict):
-                continue
+            if not isinstance(entry, dict) or _shared.instance_alive(entry.get("owner")):
+                continue  # another live ComfyUI is downloading it right now
             rec = entry.get("record")
             out = rec.get("output_path") if isinstance(rec, dict) else None
             if (isinstance(rec, dict) and rec.get("id") and rec.get("url") and isinstance(out, str)
@@ -832,6 +856,7 @@ class DownloadManager:
                     paused.pop(key, None)
                 paused.update(status="paused", speed=0, resume=True,
                               error="Interrupted: ComfyUI stopped. Resume continues where it left off.")
+                paused["owner"] = me
                 self.paused[paused["id"]] = paused
                 needs_rewrite = True
                 continue
@@ -840,6 +865,7 @@ class DownloadManager:
                 rec["status"] = "failed"
                 rec["error"] = "Interrupted: ComfyUI stopped during the download. You can retry it."
                 rec["end_time"] = rec.get("end_time") or _now_iso()
+                rec["owner"] = me
                 history.insert(0, _make_history_record(rec))
             for p in entry.get("temp_paths") or []:
                 if isinstance(p, str):
@@ -883,35 +909,95 @@ class DownloadManager:
                 self._hf_tokens.pop(old.get("id"), None)
         self._mark_dirty_locked()
 
-    def _flush_history(self) -> bool:
-        """Writes history to disk. Snapshot under the lock, write outside it (atomic replace)."""
+    def _snapshot_locked(self) -> Dict[str, Any]:
+        return {
+            "format": HISTORY_FILE_FORMAT,
+            "history": list(self.history[:DOWNLOAD_HISTORY_LIMIT]),
+            "in_flight": [dict(v) for v in self._in_flight.values()],
+            "paused": [_make_paused_record(v) for v in self.paused.values()],
+        }
+
+    def _merged(self, mine: Dict[str, Any], data: Any) -> Dict[str, Any]:
+        """Our snapshot plus what other instances keep in the file (read under the shared lock). Our own entries
+        that are no longer in memory (cleared, retried, finished) are dropped; theirs are kept as they are."""
+        me = _shared.instance_id()
+        data = data if isinstance(data, dict) else {}
+        ours = ({r.get("id") for r in mine["history"]} | {r.get("id") for r in mine["paused"]}
+                | {(e.get("record") or {}).get("id") for e in mine["in_flight"]})
+
+        def others(items: Any, owner_of) -> List[Dict[str, Any]]:
+            return [x for x in items if isinstance(x, dict) and owner_of(x) != me
+                    and (x.get("id") or (x.get("record") or {}).get("id")) not in ours] if isinstance(items, list) else []
+
+        history = mine["history"] + others(data.get("history"), lambda r: r.get("owner"))
+        history.sort(key=lambda r: str(r.get("end_time") or ""), reverse=True)
+        return {
+            "format": HISTORY_FILE_FORMAT,
+            "history": history[:DOWNLOAD_HISTORY_LIMIT],
+            "in_flight": mine["in_flight"] + others(data.get("in_flight"), lambda e: e.get("owner")),
+            "paused": mine["paused"] + others(data.get("paused"), lambda r: r.get("owner")),
+        }
+
+    def _write_history_locked(self, data: Any, claim: Optional[List[str]] = None) -> Dict[str, str]:
+        """Merge and write; caller holds _history_write_lock and the shared file lock, ``data`` is the file as read
+        under it. ``claim``: ids about to start. One whose output path another live instance is downloading (or
+        has paused) to is not written as ours; returns {id: that instance}."""
         with self.lock:
             version = self._history_version
-            snapshot = {
-                "format": HISTORY_FILE_FORMAT,
-                "history": list(self.history[:DOWNLOAD_HISTORY_LIMIT]),
-                "in_flight": [dict(v) for v in self._in_flight.values()],
-                "paused": [_make_paused_record(v) for v in self.paused.values()],
-            }
+            mine = self._snapshot_locked()
+        conflicts: Dict[str, str] = {}
+        if claim and isinstance(data, dict):
+            busy: Dict[str, str] = {}
+            for e in data.get("in_flight") or []:
+                rec = e.get("record") if isinstance(e, dict) else None
+                if isinstance(rec, dict) and rec.get("output_path") and _shared.instance_alive(e.get("owner")):
+                    busy[_target_key(rec["output_path"])] = e["owner"]
+            for r in data.get("paused") or []:
+                if isinstance(r, dict) and r.get("output_path") and _shared.instance_alive(r.get("owner")):
+                    busy[_target_key(r["output_path"])] = r["owner"]
+            for e in mine["in_flight"]:
+                rec = e.get("record") or {}
+                owner = busy.get(_target_key(rec.get("output_path") or "")) if rec.get("id") in claim else None
+                if owner:
+                    conflicts[rec["id"]] = owner
+            mine["in_flight"] = [e for e in mine["in_flight"] if (e.get("record") or {}).get("id") not in conflicts]
+        merged = json.loads(json.dumps(self._merged(mine, data), ensure_ascii=False, default=str))
+        _shared.atomic_write_json(self.history_file, merged, mode=0o600)
+        self._history_written_version = max(self._history_written_version, version)
+        return conflicts
+
+    def _flush_history(self, claim: Optional[List[str]] = None) -> Any:
+        """Writes history to disk, merged with other instances' entries under the shared lock. Returns True/False,
+        or with ``claim`` the {id: other instance} conflicts (see _write_history_locked)."""
+        with self.lock:
+            version = self._history_version
         with self._history_write_lock:
-            if version <= self._history_written_version:
+            if not claim and version <= self._history_written_version:
                 return True  # a newer or equal snapshot is already on disk
-            tmp = f"{self.history_file}.{os.getpid()}.tmp"
             try:
-                os.makedirs(os.path.dirname(self.history_file) or ".", exist_ok=True)
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(snapshot, f, indent=2, ensure_ascii=False, default=str)
-                os.replace(tmp, self.history_file)
-                self._history_written_version = version
-                return True
+                with _shared.file_lock(self.history_file):
+                    conflicts = self._write_history_locked(_shared.read_json(self.history_file, None), claim)
+                return conflicts if claim else True
             except Exception as e:
                 logger.error("Failed to save download history: %s", e)
-                try:
-                    if os.path.exists(tmp):
-                        os.remove(tmp)
-                except OSError:
-                    pass
-                return False
+                return {} if claim else False
+
+    def _fail_claimed_elsewhere(self, download_id: str, owner: str) -> None:
+        """Another ComfyUI on this data folder is downloading to the same file: don't start a second writer."""
+        with self.lock:
+            info = self.active_downloads.pop(download_id, None)
+            self._in_flight.pop(download_id, None)
+            if info is None:
+                return
+            info.pop("downloader_instance", None)
+            info.update(status="failed", speed=0, progress=0.0, end_time=_now_iso(), error_code="duplicate",
+                        error=f"Another ComfyUI using this data folder ({owner}) is downloading this file right now. "
+                              "Retry once it's done.")
+            self._add_to_history_locked(info)
+        self._flush_history()
+        self._emit(download_id, force=True)
+        self._check_groups([download_id])
+        logger.info("Download %s not started: %s is downloading the same file.", download_id, owner)
 
     def clear_history(self) -> Dict[str, Any]:
         """Clears finished downloads (memory and file). Queued/active downloads are kept."""
@@ -953,11 +1039,15 @@ class DownloadManager:
                     self._in_flight[info["id"]] = {
                         "record": _make_history_record(info),
                         "temp_paths": [out + ".part", out + ".parts"],
+                        "owner": _shared.instance_id(),
                     }
                     self._mark_dirty_locked()
                     to_start.append(info)
             if to_start:
-                self._flush_history()
+                conflicts = self._flush_history(claim=[i["id"] for i in to_start])
+                for dl_id, owner in conflicts.items():
+                    self._fail_claimed_elsewhere(dl_id, owner)
+                to_start = [i for i in to_start if i["id"] not in conflicts]
                 for info in to_start:
                     self._emit(info["id"], force=True)
                     threading.Thread(target=self._download_file_wrapper, args=(info,), daemon=True,

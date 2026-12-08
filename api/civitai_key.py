@@ -24,11 +24,11 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional
 
 import requests
 
@@ -66,6 +66,7 @@ ALLOWED, DENIED, UNKNOWN = "allowed", "denied", "unknown"
 SPENDING_DEFAULTS = {"confirm_over": 50, "daily_cap": 500}
 
 from ..utils.data_dir import data_path as _data_path  # noqa: E402
+from ..utils.shared_state import atomic_write_json, file_lock, update_json  # noqa: E402,F401
 
 SPENDING_FILE = _data_path("spending.json")
 
@@ -284,32 +285,17 @@ def _read_json(path: Optional[str]) -> Dict[str, Any]:
         return {}
 
 
-def atomic_write_json(path: str, data: Any, mode: int = 0o600) -> None:
-    """Write JSON through a temp file in the same folder, then rename over the target. The file has ``mode``
-    from the moment it exists, so the key is never readable by others even briefly."""
-    directory = os.path.dirname(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=directory)
-    try:
-        try:
-            os.fchmod(fd, mode)
-        except (AttributeError, OSError):  # Windows
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+@contextmanager
+def _creds_lock(request) -> Iterator[None]:
+    """This process's lock, plus the shared lock on the user's credentials file (another Pod on the same volume
+    may change it too: a capability it learned, a new key)."""
+    with _lock:
+        path = credentials_path(request)
+        if path:
+            with file_lock(path):
+                yield
+        else:
+            yield
 
 
 def _load_credentials(request) -> Dict[str, Any]:
@@ -543,7 +529,7 @@ def get_status(request=None, refresh: bool = False) -> Dict[str, Any]:
     except KeyCheckUnavailable as e:
         return _status_from(key, source, check, error=str(e))
     result["fingerprint"] = fp
-    with _lock:
+    with _creds_lock(request):
         if source == "stored":
             creds = _load_credentials(request)
             if creds.get("key") and _fingerprint(clean_key(creds["key"])) == fp:
@@ -560,7 +546,7 @@ def save_key(request, value: Any) -> Dict[str, Any]:
     key = clean_key(value)
     result = check_key(key)
     result["fingerprint"] = _fingerprint(key)
-    with _lock:
+    with _creds_lock(request):
         creds = _load_credentials(request)
         creds.update({"version": 1, "key": key, "saved_at": _now(), "check": result})
         _save_credentials(request, creds)
@@ -569,7 +555,7 @@ def save_key(request, value: Any) -> Dict[str, Any]:
 
 
 def remove_key(request) -> Dict[str, Any]:
-    with _lock:
+    with _creds_lock(request):
         path = credentials_path(request)
         creds = _load_credentials(request)
         if creds.get("key"):
@@ -602,7 +588,7 @@ def migrate_key(request, value: Any) -> Dict[str, Any]:
         log.info("[Civicomfy] The 1.x API key was refused by Civitai; it was not migrated.")
         return get_status(request)
     except KeyCheckUnavailable:
-        with _lock:
+        with _creds_lock(request):
             creds = _load_credentials(request)
             if not creds.get("key"):
                 creds.update({"version": 1, "key": key, "saved_at": _now(), "migrated": True})
@@ -628,7 +614,7 @@ def set_capability(request, name: str, state: str) -> None:
     """Record what a real call learned (e.g. posting worked, or a 403 said "required scope")."""
     if state not in (ALLOWED, DENIED, UNKNOWN):
         return
-    with _lock:
+    with _creds_lock(request):
         creds = _load_credentials(request)
         if creds.get("key"):
             check = creds.get("check")
@@ -681,7 +667,11 @@ def _num(value: Any, default: Optional[float]) -> Optional[float]:
 
 
 def _load_spending() -> Dict[str, Any]:
-    data = _read_json(SPENDING_FILE)
+    return _spending_from(_read_json(SPENDING_FILE))
+
+
+def _spending_from(data: Any) -> Dict[str, Any]:
+    data = data if isinstance(data, dict) else {}
     out = dict(SPENDING_DEFAULTS)
     for k in ("confirm_over", "daily_cap"):
         if k in data:
@@ -705,8 +695,8 @@ def get_spending() -> Dict[str, Any]:
 
 def set_spending(values: Dict[str, Any]) -> Dict[str, Any]:
     """Update the limits. ``None``/"" for a number means "no limit". Raises ValueError for a bad number."""
-    with _lock:
-        cur = _load_spending()
+    def change(data: Any) -> Dict[str, Any]:
+        cur = _spending_from(data)
         for k in ("confirm_over", "daily_cap"):
             if k in values:
                 v = values.get(k)
@@ -719,7 +709,10 @@ def set_spending(values: Dict[str, Any]) -> Dict[str, Any]:
                         raise ValueError(f"Enter a whole number of Buzz for {label}, or leave it empty for no limit.")
                     cur[k] = n
         cur.pop("allow_remote", None)  # 2.0 betas had a "from other computers" switch
-        atomic_write_json(SPENDING_FILE, cur, mode=0o600)
+        return cur
+
+    with _lock:  # read and write under the shared lock: another Pod may be adding to today's spend
+        update_json(SPENDING_FILE, change, mode=0o600, default={})
     return get_spending()
 
 
@@ -753,12 +746,17 @@ def record_spend(request, buzz: float) -> None:
     amount = _num(buzz, 0) or 0
     if amount <= 0:
         return
+    today = _today()
+
+    def add(data: Any) -> Dict[str, Any]:
+        cur = _spending_from(data)
+        prev = cur["spent"]["buzz"] if cur["spent"].get("date") == today else 0
+        cur["spent"] = {"date": today, "buzz": round(prev + amount, 3)}
+        return cur
+
+    # Re-read under the shared lock and add, so runs from several Pods on one volume all count.
     with _lock:
-        s = _load_spending()
-        today = _today()
-        prev = s["spent"]["buzz"] if s["spent"].get("date") == today else 0
-        s["spent"] = {"date": today, "buzz": round(prev + amount, 3)}
-        atomic_write_json(SPENDING_FILE, s, mode=0o600)
+        update_json(SPENDING_FILE, add, mode=0o600, default={})
 
 
 def require_writes_allowed(request) -> None:

@@ -1,16 +1,18 @@
 """Create job store shared by local and Civitai runs (2.0). OWNER: session C.
 
-One store for both targets (docs/2.0-contracts.md). Jobs persist to `<plugin>/create_jobs.json` (gitignored),
+One store for both targets (docs/2.0-contracts.md). Jobs persist to `create_jobs.json` in Civicomfy's data folder,
 keeping the newest 200. Every `update_job` emits the websocket event `civicomfy.create` with the job dict.
 
 Thread-safe: the local runner updates jobs from ComfyUI's executor thread and the download threads.
+
+Several ComfyUIs may share the file (Pods on one network volume). Each job has an `owner` (utils.shared_state):
+a ComfyUI loads its own jobs and those of instances that stopped, never another live one's, and every write keeps
+the other instances' jobs that are in the file.
 """
 from __future__ import annotations
 
 import copy
-import json
 import logging
-import os
 import threading
 import time
 import uuid
@@ -25,6 +27,7 @@ TERMINAL = ("done", "failed", "cancelled")
 KEEP = 200
 
 from ..utils.data_dir import data_path  # noqa: E402
+from ..utils import shared_state as S  # noqa: E402
 
 STORE_PATH = data_path("create_jobs.json")
 
@@ -45,6 +48,7 @@ class Job:
     cost: Optional[dict] = None     # civitai: {"buzz": n, "account": "blue"}; local: None
     error: Optional[dict] = None    # {"code","message","fix"?}
     remote_id: Optional[str] = None  # orchestration workflow id or ComfyUI prompt_id
+    owner: Optional[str] = None     # the ComfyUI instance running it (utils.shared_state.instance_id)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -89,56 +93,65 @@ def _load_locked() -> None:
     if _loaded:
         return
     _loaded = True
-    try:
-        with open(_store_path, encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except FileNotFoundError:
-        return
-    except Exception as e:
-        log.warning("[Civicomfy] Create: could not read %s (%s); starting with an empty queue.",
-                    os.path.basename(_store_path), e)
-        return
+    S.start_heartbeat()
+    me = S.instance_id()
+    with S.file_lock(_store_path):
+        raw = S.read_json(_store_path, None)
+        items = raw.get("jobs") if isinstance(raw, dict) else raw
+        changed = False
+        for d in items if isinstance(items, list) else []:
+            job = _job_from_dict(d) if isinstance(d, dict) else None
+            if not job:
+                continue
+            if S.instance_alive(job.owner):
+                continue  # another live ComfyUI's job: it stays in the file, untouched
+            if job.owner != me:  # ours from before a restart is already ours; a stopped instance's we take over
+                job.owner = me
+                changed = True
+            # A local run can't outlive the ComfyUI process that ran it.
+            if job.target == "local" and not job.terminal:
+                job.state = "failed"
+                job.error = {"code": "restarted", "message": "ComfyUI restarted while this was running.",
+                             "fix": "Generate again; anything already downloaded is kept."}
+                job.updated_at = time.time()
+                changed = True
+            _jobs[job.id] = job
+        if changed:
+            _write_merged_locked(raw)
+
+
+def _others(raw) -> List[dict]:
+    """Jobs in the file that belong to other instances (ours that are gone were deleted or trimmed)."""
     items = raw.get("jobs") if isinstance(raw, dict) else raw
-    changed = False
-    for d in items or []:
-        job = _job_from_dict(d) if isinstance(d, dict) else None
-        if not job:
-            continue
-        # A local run can't outlive the ComfyUI process that ran it.
-        if job.target == "local" and not job.terminal:
-            job.state = "failed"
-            job.error = {"code": "restarted", "message": "ComfyUI restarted while this was running.",
-                         "fix": "Generate again; anything already downloaded is kept."}
-            job.updated_at = time.time()
-            changed = True
-        _jobs[job.id] = job
-    if changed:
-        _flush_locked(force=True)
+    me = S.instance_id()
+    return [d for d in items if isinstance(d, dict) and d.get("id") and d.get("id") not in _jobs
+            and d.get("owner") != me] if isinstance(items, list) else []
+
+
+def _write_merged_locked(raw) -> None:
+    """Write our jobs plus the other instances' (from ``raw``, read under the file lock), newest 200."""
+    global _dirty, _last_flush
+    merged = [j.to_dict() for j in _jobs.values()] + _others(raw)
+    merged.sort(key=lambda d: d.get("created_at") or 0, reverse=True)
+    merged = merged[:KEEP]
+    keep_ids = {d["id"] for d in merged}
+    for jid in [k for k in _jobs if k not in keep_ids]:
+        _jobs.pop(jid, None)
+    try:
+        S.atomic_write_json(_store_path, {"version": 1, "jobs": merged}, mode=0o600)
+        _dirty = False
+        _last_flush = time.time()
+    except Exception as e:
+        log.warning("[Civicomfy] Create: could not save the queue: %s", e)
 
 
 def _flush_locked(force: bool = False) -> None:
-    global _dirty, _last_flush
+    global _dirty
     _dirty = True
-    now = time.time()
-    if not force and now - _last_flush < _PROGRESS_FLUSH_SECONDS:
+    if not force and time.time() - _last_flush < _PROGRESS_FLUSH_SECONDS:
         return
-    jobs = sorted(_jobs.values(), key=lambda j: j.created_at, reverse=True)[:KEEP]
-    keep_ids = {j.id for j in jobs}
-    for jid in [k for k in _jobs if k not in keep_ids]:
-        _jobs.pop(jid, None)
-    tmp = f"{_store_path}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"version": 1, "jobs": [j.to_dict() for j in jobs]}, fh)
-        os.replace(tmp, _store_path)
-        _dirty = False
-        _last_flush = now
-    except Exception as e:
-        log.warning("[Civicomfy] Create: could not save the queue: %s", e)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    with S.file_lock(_store_path):
+        _write_merged_locked(S.read_json(_store_path, None))
 
 
 def flush() -> None:
@@ -195,7 +208,8 @@ def create_job(target: str, form: dict) -> Job:
         raise ValueError(f"Unknown target {target!r}")
     now = time.time()
     job = Job(id=uuid.uuid4().hex[:12], target=target, state="queued", form=copy.deepcopy(form or {}),
-              created_at=now, updated_at=now, progress={"phase": "queued", "done": 0, "total": 0, "label": "Queued"})
+              created_at=now, updated_at=now, progress={"phase": "queued", "done": 0, "total": 0, "label": "Queued"},
+              owner=S.instance_id())
     with _lock:
         _load_locked()
         _jobs[job.id] = job

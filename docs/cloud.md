@@ -65,6 +65,25 @@ def ui():
 Modal containers stop when idle; Civicomfy is an interactive panel, so run ComfyUI as a long-lived `web_server`
 like above, and call `vol.commit()` (or let Modal commit on shutdown) so downloads are kept.
 
+### Several Pods on one volume
+
+Several Pods can share one network volume and one data folder at the same time:
+
+- **Spending adds up.** Every Civitai run, from any Pod, counts toward the same daily cap.
+- **Keys and limits are shared.** A key or limit you change on one Pod applies to all of them.
+- **Each Pod shows its own work.** Create and Downloads list what that Pod started. A Pod never touches another
+  running Pod's jobs or downloads. When a Pod is stopped, the next one to start takes its unfinished work over.
+- **A file is downloaded once.** If another Pod is already downloading the same file to the same place, the
+  download stops with a message; retry it when the other one is done.
+
+Each ComfyUI is identified by its Pod id (or hostname) and port, and marks itself as running in the data folder's
+`instances` folder every minute. A Pod that hasn't done so for 3 minutes counts as stopped. If two ComfyUIs would
+get the same name (say, two containers with the same hostname and port), give each one a different
+`CIVICOMFY_INSTANCE_ID`.
+
+Two Pods that both start a Civitai run at the same moment can each pass the daily cap check, so the cap can be
+passed by one run per Pod.
+
 ## 2. Add your keys
 
 Open Civicomfy → **Accounts** in the browser and paste your Civitai API key and Hugging Face token, exactly like on

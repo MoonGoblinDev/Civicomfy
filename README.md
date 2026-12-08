@@ -213,6 +213,7 @@ setup for each client, including on a cloud pod. See **[docs/mcp.md](docs/mcp.md
 | `CIVICOMFY_MODELS_DIR` | Global download root, for example a volume's `models` folder. |
 | `CIVICOMFY_DATA_DIR` | Civicomfy's data folder: keys, limits, history, library index. |
 | `CIVICOMFY_MCP_TOKEN` | Require this token for the MCP server. |
+| `CIVICOMFY_INSTANCE_ID` | Name for this ComfyUI when several share one data folder (default: Pod id or hostname, plus port). |
 | `CIVICOMFY_CLOUD` | Set to `1` to enable cloud storage checks on platforms Civicomfy doesn't recognise. |
 
 ### Requirements
