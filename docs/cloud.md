@@ -7,8 +7,8 @@ setup: **where things are stored** (so a new container doesn't start from zero) 
 
 Runpod's official ComfyUI template keeps ComfyUI on the pod's volume (`/workspace/runpod-slim/ComfyUI`), so models,
 Civicomfy's data and keys, and outputs all persist with no extra settings: Settings → Storage shows each on *On
-volume*. It also ships Civicomfy 1.x; to move to 2.0, replace the `custom_nodes/Civicomfy` folder with this release
-and restart ComfyUI.
+volume*. If it ships Civicomfy 1.x, update it to 2.0 in ComfyUI-Manager (or run `git pull` in
+`custom_nodes/Civicomfy`) and restart ComfyUI.
 
 It puts a password in front of ComfyUI (`COMFYUI_PASSWORD`, set when you deploy): sign in with it in the browser, and
 send `Authorization: Bearer <COMFYUI_PASSWORD>` from an MCP client (see [mcp.md](mcp.md)).

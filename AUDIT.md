@@ -1,8 +1,9 @@
 # Civicomfy audit and release checklist
 
-## 2.0 status (2026-12-05)
+## 2.0 status (2026-12-08)
 
-The `civicomfy-2.0` branch contains the 2.0 beta (`2.0.0-beta.1`). The
+2.0.0 is released: `main`, tag `v2.0.0`, published to the Comfy Registry. The beta was `2.0.0-beta.1` on the
+`civicomfy-2.0` branch. The
 [build plan](docs/2.0-build-plan.md) records the milestones and live Civitai probes;
 the [contracts](docs/2.0-contracts.md) and [development notes](docs/2.0-dev-notes/) cover the implementation.
 
@@ -36,8 +37,10 @@ the [contracts](docs/2.0-contracts.md) and [development notes](docs/2.0-dev-note
 
 - [ ] Verify download destinations, Library scanning, and workflow save/open on Windows. Path tests run
   on macOS, including cases for Windows-style filenames; a native Windows run is still unrecorded.
-- [ ] Review beta feedback before merging 2.0 into `main` and publishing the stable release to the
-  ComfyUI registry.
+- [x] Review beta feedback before merging 2.0 into `main` and publishing the stable release to the
+  ComfyUI registry. No issues were reported against the beta.
+- [x] Cloud: a real RunPod Pod (official ComfyUI template) ran the 1.x → 2.0 upgrade, data on the volume, keys and
+  limits from a remote browser, and MCP through the template's password proxy.
 
 ### Follow-up verification and cleanup
 

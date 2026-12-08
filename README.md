@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MoonGoblinDev/Civicomfy/releases/tag/v2.0.0-beta.1"><img src="https://img.shields.io/badge/version-2.0.0--beta.1-2f6bf0" alt="Version 2.0.0-beta.1"></a>
+  <a href="https://github.com/MoonGoblinDev/Civicomfy/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-2f6bf0" alt="Version 2.0.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2f6bf0" alt="MIT licence"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-2f6bf0" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/ComfyUI-custom%20node-2f6bf0" alt="ComfyUI custom node">
@@ -81,31 +81,17 @@ bookmarks and members-only Vault are one click away.
 
 ## Installation
 
-> [!NOTE]
-> 2.0 is in beta. ComfyUI-Manager and the Comfy Registry still install the stable 1.x until 2.0 is released.
+- **ComfyUI-Manager:** search for **Civicomfy** and click **Install**.
+- **Comfy CLI:** `comfy node install civicomfy`
+- **Git:** from your ComfyUI folder, then install the two packages with the Python that ComfyUI uses (for example
+  `.venv/bin/pip`, or `python_embeded\python.exe -m pip` on Windows Portable):
+  ```bash
+  git clone https://github.com/MoonGoblinDev/Civicomfy.git custom_nodes/Civicomfy
+  pip install -r custom_nodes/Civicomfy/requirements.txt
+  ```
 
-### Civicomfy 2.0 beta
-
-From your ComfyUI folder:
-
-```bash
-git clone --branch v2.0.0-beta.1 https://github.com/MoonGoblinDev/Civicomfy.git custom_nodes/Civicomfy
-pip install requests "markdown-it-py>=3"
-```
-
-Run `pip` with the Python that ComfyUI uses (for example `.venv/bin/pip` or `python_embeded\python.exe -m pip`).
-If Civicomfy is already installed, update that copy instead of adding a second one:
-
-```bash
-cd custom_nodes/Civicomfy && git fetch --tags && git checkout v2.0.0-beta.1
-```
-
-A key you saved in 1.x moves to the server automatically on the first start.
-
-### Stable version
-
-- **ComfyUI-Manager:** search for **Civicomfy**.
-- **Comfy CLI:** `comfy node registry-install civicomfy`
+**Upgrading from 1.x:** update Civicomfy in ComfyUI-Manager (or `git pull` in `custom_nodes/Civicomfy`). Your API
+key, download folders and history carry over: a key saved in 1.x moves to the server on the first start.
 
 Restart ComfyUI, then click **Civicomfy** in the top toolbar.
 

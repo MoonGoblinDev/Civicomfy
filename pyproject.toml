@@ -1,7 +1,7 @@
 [project]
 name = "civicomfy"
 description = "Civitai and Hugging Face inside ComfyUI: discover models and download everything they need, browse the Civitai gallery, create on your own GPU (missing models download automatically) or on Civitai, and post your results."
-version = "2.0.0-beta.1"
+version = "2.0.0"
 license = {file = "LICENSE"}
 readme = "README.md"
 requires-python = ">=3.10"
