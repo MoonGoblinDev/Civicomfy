@@ -251,8 +251,8 @@ export function Popover({ open, anchor, onClose, align = "start", label = null, 
 }
 
 /**
- * Menu: a list of items inside a Popover. items: [{value, label, hint?, checked?, disabled?, icon?} | {sep:true} |
- * {head:"Title"}]. onSelect(value, item). `filterable` adds a filter box for long lists.
+ * Menu: a list of items inside a Popover. items: [{value, label, hint?, tip?, checked?, disabled?, icon?} | {sep:true} |
+ * {head:"Title"}]. `hint` is a short line under the label; `tip` is a longer explanation shown on hover. onSelect(value, item). `filterable` adds a filter box for long lists.
  */
 export function Menu({ items, onSelect, multiple = false, filterable = false, label = null }) {
   const [filter, setFilter] = useState("");
@@ -292,6 +292,7 @@ export function Menu({ items, onSelect, multiple = false, filterable = false, la
         if (item.head) return html`<div key=${`h${idx}`} class="cv-menu-head">${item.head}</div>`;
         return html`<button type="button" key=${String(item.value)} class="cv-menu-item" disabled=${item.disabled}
           role=${multiple ? "menuitemcheckbox" : "menuitemradio"} aria-checked=${item.checked ? "true" : "false"}
+          title=${item.tip || undefined} aria-description=${item.tip || undefined}
           onClick=${() => onSelect?.(item.value, item)}>
           <span class="cv-menu-check">${item.checked ? html`<${Icon} name="check" size=${14} />` : null}</span>
           ${item.icon ? html`<${Icon} name=${item.icon} size=${14} />` : null}

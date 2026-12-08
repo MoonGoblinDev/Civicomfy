@@ -74,7 +74,7 @@ class Links(unittest.TestCase):
 def _params(**kw):
     p = dict(q="", source="civitai", types=[], base_models=[], sort="Most Downloaded", period="all", rating="r",
              gguf=False, hide_paid=False, early_access="", checkpoint_type="", hide_installed=False, runnable=False,
-             cursor="", limit=24)
+             hide_generation_only=False, cursor="", limit=24)
     p.update(kw)
     return p
 
@@ -106,6 +106,17 @@ class Filters(unittest.TestCase):
         self.assertEqual(len(D._post_filter(items, _params(early_access="hide"))), 2)
         self.assertEqual(len(D._post_filter(items, _params(early_access="only"))), 1)
         self.assertEqual(len(D._post_filter(items, _params(hide_installed=True))), 2)
+
+    def test_hide_generation_only(self):
+        items = [{"flags": {"generation_only": True}}, {"flags": {"generation_only": False}}, {"flags": {}}]
+        self.assertEqual(len(D._post_filter(items, _params(hide_generation_only=True))), 2)
+        self.assertEqual(len(D._post_filter(items, _params())), 3)
+
+    def test_rest_item_reads_usage_control(self):
+        model = {"id": 1, "name": "M", "type": "Checkpoint", "modelVersions": [{"id": 2, "usageControl": "Generation"}]}
+        self.assertTrue(D.rest_to_item(model, "civitai.com")["flags"]["generation_only"])
+        model["modelVersions"][0]["usageControl"] = "Download"
+        self.assertFalse(D.rest_to_item(model, "civitai.com")["flags"]["generation_only"])
 
 
 class HitMapping(unittest.TestCase):

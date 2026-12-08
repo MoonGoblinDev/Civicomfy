@@ -12,7 +12,7 @@ import { DownloadsFooter, errorState } from "./common.js";
 import { readDiscover, saveDiscoverSnapshot } from "./cache.js";
 
 const DEFAULT_FILTERS = Object.freeze({
-  types: [], base: [], sort: "Most Downloaded", period: "all", rating: null, gguf: false, hide_paid: false,
+  types: [], base: [], sort: "Most Downloaded", period: "all", rating: null, gguf: false, hide_paid: false, hide_generation_only: false,
   early_access: "", checkpoint_type: "", hf_sort: "trending", hf_task: null, hf_library: null,
 });
 
@@ -187,7 +187,7 @@ export function DiscoverSearch({ active, seed = null }) {
     ...base, sort: filters.hf_sort, pipeline_tag: filters.hf_task, library: filters.hf_library,
   } : {
     ...base, types: filters.types.join(","), base: filters.base.join(","), sort: filters.sort, period: filters.period,
-    rating, gguf: filters.gguf, hide_paid: filters.hide_paid, early_access: filters.early_access,
+    rating, gguf: filters.gguf, hide_paid: filters.hide_paid, hide_generation_only: filters.hide_generation_only, early_access: filters.early_access,
     checkpoint_type: filters.checkpoint_type, hide_installed: hideInstalled, runnable: runnableOnly,
   });
 
@@ -271,12 +271,13 @@ export function DiscoverSearch({ active, seed = null }) {
 
   const setF = (patch) => setFilters((f) => ({ ...f, ...patch }));
   const visibility = [
-    filters.gguf && "gguf", filters.hide_paid && "paid", filters.early_access, hideInstalled && "installed", runnableOnly && "runnable",
+    filters.gguf && "gguf", filters.hide_paid && "paid", filters.hide_generation_only && "generation", filters.early_access, hideInstalled && "installed", runnableOnly && "runnable",
   ].filter(Boolean);
   const setVisibility = (values) => {
     // The menu appends a new selection; if both early-access choices were checked, keep the latest one.
     const earlyAccess = values.filter((value) => value === "hide" || value === "only").at(-1) || "";
-    setF({ gguf: values.includes("gguf"), hide_paid: values.includes("paid"), early_access: earlyAccess });
+    setF({ gguf: values.includes("gguf"), hide_paid: values.includes("paid"),
+      hide_generation_only: values.includes("generation"), early_access: earlyAccess });
     setHideInstalled(values.includes("installed"));
     setRunnableOnly(values.includes("runnable"));
   };
@@ -349,10 +350,12 @@ export function DiscoverSearch({ active, seed = null }) {
           options=${[
             { value: "gguf", label: "Has GGUF" },
             { value: "paid", label: "Hide paid" },
+            { value: "generation", label: "Hide generation-only",
+              tip: "Hides models whose creator only allows generating on Civitai: their files can't be downloaded." },
             { value: "hide", label: "Hide early access" },
             { value: "only", label: "Only early access" },
             { value: "installed", label: "Hide installed" },
-            { value: "runnable", label: "Only what my setup can run", hint: runnableTip },
+            { value: "runnable", label: "Only what my setup can run", tip: runnableTip },
           ]} onChange=${setVisibility} />
         ${showCheckpointType ? html`<${ChipSelect} k="Checkpoint" value=${filters.checkpoint_type || null} anyLabel="Any"
           options=${options.checkpoint_types} onChange=${(v) => setF({ checkpoint_type: v || "" })} />` : null}

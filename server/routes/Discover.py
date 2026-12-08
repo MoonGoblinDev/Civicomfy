@@ -5,7 +5,7 @@
 download precheck.
 
     GET  /civicomfy/discover/filters
-    GET  /civicomfy/discover/search?q=&source=&types=&base=&sort=&period=&rating=&gguf=&hide_paid=&early_access=
+    GET  /civicomfy/discover/search?q=&source=&types=&base=&sort=&period=&rating=&gguf=&hide_paid=&hide_generation_only=&early_access=
                                     &checkpoint_type=&hide_installed=&cursor=&limit=
     GET  /civicomfy/discover/model/{id}?version=
     POST /civicomfy/discover/precheck {version_id, file_id?, usage_control?}
@@ -259,7 +259,8 @@ def rest_to_item(model: Dict[str, Any], host: str) -> Dict[str, Any]:
         "size_bytes": int(size_kb * 1024) if isinstance(size_kb, (int, float)) else None,
         "version": {"id": vid, "name": version.get("name")},
         "version_ids": [v.get("id") for v in versions if v.get("id")],
-        "flags": {"early_access": flags["early_access"], "paid": flags["paid"], "generation_only": False,
+        "flags": {"early_access": flags["early_access"], "paid": flags["paid"],
+                  "generation_only": str(version.get("usageControl") or "Download") not in ("Download", ""),
                   "archived": str(model.get("mode") or "").lower() in ("archived", "takendown")},
         "formats": sorted({str((f.get("metadata") or {}).get("format")) for f in files
                            if (f.get("metadata") or {}).get("format")}),
@@ -432,6 +433,8 @@ def _post_filter(items: List[Dict[str, Any]], params: Dict[str, Any]) -> List[Di
             continue
         if params["hide_installed"] and it.get("installed"):
             continue
+        if params.get("hide_generation_only") and (it.get("flags") or {}).get("generation_only"):
+            continue
         out.append(it)
     return out
 
@@ -476,6 +479,7 @@ def _parse_params(request) -> Tuple[Optional[Dict[str, Any]], Optional[web.Respo
         "early_access": ea if ea in ("hide", "only") else "",
         "checkpoint_type": cpt if cpt in CHECKPOINT_TYPES else "",
         "hide_installed": _bool(request.query.get("hide_installed")),
+        "hide_generation_only": _bool(request.query.get("hide_generation_only")),
         "runnable": _bool(request.query.get("runnable")),
         "pipeline_tag": (request.query.get("pipeline_tag") or "")[:64],
         "library": (request.query.get("library") or "")[:64],
@@ -499,7 +503,7 @@ def _search_v9(api: CivitaiAPI, params: Dict[str, Any], host: str) -> Dict[str, 
         if want <= 0:
             break
         batch = max(want, params["limit"]) if (params["early_access"] or params["hide_installed"]
-                                                or params["runnable"]) else want
+                                                or params["runnable"] or params["hide_generation_only"]) else want
         result = api.search_v9(params["q"], filters, sort, batch, offset, HIT_ATTRIBUTES)
         if isinstance(result, dict) and "error" in result and "status_code" in result:
             if items:
