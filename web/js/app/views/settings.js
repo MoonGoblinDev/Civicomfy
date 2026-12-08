@@ -1,4 +1,4 @@
-// Settings: Civitai site, downloads, folders (global root), content & safety, Hugging Face token. The Civitai
+// Settings: Civitai site, downloads, folders, content & safety, Hugging Face token. The Civitai
 // API key lives under Accounts (B's view).
 import { html, useEffect, useState } from "../html.js";
 import { store, useStore, navigate, setPref, MAX_CONNECTIONS } from "../store.js";
@@ -93,51 +93,82 @@ function StorageCard({ info, error }) {
   <//>`;
 }
 
-function FoldersCard({ modelsFromEnv = null }) {
-  const [root, setRoot] = useState({ value: "", saved: "", loading: true, busy: false });
-  useEffect(() => {
-    getJson("/civitai/global_root").then((r) => setRoot({ value: r?.global_root || "", saved: r?.global_root || "", loading: false, busy: false }))
-      .catch(() => setRoot((x) => ({ ...x, loading: false })));
-  }, []);
-  const set = async () => {
-    const path = root.value.trim();
-    if (!path) return;
-    setRoot((x) => ({ ...x, busy: true }));
-    try {
-      const r = await postJson("/civitai/global_root", { path });
-      setRoot({ value: r.global_root || path, saved: r.global_root || path, loading: false, busy: false });
-      loadFolders(true);
-      toast(`Models now go to ${r.global_root || path}`, "success");
-    } catch (e) {
-      setRoot((x) => ({ ...x, busy: false }));
-      toast(errorText(e), "error");
-    }
-  };
-  const clear = async () => {
-    if (!(await confirm({ title: "Use ComfyUI's folders again?", message: "New downloads go to ComfyUI's own model folders. Files already in the global root stay there.", confirmLabel: "Clear global root" }))) return;
+// extra_model_paths.yaml section for a models folder: the usual subfolders, and is_default so downloads go there first.
+const YAML_FOLDERS = ["checkpoints", "loras", "vae", "text_encoders", "diffusion_models", "clip_vision", "controlnet",
+  "upscale_models", "embeddings"];
+function yamlSnippet(path) {
+  const p = path.trim() || "/path/to/models";
+  const quoted = /^[\s"'&*!|>%@`#{}[\],?-]|[:#]\s|\s$|[:]$/.test(p) ? JSON.stringify(p) : p;
+  return ["civicomfy:", `  base_path: ${quoted}`, "  is_default: true", ...YAML_FOLDERS.map((f) => `  ${f}: ${f}`)].join("\n");
+}
+
+/** Where downloads go. A folder is never set from a request path (ComfyUI has no login, so a path from a browser could
+ * point anywhere): "Choose folder…" opens the system's folder dialog on ComfyUI's own computer, and otherwise the
+ * folder is added on the server (extra_model_paths.yaml, CIVICOMFY_MODELS_DIR). */
+function FoldersCard() {
+  const [st, setSt] = useState(null);
+  const [path, setPath] = useState("");
+  const [choosing, setChoosing] = useState(false);
+  const load = () => getJson("/civitai/global_root").then(setSt).catch(() => setSt({ error: true }));
+  useEffect(() => { load(); }, []);
+  const stop = async () => {
+    if (!(await confirm({ title: "Stop using this folder?", message: "New downloads go to ComfyUI's model folders. Files already there stay where they are.", confirmLabel: "Stop using" }))) return;
     try {
       await postJson("/civitai/global_root/clear", {});
-      setRoot({ value: "", saved: "", loading: false, busy: false });
+      await load();
       loadFolders(true);
       toast("Downloads go to ComfyUI's model folders again", "success");
     } catch (e) {
       toast(errorText(e), "error");
     }
   };
+  const choose = async () => {
+    setChoosing(true);
+    try {
+      const r = await postJson("/civicomfy/folders/choose", {});
+      if (r?.cancelled) return;
+      await load();
+      loadFolders(true);
+      toast(r.added ? `New downloads go to ${r.path}` : `${r.path} is already a models folder: new downloads go there`, "success");
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setChoosing(false);
+    }
+  };
+  const copy = async (text) => {
+    const ok = await copyText(text);
+    toast(ok === false ? "Couldn't copy: select the text and copy it yourself." : "Copied", ok === false ? "error" : "success");
+  };
+  if (!st || st.error) return null;
+  const yaml = st.extra_model_paths || {};
+  const file = yaml.files?.[0] || yaml.default || "extra_model_paths.yaml";
+  const snippet = yamlSnippet(path);
+  const downloadsTo = (st.downloads_to || "").replace(/[\\/]checkpoints$/, "");
+  const manual = html`
+    <${Field} label=${st.can_choose_folder ? "Folder" : "Add a folder"} hint=${html`Add these lines to <span class="cv-mono">${file}</span>${yaml.files?.length ? "" : " (create the file if it isn't there)"}, then restart ComfyUI.
+      ComfyUI and Civicomfy both use it, and new downloads go there first.`}>
+      <${TextInput} mono value=${path} placeholder="/path/to/models" onChange=${setPath} aria-label="Folder for models" />
+    <//>
+    <pre class="cvs-mcp-snip cv-mono">${snippet}</pre>
+    <div class="cv-row"><${Button} size="sm" variant="secondary" onClick=${() => copy(snippet)}>Copy<//>
+      <span class="cv-small cv-muted" style="margin-left:8px">On a server or cloud Pod you can set <span class="cv-mono">CIVICOMFY_MODELS_DIR</span> instead.</span></div>`;
   return html`<${Card} pad as="section" aria-label="Folders">
     <span class="cv-strong" style="font-size:15px">Folders</span>
-    ${modelsFromEnv ? html`<${Callout} tone="info" title="Set by CIVICOMFY_MODELS_DIR">Downloads go to
-      <span class="cv-mono">${modelsFromEnv}</span>. Change or unset the environment variable and restart ComfyUI to use another folder.<//>` : html`
-    <${Field} label="Global root" hint=${html`Optional. When set, downloads go to <span class="cv-mono">${"<global root>/<folder>"}</span> (e.g. …/loras) instead of ComfyUI's models folder. Saved on the server.`}>
-      <${TextInput} mono value=${root.value} placeholder=${root.loading ? "Loading…" : "/path/to/models"} onChange=${(value) => setRoot((x) => ({ ...x, value }))}
-        onEnter=${set} disabled=${root.loading} />
-    <//>
-    <div class="cv-row">
-      <${Button} variant="secondary" busy=${root.busy} disabled=${!root.value.trim() || root.value.trim() === root.saved} onClick=${set}>Set global root<//>
-      ${root.saved ? html`<${Button} variant="ghost" onClick=${clear}>Clear<//>` : null}
-      <span class="cv-spacer"></span>
-      ${root.saved ? html`<${Badge} tone="primary">In use<//>` : html`<span class="cv-small cv-muted">Using ComfyUI's model folders</span>`}
-    </div>`}
+    ${st.source === "env" ? html`<${Callout} tone="info" title="Set by CIVICOMFY_MODELS_DIR">Downloads go to
+      <span class="cv-mono">${st.global_root}</span>, and ComfyUI loads models from there too. Change the variable and restart ComfyUI to use another folder.<//>`
+      : st.source === "setting" ? html`<div class="cv-row" style="gap:8px">
+        <span class="cv-col cv-grow" style="gap:2px"><span>Downloads go to <span class="cv-mono">${st.global_root}</span></span>
+          <span class="cv-small cv-muted">Set in an earlier version of Civicomfy.</span></span>
+        <${Button} size="sm" variant="ghost" onClick=${stop}>Stop using<//></div>`
+      : html`<span>Downloads go to <span class="cv-mono">${downloadsTo || "ComfyUI's model folders"}</span></span>`}
+    ${st.can_choose_folder ? html`
+      <div class="cv-row" style="gap:10px">
+        <${Button} variant="secondary" icon="folder" busy=${choosing} onClick=${choose}>Choose folder…<//>
+        <span class="cv-small cv-muted">${choosing ? "Pick a folder in the window that opened." : "Add a drive or folder for models. ComfyUI uses it too, without a restart."}</span>
+      </div>
+      <details class="cvs-manual"><summary class="cv-small cv-muted">Add it by hand</summary>
+        <div class="cv-col" style="gap:10px;margin-top:10px">${manual}</div></details>` : manual}
   <//>`;
 }
 
@@ -289,14 +320,13 @@ function Settings() {
   const folders = useFolders();
   const [storage, setStorage] = useState({ info: null, error: null });
   useEffect(() => { getJson("/civicomfy/storage").then((info) => setStorage({ info, error: null })).catch((error) => setStorage({ info: null, error })); }, []);
-  const modelsFromEnv = storage.info?.models?.source === "env" ? storage.info.models.path.replace(/\/checkpoints$/, "") : null;
   return html`<div class="cv-view">
     <${ViewHeader} title="Settings" actions=${html`<span class="cv-muted cv-small">Changes save as you make them.</span>`} />
     <div class="cv-scroll"><div class="cv-body">
       <${CivitaiCard} />
       <${DownloadsCard} folders=${folders} />
       <${StorageCard} info=${storage.info} error=${storage.error} />
-      <${FoldersCard} modelsFromEnv=${modelsFromEnv} />
+      <${FoldersCard} />
       <${ContentCard} />
       <${HuggingFaceCard} />
       <${McpCard} />

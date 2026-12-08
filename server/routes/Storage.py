@@ -65,10 +65,11 @@ def storage_info() -> dict:
                 "message": "Downloaded models go to this container's own disk and are lost when it's replaced.",
                 "fix": (f"{D.ENV_MODELS_DIR} points to the container's own disk. Point it at a folder on your volume"
                         f"{where}, then restart." if src == "env" else
-                        f"The global root in Folders is on the container's own disk: choose a folder on your volume{where}."
+                        f"The global root saved by an earlier version is on the container's own disk: clear it in "
+                        f"Folders, then set {D.ENV_MODELS_DIR} to a folder on your volume{where} and restart."
                         if src == "setting" else
                         f"Set {D.ENV_MODELS_DIR} to a folder on your volume{where}, e.g. /workspace/models, "
-                        "or choose one in Folders below.")})
+                        "and restart.")})
         if out["output"]["on_volume"] is False:
             out["warnings"].append({
                 "code": "output_not_persistent",

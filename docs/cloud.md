@@ -33,6 +33,9 @@ already had into the new data folder the first time it starts.
 **If ComfyUI itself is installed on the volume** (common RunPod templates put it in `/workspace/ComfyUI`),
 everything already persists and you don't need these variables.
 
+`CIVICOMFY_MODELS_DIR` is also added to ComfyUI's own model folders when ComfyUI starts, so its loaders list
+everything Civicomfy downloads there.
+
 **Models already on a volume through `extra_model_paths.yaml`:** on a recognised cloud machine (RunPod, Vast.ai,
 Modal, or `CIVICOMFY_CLOUD=1`), Civicomfy downloads into the folder on the volume rather than ComfyUI's own
 `models/` folder. `CIVICOMFY_MODELS_DIR` always wins if set.

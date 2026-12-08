@@ -33,6 +33,22 @@ the [contracts](docs/2.0-contracts.md) and [development notes](docs/2.0-dev-note
   in both Dark and Light. This was a palette check only; ComfyUI 0.47.2 warns that its minimum
   supported frontend is 1.59.15.
 
+### Registry review findings (2026-12-08)
+
+The registry flagged 1.1.0 by hand ("arbitrary file write", "arbitrary-file-read", then "arbitrary-file-launch,
+path-traversal"), and 1.3.0 pending review. The reasons are only visible through
+`https://api.comfy.org/nodes/civicomfy/versions?include_status_reason=true`. Addressed in 2.0.1:
+
+- [x] Download folders can no longer be set over HTTP (`POST /civitai/create_root` and `POST /civitai/global_root`
+  are gone). They come from `extra_model_paths.yaml` and `CIVICOMFY_MODELS_DIR`, set on the server; the latter is
+  registered with ComfyUI at startup. A folder saved by an earlier version keeps working and can only be cleared.
+- [x] "Choose folder…" takes no path either: on ComfyUI's own computer it opens the system's folder dialog
+  (`osascript`, PowerShell, zenity/kdialog), and appends what a person picks to ComfyUI's `extra_model_paths.yaml`.
+- [x] "Show in folder" only answers requests from ComfyUI's own computer (loopback, no proxy headers, not a cloud
+  machine), and reveals the file (`open -R`, `explorer /select,`) instead of opening its folder, which on macOS could
+  launch an app bundle.
+- [x] Output files are resolved with `realpath` before the containment check, so a symlink can't lead outside.
+
 ### Remaining release checks
 
 - [ ] Verify download destinations, Library scanning, and workflow save/open on Windows. Path tests run

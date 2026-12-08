@@ -112,11 +112,12 @@ function outcome(d) {
 }
 
 function HistoryRow({ d, now }) {
+  const canShowFiles = useStore((s) => s.downloads.canShowFiles);
   const st = outcome(d);
   const [open, setOpen] = useState(false);
   let action = null;
   if (d.superseded) action = null;  // a later download of the same file finished: nothing to retry
-  else if (d.status === "completed") action = { label: "Show in folder", run: () => openFolder(d) };
+  else if (d.status === "completed") action = canShowFiles ? { label: "Show in folder", run: () => openFolder(d) } : null;
   else if (d.status === "cancelled") action = { label: "Retry", run: () => retry(d) };
   else if (d.action && d.action.kind !== "retry" && d.action.kind !== "retry_at") action = { label: d.action.label, run: () => runAction(d.action) };
   else if (d.error_code === "rate_limited" && d.retry_at && toDate(d.retry_at) > now) {

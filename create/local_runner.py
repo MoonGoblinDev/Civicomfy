@@ -628,8 +628,10 @@ def output_path(o: dict) -> Optional[str]:
             "input": folder_paths.get_input_directory()}.get(o.get("type", "output"))
     if not base or not o.get("filename"):
         return None
-    path = os.path.abspath(os.path.join(base, o.get("subfolder") or "", o["filename"]))
-    if not path.startswith(os.path.abspath(base) + os.sep):
+    # realpath on both sides: a symlink inside the folder must not lead outside it.
+    base = os.path.realpath(base)
+    path = os.path.realpath(os.path.join(base, o.get("subfolder") or "", o["filename"]))
+    if not path.startswith(base + os.sep):
         return None
     return path
 

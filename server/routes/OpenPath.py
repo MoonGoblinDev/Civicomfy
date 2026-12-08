@@ -8,6 +8,7 @@ from aiohttp import web
 
 import server  # ComfyUI server instance
 from ...downloader.manager import manager as download_manager
+from ..utils import is_same_machine
 
 logger = logging.getLogger("civicomfy")
 prompt_server = server.PromptServer.instance
@@ -15,8 +16,12 @@ prompt_server = server.PromptServer.instance
 
 @prompt_server.routes.post("/civitai/open_path")
 async def route_open_path(request):
-    """Opens the folder of a completed download. Body: {download_id}.
-    Only folders inside ComfyUI's model/input/output roots or Civicomfy's configured roots are opened."""
+    """Shows a completed download in Finder / Explorer / the file manager. Body: {download_id}.
+    Only for a request from the computer running ComfyUI (never through a proxy or on a cloud machine), and only for
+    a file inside the model folders. The file is revealed, never opened or run."""
+    if not is_same_machine(request):
+        return web.json_response({"error": "Show in folder only works on the computer running ComfyUI.",
+                                  "code": "not_local"}, status=403)
     if not download_manager:
         return web.json_response({"error": "Download Manager not initialized"}, status=500)
     try:

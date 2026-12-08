@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MoonGoblinDev/Civicomfy/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-2f6bf0" alt="Version 2.0.0"></a>
+  <a href="https://github.com/MoonGoblinDev/Civicomfy/releases/latest"><img src="https://img.shields.io/badge/version-2.0.1-2f6bf0" alt="Version 2.0.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2f6bf0" alt="MIT licence"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-2f6bf0" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/ComfyUI-custom%20node-2f6bf0" alt="ComfyUI custom node">
@@ -127,8 +127,14 @@ you start. Every Civitai run is tagged `civicomfy`, so you can find it in your C
 
 ### 4. Choose where models go (optional)
 
-By default, downloads go to ComfyUI's model folders. To use another drive, set **Settings → Global download root**
-or `CIVICOMFY_MODELS_DIR`. Folders from `extra_model_paths.yaml` work too.
+By default, downloads go to ComfyUI's model folders. To use another drive, open **Settings → Folders** and click
+**Choose folder…**: pick it in your computer's folder window, and ComfyUI and Civicomfy both use it at once (it's
+added to ComfyUI's `extra_model_paths.yaml`). On a server or cloud Pod, add it to `extra_model_paths.yaml` yourself
+(Settings shows the lines to copy) or set `CIVICOMFY_MODELS_DIR`.
+
+For safety, a folder path is never typed into the browser: ComfyUI has no login, so anyone who can open it could
+point downloads anywhere. **Choose folder…** only works on the computer running ComfyUI, and only uses what you pick
+in its folder window.
 
 ### Where to find things
 
@@ -182,7 +188,7 @@ setup for each client, including on a cloud pod. See **[docs/mcp.md](docs/mcp.md
 |---|---|
 | **Civitai site** | `civitai.red` (default, the full catalogue) or `civitai.com` (SFW). Links from civitai.com, .red and .green all work. |
 | **Connections per file** | 1–16 parallel connections for large files. |
-| **Default folder, global download root** | Where downloads go. Only model folders and model file types are allowed. |
+| **Folders** | Where downloads go. **Choose folder…** adds a drive or folder (on ComfyUI's own computer); otherwise copy the `extra_model_paths.yaml` lines. Only model folders and model file types are allowed. |
 | **Storage** | Where models, Civicomfy's data and keys, and outputs are kept, and whether each is on a volume. |
 | **AI access (MCP)** | The MCP address, setup snippets and access token. |
 | **Blur and hide** | Blur mature thumbnails at or above a rating, and hide explicit results. |
@@ -194,7 +200,7 @@ setup for each client, including on a cloud pod. See **[docs/mcp.md](docs/mcp.md
 | `CIVITAI_API_KEY` | Civitai key, used when none is saved in Accounts. |
 | `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` | Hugging Face token. |
 | `CIVITAI_HOST` | Default Civitai site: `civitai.red` or `civitai.com`. |
-| `CIVICOMFY_MODELS_DIR` | Global download root, for example a volume's `models` folder. |
+| `CIVICOMFY_MODELS_DIR` | Download folder, for example a volume's `models` folder. Its subfolders are added to ComfyUI's model folders. |
 | `CIVICOMFY_DATA_DIR` | Civicomfy's data folder: keys, limits, history, library index. |
 | `CIVICOMFY_MCP_TOKEN` | Require this token for the MCP server. |
 | `CIVICOMFY_INSTANCE_ID` | Name for this ComfyUI when several share one data folder (default: Pod id or hostname, plus port). |

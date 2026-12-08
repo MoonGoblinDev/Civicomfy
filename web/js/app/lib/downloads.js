@@ -26,6 +26,7 @@ export async function refreshDownloads() {
         history: Array.isArray(data?.history) ? data.history : [],
         paused: Array.isArray(data?.paused) ? data.paused : [],
         disk: data?.disk || store.get().downloads.disk || null,
+        canShowFiles: data?.can_show_files === true,
         loaded: true,
         error: null,
       });

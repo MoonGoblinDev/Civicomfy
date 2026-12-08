@@ -1510,58 +1510,24 @@ class DownloadManager:
     # ------------------------------------------------------------------ open folder
     @staticmethod
     def _allowed_open_roots() -> List[str]:
-        """Model roots a completed download's folder must be inside to be opened.
-        Uses helpers.get_all_allowed_roots() (folder_paths roots + global root + custom roots,
-        forbidden dirs filtered); falls back to a local scan if that isn't available."""
+        """Model roots a completed download must be inside to be shown: helpers.get_all_allowed_roots() (ComfyUI's
+        model folders, CIVICOMFY_MODELS_DIR and folders saved by earlier versions; forbidden dirs filtered), else
+        ComfyUI's registered model folders."""
+        roots: List[str] = []
         try:
             from ..utils.helpers import get_all_allowed_roots  # type: ignore
-            helper_roots = [os.path.realpath(r) for r in get_all_allowed_roots() if isinstance(r, str) and r]
-            if helper_roots:
-                return helper_roots
+            roots = [r for r in get_all_allowed_roots() if isinstance(r, str) and r]
         except Exception as e:
-            logger.debug("get_all_allowed_roots unavailable (%s); using fallback roots.", e)
-        roots: List[str] = []
-        if folder_paths is not None:
+            logger.debug("get_all_allowed_roots unavailable (%s); using ComfyUI's model folders.", e)
+        if not roots and folder_paths is not None:
             models_dir = getattr(folder_paths, "models_dir", None)
             if models_dir:
                 roots.append(models_dir)
             for value in (getattr(folder_paths, "folder_names_and_paths", None) or {}).values():
                 try:
-                    paths = value[0]
+                    roots.extend(p for p in value[0] or [] if isinstance(p, str))
                 except (TypeError, IndexError, KeyError):
                     continue
-                for p in paths or []:
-                    if isinstance(p, str):
-                        roots.append(p)
-            for t in ("output", "input"):
-                try:
-                    d = folder_paths.get_directory_by_type(t)
-                    if d:
-                        roots.append(d)
-                except Exception:
-                    pass
-        # Global root / custom roots configured in Civicomfy.
-        global_root = None
-        try:
-            from ..server.routes.GetModelDirs import get_global_default_root  # type: ignore
-            global_root = get_global_default_root()
-        except Exception:
-            try:
-                with open(_data_path("root_settings.json"), "r", encoding="utf-8") as f:
-                    global_root = (json.load(f) or {}).get("global_default_root")
-            except Exception:
-                global_root = None
-        if isinstance(global_root, str) and global_root.strip():
-            roots.append(global_root.strip())
-        try:
-            with open(_data_path("custom_roots.json"), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for lst in data.values():
-                    if isinstance(lst, list):
-                        roots.extend(p for p in lst if isinstance(p, str))
-        except Exception:
-            pass
         # Never treat filesystem roots or the home dir itself as an allowed root.
         home = os.path.realpath(os.path.expanduser("~"))
         out = []
@@ -1573,7 +1539,9 @@ class DownloadManager:
         return out
 
     def open_containing_folder(self, download_id: str) -> Dict[str, Any]:
-        """Opens the folder of a completed download in the OS file manager."""
+        """Shows a completed download's file in the OS file manager: selected in Finder (open -R) or Explorer
+        (/select), or its folder in the Linux file manager. Nothing is opened or run: on macOS, `open <folder>` would
+        launch a folder that is an app bundle."""
         with self.lock:
             item = next((h for h in self.history if h.get("id") == download_id), None)
             if item is None:
@@ -1584,27 +1552,28 @@ class DownloadManager:
         if not file_path:
             return {"success": False, "error": "Output path not found for this download."}
 
-        folder = os.path.realpath(os.path.dirname(os.path.abspath(file_path)))
+        path = os.path.realpath(os.path.abspath(file_path))
+        folder = os.path.dirname(path)
         allowed = False
         for root in self._allowed_open_roots():
             try:
-                if os.path.commonpath([root, folder]) == root:
+                if os.path.commonpath([root, path]) == root:
                     allowed = True
                     break
             except ValueError:  # different drives on Windows
                 continue
         if not allowed:
-            logger.warning("Refused to open folder outside model directories: %s", folder)
-            return {"success": False, "error": "Cannot open path: directory is outside the allowed model folders."}
-        if not os.path.isdir(folder):
-            return {"success": False, "error": "Directory does not exist."}
+            logger.warning("Refused to show a file outside the model folders: %s", path)
+            return {"success": False, "error": "Cannot open path: the file is outside the allowed model folders."}
+        if not os.path.isfile(path):
+            return {"success": False, "error": "The file does not exist anymore."}
 
         system = platform.system()
         try:
             if system == "Windows":
-                os.startfile(folder)  # type: ignore[attr-defined]
+                subprocess.Popen(["explorer", "/select,", path])
             elif system == "Darwin":
-                subprocess.run(["open", folder], check=True, timeout=15,
+                subprocess.run(["open", "-R", path], check=True, timeout=15,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif system == "Linux":
                 try:
@@ -1615,9 +1584,9 @@ class DownloadManager:
             else:
                 return {"success": False, "error": f"Unsupported OS ({system}) for opening folder."}
         except Exception as e:
-            logger.warning("Failed to open folder %s: %s", folder, e)
-            return {"success": False, "error": f"Failed to open directory: {e}"}
-        return {"success": True, "message": "Opened the download folder."}
+            logger.warning("Failed to show %s: %s", path, e)
+            return {"success": False, "error": f"Failed to open the folder: {e}"}
+        return {"success": True, "message": "Showing the file in its folder."}
 
     # ------------------------------------------------------------------ shutdown
     def shutdown(self, wait: float = 3.0):

@@ -2,7 +2,14 @@
 # File: server/routes/GetModelDirs.py
 # ================================================
 """Folder browsing / creation routes. Every path is restricted to the allowed roots of a model folder
-(see utils/helpers.py); user-supplied roots (create_root, global_root) are validated."""
+(see utils/helpers.py).
+
+Download folders themselves can't be set over HTTP: ComfyUI's routes have no login, so a path from a request could
+point anywhere. They come from ComfyUI's extra_model_paths.yaml and CIVICOMFY_MODELS_DIR, both set on the server
+(and registered with ComfyUI at startup, utils/helpers.register_roots_with_comfyui). A global root saved by an
+earlier version keeps working and can be cleared here. "Choose folder…" (POST /civicomfy/folders/choose) takes no
+path either: on ComfyUI's own computer it opens the system's folder dialog, and only what a person picks there is
+added (utils/model_paths.py)."""
 import asyncio
 import logging
 import os
@@ -18,17 +25,19 @@ from ...utils.helpers import (
     get_global_default_root,
     is_forbidden_write_root,
     list_subdirs,
-    load_custom_roots,
+    extra_model_paths_files,
+    global_root_source,
     match_allowed_root,
     resolve_model_type_folder,
     sanitize_filename,
     sanitize_subdir,
-    save_custom_roots,
-    set_global_default_root,
-    validate_user_root,
+    clear_global_default_root,
     _is_safe_folder_name,
     _models_dir,
 )
+
+from ...utils import model_paths as MP
+from ..utils import is_same_machine
 
 logger = logging.getLogger("civicomfy")
 prompt_server = server.PromptServer.instance
@@ -170,70 +179,53 @@ async def route_get_model_roots(request):
     })
 
 
-@prompt_server.routes.post("/civitai/create_root")
-async def route_create_model_root(request):
-    """Register an extra root directory for a model type (created if missing).
-    Note: ComfyUI itself only sees it after it is added to extra_model_paths.yaml; the plugin uses it at once."""
-    data = await _json_body(request)
-    if data is None:
-        return _error(400, "Invalid JSON body")
-    model_type = str(data.get("model_type") or "checkpoints").strip()
-    folder = resolve_model_type_folder(model_type)
-    if not folder:
-        return _error(400, "Unknown model type", f"'{model_type[:80]}' is not a known model folder or type")
-    try:
-        abs_path = validate_user_root(data.get("path") if isinstance(data.get("path"), str) else "")
-        if is_forbidden_write_root(abs_path):
-            return _error(400, "Path not allowed", "This directory contains or is inside ComfyUI's own directories")
-        os.makedirs(abs_path, exist_ok=True)
-        abs_path = validate_user_root(abs_path)  # re-check after creation (symlinks now resolvable)
-        roots = load_custom_roots()
-        current = roots.get(folder, [])
-        if abs_path not in current:
-            current.append(abs_path)
-            roots[folder] = current
-            if not save_custom_roots(roots):
-                return _error(500, "Failed to persist custom root")
-        return web.json_response({"success": True, "path": abs_path})
-    except PathValidationError as e:
-        return _error(400, "Path not allowed", str(e))
-    except Exception as e:
-        logger.exception("[Civicomfy] Failed to create root")
-        return _error(500, "Failed to create root", str(e))
-
-
 @prompt_server.routes.get("/civitai/global_root")
 async def route_get_global_root(request):
-    """Return the persisted global download root (if configured)."""
+    """Where downloads go and how to add folders: {global_root, source: "env"|"setting"|null, enabled,
+    downloads_to: the folder checkpoints download into, can_choose_folder: "Choose folder…" works for this request,
+    extra_model_paths: {files: [the YAML files a person may edit], default: the one ComfyUI always reads}}."""
     global_root = get_global_default_root()
-    return web.json_response({"global_root": global_root or "", "enabled": bool(global_root)})
+    return web.json_response({
+        "global_root": global_root or "", "source": global_root_source() if global_root else None,
+        "enabled": bool(global_root), "downloads_to": get_default_root("checkpoints"),
+        "can_choose_folder": is_same_machine(request) and MP.picker_available(),
+        "extra_model_paths": extra_model_paths_files()})
 
 
-@prompt_server.routes.post("/civitai/global_root")
-async def route_set_global_root(request):
-    """Persist a global download root used as <global_root>/<model folder>."""
-    data = await _json_body(request)
-    if data is None:
-        return _error(400, "Invalid JSON body")
+@prompt_server.routes.post("/civicomfy/folders/choose")
+async def route_choose_folder(request):
+    """Open the system's folder dialog on ComfyUI's computer and add the folder picked there as a models folder
+    (extra_model_paths.yaml + registered now). The request carries no path. -> {success, path, file, added} or
+    {cancelled: true}."""
+    if not is_same_machine(request):
+        return _error(403, "Choose folder only works on the computer running ComfyUI.",
+                      "Add the folder to extra_model_paths.yaml on the server, or set CIVICOMFY_MODELS_DIR.")
+    if not MP.picker_available():
+        return _error(501, "This computer can't show a folder picker.", "Add the folder to extra_model_paths.yaml.")
     try:
-        abs_path = validate_user_root(data.get("path") if isinstance(data.get("path"), str) else "")
-        os.makedirs(abs_path, exist_ok=True)
-        abs_path = validate_user_root(abs_path)
-        if not set_global_default_root(abs_path):
-            return _error(500, "Failed to persist global root")
-        return web.json_response({"success": True, "global_root": abs_path})
+        path = await asyncio.to_thread(MP.pick_folder)
+    except RuntimeError as e:
+        return _error(409, str(e))
+    except MP.PickerUnavailable as e:
+        return _error(501, str(e))
+    if not path:
+        return web.json_response({"success": False, "cancelled": True})
+    try:
+        result = await asyncio.to_thread(MP.add_folder, path)
     except PathValidationError as e:
-        return _error(400, "Path not allowed", str(e))
-    except Exception as e:
-        logger.exception("[Civicomfy] Failed to set global root")
-        return _error(500, "Failed to set global root", str(e))
+        return _error(400, "Folder not allowed", str(e))
+    except OSError as e:
+        logger.warning("[Civicomfy] Couldn't add %s: %s", path, e)
+        return _error(500, "Couldn't save the folder", f"{e.__class__.__name__}: {e}")
+    return web.json_response({"success": True, **result})
 
 
 @prompt_server.routes.post("/civitai/global_root/clear")
 async def route_clear_global_root(request):
-    """Clear the persisted global download root."""
+    """Stop using the global download root an earlier version saved (CIVICOMFY_MODELS_DIR is set on the server and
+    stays). Only removes: a new folder can't be set over HTTP."""
     try:
-        if not set_global_default_root(None):
+        if not clear_global_default_root():
             return _error(500, "Failed to clear global root")
         return web.json_response({"success": True})
     except Exception as e:

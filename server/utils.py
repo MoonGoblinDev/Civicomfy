@@ -55,6 +55,28 @@ def http_error_response(http_err: web.HTTPException) -> web.Response:
 _REQUEST: "contextvars.ContextVar" = contextvars.ContextVar("civicomfy_request", default=None)
 
 
+_PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "CF-Connecting-IP",
+                  "True-Client-IP")
+
+
+def is_same_machine(request) -> bool:
+    """Did this request come from the computer running ComfyUI itself? Only then may Civicomfy act on its desktop
+    (open a folder in Finder / Explorer). A loopback peer is not enough: a proxy on the same machine (a cloud Pod's
+    password proxy, a tunnel) forwards other people's requests from 127.0.0.1, so any forwarding header, or a cloud
+    machine, means no."""
+    import ipaddress
+    try:
+        peer = (request.remote or "").split("%", 1)[0]
+        if not peer or not ipaddress.ip_address(peer).is_loopback:
+            return False
+    except (ValueError, AttributeError):
+        return False
+    if any(h in request.headers for h in _PROXY_HEADERS):
+        return False
+    from ..utils.data_dir import cloud_provider
+    return cloud_provider() is None
+
+
 def bind_request(request) -> None:
     """Remember the current aiohttp request for this task (and threads started with asyncio.to_thread), so
     deep helpers resolve the right user's Civitai key / HF token without passing the request around."""
